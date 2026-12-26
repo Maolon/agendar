@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -186,8 +186,8 @@ where
     let tls = &mut Duplex::new(tls);
     let mut remote_watermarks = remote_hello.watermarks;
     let mut send_offsets = init_send_offsets(ctx, &remote_host, &remote_watermarks)?;
-    let mut pending_blob_gets: VecDeque<BlobGetMsg> =
-        missing_cached_blob_requests(ctx, MAX_SEEDED_BLOB_GETS).into();
+    let mut missing_blobs = MissingBlobs::default();
+    let mut pending_blob_gets: VecDeque<BlobGetMsg> = missing_blobs.next_batch(ctx).into();
     let mut expected_blobs: HashMap<String, String> = HashMap::new();
     let mut blob_retries = BlobRetries::default();
 
@@ -217,6 +217,9 @@ where
             &expected_blobs,
             &mut pending_blob_gets,
         );
+        if expected_blobs.is_empty() && pending_blob_gets.is_empty() {
+            pending_blob_gets.extend(missing_blobs.next_batch(ctx));
+        }
         while let Some(req) = pending_blob_gets.pop_front() {
             expected_blobs.insert(req.rel_path.clone(), req.expected_sha256.clone());
             write_frame(tls, &Frame::BlobGet(req))?;
@@ -973,7 +976,26 @@ fn extract_missing_blob_requests(
 
 pub(crate) const MAX_SERVED_BLOB_BYTES: u64 = (MAX_FRAME_BYTES - 64 * 1024) as u64;
 
-pub(crate) const MAX_SEEDED_BLOB_GETS: usize = 64;
+const MISSING_BLOB_BATCH: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct MissingBlobs {
+    asked: HashSet<String>,
+    exhausted: bool,
+}
+
+impl MissingBlobs {
+    pub(crate) fn next_batch(&mut self, ctx: &SyncContext) -> Vec<BlobGetMsg> {
+        if self.exhausted {
+            return Vec::new();
+        }
+        let batch = missing_cached_blob_requests(ctx, MISSING_BLOB_BATCH, &self.asked);
+        self.exhausted = batch.len() < MISSING_BLOB_BATCH;
+        self.asked
+            .extend(batch.iter().map(|req| req.rel_path.clone()));
+        batch
+    }
+}
 
 const FIRST_BLOB_RETRY: Duration = Duration::from_secs(1);
 const LAST_BLOB_RETRY: Duration = Duration::from_secs(64);
@@ -1039,11 +1061,12 @@ pub(crate) fn queue_blob_gets(
     }
 }
 
-pub(crate) fn missing_cached_blob_requests(ctx: &SyncContext, limit: usize) -> Vec<BlobGetMsg> {
+fn missing_cached_blob_requests(
+    ctx: &SyncContext,
+    limit: usize,
+    asked: &HashSet<String>,
+) -> Vec<BlobGetMsg> {
     let mut reqs: Vec<BlobGetMsg> = Vec::new();
-    if limit == 0 {
-        return reqs;
-    }
     let mut segments = Vec::new();
     {
         let _cache_guard = ctx.lock_cache();
@@ -1070,7 +1093,9 @@ pub(crate) fn missing_cached_blob_requests(ctx: &SyncContext, limit: usize) -> V
             if reqs.len() >= limit {
                 break;
             }
-            if !reqs.iter().any(|held| held.rel_path == req.rel_path) {
+            if !asked.contains(&req.rel_path)
+                && !reqs.iter().any(|held| held.rel_path == req.rel_path)
+            {
                 reqs.push(req);
             }
         }

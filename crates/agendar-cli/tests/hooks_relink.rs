@@ -52,7 +52,7 @@ fn context(output: &Output) -> String {
     value["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .expect("additionalContext")
-        .to_owned()
+        .replace('"', "'")
 }
 
 fn session_in(context: &str) -> String {

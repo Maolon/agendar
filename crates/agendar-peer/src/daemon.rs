@@ -17,7 +17,7 @@ use crate::cert::extract_ed25519_pubkey;
 use crate::config::{
     DEFAULT_LISTEN_PORT, PeerConfig, PeerIdentity, PeerStore, PinnedPeer, ensure_peer_cache_dir,
 };
-use crate::gc::run_overlay_gc;
+use crate::gc::{purge_peer_cache, run_overlay_gc};
 use crate::mdns::{
     MDNS_MULTICAST_V4, MDNS_PORT, bind_mdns_socket, build_announcement_packet, build_query_packet,
     compute_rotating_tag, current_window, match_announcement, now_unix_secs,
@@ -150,6 +150,64 @@ fn try_claim_inbound(
         session_id,
         cancel,
     })
+}
+
+#[derive(Clone)]
+struct Pairings {
+    local: LocalPaths,
+    store: Arc<RwLock<PeerStore>>,
+    active: ActivePeers,
+    ctx: SyncContext,
+}
+
+impl Pairings {
+    fn reload(&self) {
+        let Ok(fresh) = PeerStore::load(&self.local) else {
+            return;
+        };
+        if let Ok(mut store) = self.store.write() {
+            *store = fresh;
+        }
+        self.cancel_sessions(|peer_id| !self.allows(peer_id));
+    }
+
+    fn allows(&self, peer_id: &str) -> bool {
+        self.store.read().is_ok_and(|store| {
+            store
+                .peers
+                .iter()
+                .any(|peer| peer.peer_id == peer_id && peer.allows_vault(self.ctx.vault.id()))
+        })
+    }
+
+    fn cancel_sessions(&self, ended: impl Fn(&str) -> bool) {
+        let Ok(active) = self.active.lock() else {
+            return;
+        };
+        for (peer_id, session) in active.iter() {
+            if ended(peer_id) {
+                session.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn run_session(&self, claimed: ActivePeerGuard, session: impl FnOnce(&AtomicBool)) {
+        if self.allows(&claimed.peer_id) {
+            session(claimed.cancel_flag());
+        }
+        let removed = PeerStore::load(&self.local).is_ok_and(|store| {
+            !store
+                .peers
+                .iter()
+                .any(|peer| peer.peer_id == claimed.peer_id)
+        });
+        if removed {
+            let cache_guard = self.ctx.lock_cache();
+            let _ = purge_peer_cache(&self.local);
+            drop(cache_guard);
+            self.cancel_sessions(|_| true);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -323,16 +381,20 @@ impl PeerDaemon {
         let active_peers: ActivePeers = Arc::new(Mutex::new(HashMap::new()));
         let unauth_inflight = Arc::new(AtomicUsize::new(0));
 
+        let pairings = Pairings {
+            local: local.clone(),
+            store: peers,
+            active: Arc::clone(&active_peers),
+            ctx: ctx.clone(),
+        };
+
         let mut threads = Vec::new();
 
         {
             let accept_ctx = AcceptContext {
                 server_tls: Arc::clone(&server_tls),
-                sync_ctx: ctx.clone(),
-                local: local.clone(),
                 local_peer_id: identity.peer_id.clone(),
-                peers: Arc::clone(&peers),
-                active_peers: Arc::clone(&active_peers),
+                pairings: pairings.clone(),
                 unauth_inflight: Arc::clone(&unauth_inflight),
                 stop: Arc::clone(&stop),
             };
@@ -343,25 +405,19 @@ impl PeerDaemon {
 
         {
             let stop = Arc::clone(&stop);
-            let ctx = ctx.clone();
-            let local = local.clone();
             let identity = identity.clone();
-            let peers = Arc::clone(&peers);
-            let active_peers = Arc::clone(&active_peers);
+            let pairings = pairings.clone();
             threads.push(thread::spawn(move || {
-                static_dial_loop(identity, ctx, local, peers, active_peers, stop);
+                static_dial_loop(identity, pairings, stop);
             }));
         }
 
         if options.enable_mdns {
             let stop = Arc::clone(&stop);
-            let ctx = ctx.clone();
             let identity = identity.clone();
-            let peers = Arc::clone(&peers);
-            let active_peers = Arc::clone(&active_peers);
             let listen_port = local_addr.port();
             threads.push(thread::spawn(move || {
-                mdns_loop(listen_port, identity, ctx, peers, active_peers, stop);
+                mdns_loop(listen_port, identity, pairings, stop);
             }));
         }
 
@@ -520,21 +576,10 @@ fn try_acquire_handshake(counter: &Arc<AtomicUsize>) -> Option<HandshakePermit> 
     }
 }
 
-fn reload_peer_store(local: &LocalPaths, peers: &Arc<RwLock<PeerStore>>) {
-    if let Ok(fresh) = PeerStore::load(local)
-        && let Ok(mut guard) = peers.write()
-    {
-        *guard = fresh;
-    }
-}
-
 struct AcceptContext {
     server_tls: Arc<rustls::ServerConfig>,
-    sync_ctx: SyncContext,
-    local: LocalPaths,
     local_peer_id: String,
-    peers: Arc<RwLock<PeerStore>>,
-    active_peers: ActivePeers,
+    pairings: Pairings,
     unauth_inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
@@ -543,16 +588,14 @@ fn accept_loop(listener: TcpListener, state: AcceptContext) {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _addr)) => {
-                reload_peer_store(&state.local, &state.peers);
+                state.pairings.reload();
                 let Some(permit) = try_acquire_handshake(&state.unauth_inflight) else {
                     drop(stream);
                     continue;
                 };
                 let server_tls = Arc::clone(&state.server_tls);
-                let ctx = state.sync_ctx.clone();
                 let local_peer_id = state.local_peer_id.clone();
-                let peers = Arc::clone(&state.peers);
-                let active_peers = Arc::clone(&state.active_peers);
+                let pairings = state.pairings.clone();
                 let stop = Arc::clone(&state.stop);
                 thread::spawn(move || {
                     let _ = stream.set_nonblocking(false);
@@ -590,7 +633,7 @@ fn accept_loop(listener: TcpListener, state: AcceptContext) {
                         return;
                     };
                     let peer = {
-                        let Ok(guard) = peers.read() else {
+                        let Ok(guard) = pairings.store.read() else {
                             return;
                         };
                         guard.find_by_pubkey(&pubkey).cloned()
@@ -600,19 +643,21 @@ fn accept_loop(listener: TcpListener, state: AcceptContext) {
                     };
 
                     let Some(active_guard) =
-                        try_claim_inbound(&active_peers, &local_peer_id, &peer.peer_id)
+                        try_claim_inbound(&pairings.active, &local_peer_id, &peer.peer_id)
                     else {
                         return;
                     };
 
                     let mut tls = StreamOwned::new(conn, stream);
-                    let _ = run_peer_session_with_cancel(
-                        &ctx,
-                        &peer,
-                        &mut tls,
-                        &stop,
-                        active_guard.cancel_flag(),
-                    );
+                    pairings.run_session(active_guard, |cancel| {
+                        let _ = run_peer_session_with_cancel(
+                            &pairings.ctx,
+                            &peer,
+                            &mut tls,
+                            &stop,
+                            cancel,
+                        );
+                    });
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -625,23 +670,17 @@ fn accept_loop(listener: TcpListener, state: AcceptContext) {
     }
 }
 
-fn static_dial_loop(
-    identity: PeerIdentity,
-    ctx: SyncContext,
-    local: LocalPaths,
-    peers: Arc<RwLock<PeerStore>>,
-    active_peers: ActivePeers,
-    stop: Arc<AtomicBool>,
-) {
+fn static_dial_loop(identity: PeerIdentity, pairings: Pairings, stop: Arc<AtomicBool>) {
     let mut backoffs: HashMap<String, (Duration, Instant)> = HashMap::new();
     let mut next_reload = Instant::now() + Duration::from_secs(2);
 
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_reload {
-            reload_peer_store(&local, &peers);
+            pairings.reload();
             next_reload = Instant::now() + Duration::from_secs(2);
         }
-        let static_peers: Vec<(PinnedPeer, String)> = peers
+        let static_peers: Vec<(PinnedPeer, String)> = pairings
+            .store
             .read()
             .map(|guard| {
                 guard
@@ -662,7 +701,7 @@ fn static_dial_loop(
             {
                 continue;
             }
-            let Some(active_guard) = try_claim_outbound(&active_peers, &peer.peer_id) else {
+            let Some(active_guard) = try_claim_outbound(&pairings.active, &peer.peer_id) else {
                 continue;
             };
 
@@ -673,18 +712,19 @@ fn static_dial_loop(
             backoffs.insert(peer.peer_id.clone(), (delay, Instant::now() + delay));
 
             let identity = identity.clone();
-            let ctx = ctx.clone();
+            let pairings = pairings.clone();
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
-                let _ = connect_and_sync_with_cancel(
-                    &identity,
-                    &peer,
-                    &addr,
-                    &ctx,
-                    &stop,
-                    active_guard.cancel_flag(),
-                );
-                drop(active_guard);
+                pairings.run_session(active_guard, |cancel| {
+                    let _ = connect_and_sync_with_cancel(
+                        &identity,
+                        &peer,
+                        &addr,
+                        &pairings.ctx,
+                        &stop,
+                        cancel,
+                    );
+                });
             });
         }
 
@@ -692,14 +732,7 @@ fn static_dial_loop(
     }
 }
 
-fn mdns_loop(
-    listen_port: u16,
-    identity: PeerIdentity,
-    ctx: SyncContext,
-    peers: Arc<RwLock<PeerStore>>,
-    active_peers: ActivePeers,
-    stop: Arc<AtomicBool>,
-) {
+fn mdns_loop(listen_port: u16, identity: PeerIdentity, pairings: Pairings, stop: Arc<AtomicBool>) {
     let Ok(sock) = bind_mdns_socket() else {
         return;
     };
@@ -710,7 +743,8 @@ fn mdns_loop(
     while !stop.load(Ordering::Relaxed) {
         let now_secs = now_unix_secs();
         if Instant::now() >= next_announce {
-            let tags: Vec<String> = peers
+            let tags: Vec<String> = pairings
+                .store
                 .read()
                 .map(|guard| {
                     let w = current_window(now_secs);
@@ -739,26 +773,28 @@ fn mdns_loop(
                 if let Some(ann) = parse_announcement_packet(&buf[..n])
                     && ann.port != 0
                 {
-                    let matched = peers.read().ok().and_then(|guard| {
+                    let matched = pairings.store.read().ok().and_then(|guard| {
                         match_announcement(&ann, src.ip(), &guard.peers, now_secs)
                             .map(|(p, addr)| (p.clone(), addr))
                     });
                     if let Some((peer, addr)) = matched
-                        && let Some(active_guard) = try_claim_outbound(&active_peers, &peer.peer_id)
+                        && let Some(active_guard) =
+                            try_claim_outbound(&pairings.active, &peer.peer_id)
                     {
                         let identity = identity.clone();
-                        let ctx = ctx.clone();
+                        let pairings = pairings.clone();
                         let stop = Arc::clone(&stop);
                         thread::spawn(move || {
-                            let _ = connect_and_sync_with_cancel(
-                                &identity,
-                                &peer,
-                                &addr.to_string(),
-                                &ctx,
-                                &stop,
-                                active_guard.cancel_flag(),
-                            );
-                            drop(active_guard);
+                            pairings.run_session(active_guard, |cancel| {
+                                let _ = connect_and_sync_with_cancel(
+                                    &identity,
+                                    &peer,
+                                    &addr.to_string(),
+                                    &pairings.ctx,
+                                    &stop,
+                                    cancel,
+                                );
+                            });
                         });
                     }
                 }

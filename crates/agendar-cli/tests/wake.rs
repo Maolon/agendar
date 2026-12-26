@@ -22,7 +22,8 @@ fn declare(env: &CliEnv) {
     );
 }
 
-fn write_config(env: &CliEnv, executable: &str) {
+fn write_config(env: &CliEnv) {
+    let executable = env.root.path().join("agendar-wake-test-harness");
     let config = json!({
         "v": 1,
         "enabled": true,
@@ -97,7 +98,7 @@ fn a_request_from_the_cli_is_answered_by_the_next_tick() {
     let mut env = CliEnv::new("wake");
     env.init();
     declare(&env);
-    write_config(&env, "/nonexistent/agendar-wake-test-harness");
+    write_config(&env);
 
     let tick = expect_success(&env.run(&["wake", "tick"]), "wake tick");
     assert_eq!(tick["data"]["advertised"], json!([env.project]));
@@ -167,7 +168,7 @@ fn the_steward_runs_the_wake_tick_only_when_enabled() {
     let steward = expect_success(&env.run(&["steward", "--once"]), "steward");
     assert_eq!(steward["data"]["wake"], Value::Null);
     assert_eq!(env.count_kind("host.wake_ready"), 0);
-    write_config(&env, "/nonexistent/agendar-wake-test-harness");
+    write_config(&env);
     let steward = expect_success(&env.run(&["steward", "--once"]), "steward");
     assert_eq!(steward["data"]["wake"]["enabled"], true);
     assert_eq!(env.count_kind("host.wake_ready"), 1);
@@ -180,7 +181,7 @@ fn status_tells_the_wake_mode_and_inspect_replays_the_decisions() {
     let mut env = CliEnv::new("wake");
     env.init();
     declare(&env);
-    write_config(&env, "/nonexistent/agendar-wake-test-harness");
+    write_config(&env);
     expect_success(&env.run(&["wake", "tick"]), "wake tick");
     let status = expect_success(&env.run(&["wake", "status"]), "wake status");
     assert_eq!(status["data"]["armed_projects"], json!([env.project]));

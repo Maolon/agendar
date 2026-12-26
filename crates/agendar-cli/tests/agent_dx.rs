@@ -86,7 +86,9 @@ fn a_plain_init_registers_a_generic_session_and_returns_its_prefix() {
     let prefix = init["data"]["context_prefix"].as_str().expect("a prefix");
     assert!(prefix.contains(&session), "{prefix}");
     assert!(
-        prefix.contains("--project 'demo'") || prefix.contains("--project demo"),
+        ["--project 'demo'", "--project \"demo\"", "--project demo"]
+            .iter()
+            .any(|project| prefix.contains(project)),
         "{prefix}"
     );
     let runtime = env.service().runtime().expect("runtime");

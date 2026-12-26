@@ -14,10 +14,9 @@ use crate::duplex::Duplex;
 use crate::gc::run_overlay_gc;
 use crate::protocol::{BlobGetMsg, Frame, write_frame};
 use crate::sync::{
-    DeltaOutcome, FRAME_IO_TIMEOUT, MAX_SEEDED_BLOB_GETS, PollFrame, SyncContext,
-    apply_incoming_blob, apply_incoming_delta, build_local_hello, handle_blob_get,
-    init_send_offsets, missing_cached_blob_requests, queue_blob_gets, read_frame_blocking,
-    read_frame_poll_with, send_relay_deltas, validate_hello,
+    DeltaOutcome, FRAME_IO_TIMEOUT, MissingBlobs, PollFrame, SyncContext, apply_incoming_blob,
+    apply_incoming_delta, build_local_hello, handle_blob_get, init_send_offsets, queue_blob_gets,
+    read_frame_blocking, read_frame_poll_with, send_relay_deltas, validate_hello,
 };
 use crate::tls::{build_mtls_client_config, peer_server_name};
 use crate::{HANDSHAKE_TIMEOUT, PeerError, Result};
@@ -239,11 +238,8 @@ fn run_session(
     let tls = &mut Duplex::new(tls);
     let mut remote_watermarks = remote_hello.watermarks;
     let mut send_offsets = init_send_offsets(ctx, &remote_host, &remote_watermarks)?;
-    let mut pending_blob_gets: VecDeque<BlobGetMsg> = if pull {
-        missing_cached_blob_requests(ctx, MAX_SEEDED_BLOB_GETS).into()
-    } else {
-        VecDeque::new()
-    };
+    let mut missing_blobs = MissingBlobs::default();
+    let mut pending_blob_gets: VecDeque<BlobGetMsg> = VecDeque::new();
     let mut expected_blobs: HashMap<String, String> = HashMap::new();
     let rtt_floor = rtt.saturating_mul(2).min(MAX_QUIET);
 
@@ -272,6 +268,9 @@ fn run_session(
         }
 
         if pull {
+            if expected_blobs.is_empty() && pending_blob_gets.is_empty() {
+                pending_blob_gets.extend(missing_blobs.next_batch(ctx));
+            }
             while let Some(req) = pending_blob_gets.pop_front() {
                 expected_blobs.insert(req.rel_path.clone(), req.expected_sha256.clone());
                 write_frame(tls, &Frame::BlobGet(req))?;

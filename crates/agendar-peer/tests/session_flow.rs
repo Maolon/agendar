@@ -13,7 +13,8 @@ use agendar_core::model::{HostId, Sha256};
 use agendar_core::runtime::{HostIdentity, LocalPaths};
 use agendar_core::vault::paths::Vault;
 use agendar_core::vault::writer::{Clock, SystemClock, UlidIdSource};
-use agendar_peer::config::{PeerIdentity, ensure_peer_cache_dir};
+use agendar_peer::client::sync_once;
+use agendar_peer::config::{PeerConfig, PeerIdentity, PeerStore, ensure_peer_cache_dir};
 use agendar_peer::daemon::{DaemonOptions, PeerDaemon};
 use agendar_peer::pairing::{PairingInvite, join_invite};
 use agendar_peer::sync::{SyncContext, run_peer_session};
@@ -231,6 +232,104 @@ fn an_attachment_the_peer_gets_later_is_asked_for_again() {
     write(&a, &blob, &image);
     session.wait("the late image", || holds(&b.cache, &blob, &image));
     session.finish();
+}
+
+fn event_naming(host: &Host, sha: &Sha256) -> String {
+    format!(
+        "{{\"blob\":{{\"host\":\"{}\",\"sha256\":\"{}\",\"ext\":\"png\"}}}}\n",
+        host.id.as_str(),
+        sha.as_str()
+    )
+}
+
+fn events_cached_without_their_images(a: &Host, b: &Host) -> Vec<(String, Vec<u8>)> {
+    let mut events = String::new();
+    let mut images = Vec::new();
+    for number in 0..210_u32 {
+        let image = format!("image {number}").into_bytes();
+        let sha = Sha256::from_bytes(&image);
+        events.push_str(&event_naming(a, &sha));
+        if number >= 70 {
+            let blob = format!("projects/demo/{}/blobs/{}.png", a.id.as_str(), sha.as_str());
+            write(a, &blob, &image);
+            images.push((blob, image));
+        }
+    }
+    let rel = stream(a, 102);
+    write(a, &rel, events.as_bytes());
+    let cached = b.cache.join(&rel);
+    fs::create_dir_all(cached.parent().expect("parent")).expect("mkdir");
+    fs::write(cached, events.as_bytes()).expect("cached events");
+    images
+}
+
+#[test]
+fn a_session_asks_for_every_missing_image_past_the_ones_nobody_has() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (a, b) = hosts(temp.path());
+    let images = events_cached_without_their_images(&a, &b);
+    let session = Session::start(&a, &b);
+    session.wait("every image", || {
+        images
+            .iter()
+            .all(|(rel, bytes)| holds(&b.cache, rel, bytes))
+    });
+    session.finish();
+}
+
+#[test]
+fn one_pull_asks_for_every_missing_image_past_the_ones_nobody_has() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (a, b) = hosts(temp.path());
+    let images = events_cached_without_their_images(&a, &b);
+    let session = Session::start(&a, &b);
+    session.stop.store(true, Ordering::Relaxed);
+    let address = session.daemon.local_addr().to_string();
+    session.client.join().expect("thread").expect("session");
+    for (rel, _) in &images {
+        let _ = fs::remove_file(b.cache.join(rel));
+    }
+
+    let mut store = PeerStore::load(&b.local).expect("store");
+    store.peers[0].static_addr = Some(address);
+    store.save(&b.local).expect("save");
+    PeerConfig {
+        enabled: true,
+        ..PeerConfig::default()
+    }
+    .save(&b.local)
+    .expect("enable");
+    let report = sync_once(&b.local, &b.vault, &b.id, true, Duration::from_secs(20)).expect("pull");
+    assert!(report.outcomes[0].error.is_none(), "{report:?}");
+    assert_eq!(report.blobs_received as usize, images.len(), "{report:?}");
+    session.daemon.stop();
+}
+
+#[test]
+fn removing_a_connected_device_ends_its_session_and_leaves_nothing_of_it() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (a, b) = hosts(temp.path());
+    let before = stream(&b, 103);
+    write(&b, &before, b"{\"text\":\"before\"}\n");
+    let session = Session::start(&a, &b);
+    session.wait("the first event", || a.cache.join(&before).exists());
+
+    let mut store = PeerStore::load(&a.local).expect("store");
+    let removed = store.peers.remove(0);
+    store.save(&a.local).expect("save");
+    write(&b, &stream(&b, 104), b"{\"text\":\"after\"}\n");
+
+    let started = Instant::now();
+    while !session.client.is_finished() || session.daemon.active_session_count() > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{} is still connected",
+            removed.peer_id
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_dir(&a.cache).expect("cache").count(), 0);
+    session.daemon.stop();
 }
 
 #[test]
