@@ -127,6 +127,7 @@ fn broken_standalone_manifest_is_path_free_and_does_not_hide_other_packs() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn precedence_is_user_then_embedded_then_theme_attach_then_fallback() {
     let root = tempfile::tempdir().unwrap();
     write_standalone(root.path(), "user", "user.engine", b"user");
@@ -185,6 +186,7 @@ fn precedence_is_user_then_embedded_then_theme_attach_then_fallback() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn each_skipped_candidate_has_one_note_and_the_next_tier_wins() {
     let root = tempfile::tempdir().unwrap();
     let embedded = Some(manifest(
@@ -326,6 +328,7 @@ fn attachment_digest_has_an_independent_canonical_vector_and_sorted_grants() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn theme_grants_are_exact_digest_inputs_and_hash_mismatch_falls_back() {
     let root = tempfile::tempdir().unwrap();
     write_standalone(root.path(), "checker", "example.engine", b"plugin");
@@ -452,6 +455,7 @@ fn removal_never_follows_a_pack_or_plugins_root_symlink() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn confirmed_removal_deletes_the_folder_record_and_resolves_the_next_candidate() {
     let root = tempfile::tempdir().unwrap();
     write_standalone(root.path(), "checker", "example.engine", b"plugin");

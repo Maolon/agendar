@@ -10,13 +10,14 @@ use agendar_core::runtime::LocalPaths;
 use agendar_core::vault::paths::Vault;
 
 use crate::config::{PeerConfig, PeerIdentity, PeerStore, PinnedPeer, ensure_peer_cache_dir};
+use crate::duplex::Duplex;
 use crate::gc::run_overlay_gc;
 use crate::protocol::{BlobGetMsg, Frame, write_frame};
 use crate::sync::{
     DeltaOutcome, FRAME_IO_TIMEOUT, MAX_SEEDED_BLOB_GETS, PollFrame, SyncContext,
     apply_incoming_blob, apply_incoming_delta, build_local_hello, handle_blob_get,
-    init_send_offsets, missing_cached_blob_requests, read_frame_blocking, read_frame_poll_with,
-    send_relay_deltas_counted, validate_hello,
+    init_send_offsets, missing_cached_blob_requests, queue_blob_gets, read_frame_blocking,
+    read_frame_poll_with, send_relay_deltas, validate_hello,
 };
 use crate::tls::{build_mtls_client_config, peer_server_name};
 use crate::{HANDSHAKE_TIMEOUT, PeerError, Result};
@@ -235,6 +236,7 @@ fn run_session(
     let remote_host = validate_hello(ctx, peer, &remote_hello)?;
     outcome.connected = true;
 
+    let tls = &mut Duplex::new(tls);
     let mut remote_watermarks = remote_hello.watermarks;
     let mut send_offsets = init_send_offsets(ctx, &remote_host, &remote_watermarks)?;
     let mut pending_blob_gets: VecDeque<BlobGetMsg> = if pull {
@@ -253,8 +255,8 @@ fn run_session(
         }
 
         if !push_done {
-            set_timeouts(&tls.sock, FRAME_IO_TIMEOUT.min(remaining_or_min(deadline)))?;
-            let stats = send_relay_deltas_counted(
+            set_timeouts(tls.sock(), FRAME_IO_TIMEOUT.min(remaining_or_min(deadline)))?;
+            let stats = send_relay_deltas(
                 ctx,
                 &remote_host,
                 &remote_watermarks,
@@ -263,7 +265,7 @@ fn run_session(
             )?;
             outcome.deltas_sent = outcome.deltas_sent.saturating_add(stats.deltas);
             outcome.bytes_sent = outcome.bytes_sent.saturating_add(stats.bytes);
-            if !stats.progressed {
+            if stats.deltas == 0 {
                 push_done = true;
                 last_frame = Instant::now();
             }
@@ -296,7 +298,7 @@ fn run_session(
         let Some(poll) = remaining(deadline, poll) else {
             break;
         };
-        tls.sock.set_read_timeout(Some(poll))?;
+        tls.sock().set_read_timeout(Some(poll))?;
 
         let frame = match read_frame_poll_with(tls, poll)? {
             PollFrame::Timeout => continue,
@@ -331,13 +333,7 @@ fn run_session(
                             .entry(delta.rel_path.clone())
                             .and_modify(|offset| *offset = (*offset).max(end))
                             .or_insert(end);
-                        for req in new_blob_requests {
-                            if !expected_blobs.contains_key(&req.rel_path)
-                                && !pending_blob_gets.iter().any(|p| p.rel_path == req.rel_path)
-                            {
-                                pending_blob_gets.push_back(req);
-                            }
-                        }
+                        queue_blob_gets(new_blob_requests, &expected_blobs, &mut pending_blob_gets);
                     }
                     DeltaOutcome::NeedResync => {
                         write_frame(tls, &Frame::Hello(build_local_hello(ctx)?))?;

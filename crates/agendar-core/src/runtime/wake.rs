@@ -1237,15 +1237,19 @@ fn fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn augmented_path(current: Option<&std::ffi::OsStr>, home: Option<&Path>) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = current
+    let dirs: Vec<PathBuf> = current
         .map(|path| std::env::split_paths(path).collect())
         .unwrap_or_default();
     #[cfg(unix)]
-    for dir in fallback_dirs(home) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
+    let dirs = {
+        let mut dirs = dirs;
+        for dir in fallback_dirs(home) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
-    }
+        dirs
+    };
     #[cfg(not(unix))]
     let _ = home;
     std::env::join_paths(&dirs).unwrap_or_else(|_| {

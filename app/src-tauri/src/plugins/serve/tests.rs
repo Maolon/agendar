@@ -259,15 +259,7 @@ fn mount_file_pairs_are_bound_and_dispose_revokes_every_url() {
 
 #[test]
 fn platform_allowlist_is_macos_only() {
-    let matrix = [
-        ("macos", cfg!(target_os = "macos")),
-        ("windows", cfg!(target_os = "windows")),
-        ("linux", cfg!(target_os = "linux")),
-    ];
     assert_eq!(plugins_enabled(), cfg!(target_os = "macos"));
-    for (platform, compiled) in matrix {
-        assert_eq!(compiled, platform == "macos");
-    }
 }
 
 fn directives(policy: &str) -> BTreeMap<String, String> {

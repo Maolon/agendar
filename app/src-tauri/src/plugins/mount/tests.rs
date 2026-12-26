@@ -166,6 +166,7 @@ fn standalone_request(theme: &str) -> ThemePluginRequest {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn theme_attachment_serves_exact_verified_files_and_grants_after_disk_mutation() {
     let root = tempfile::tempdir().unwrap();
     write_standalone(root.path(), "checker");
@@ -229,6 +230,7 @@ fn theme_attachment_serves_exact_verified_files_and_grants_after_disk_mutation()
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plugins run on macOS only")]
 fn user_attachment_gets_no_theme_files_and_two_themes_get_independent_mounts() {
     let root = tempfile::tempdir().unwrap();
     write_standalone(root.path(), "checker");

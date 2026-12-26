@@ -4,6 +4,7 @@ pub mod cert;
 pub mod client;
 pub mod config;
 pub mod daemon;
+mod duplex;
 pub mod gc;
 pub mod mdns;
 pub mod pairing;

@@ -184,7 +184,7 @@ fn launch(path: &Path, reveal: bool) -> io::Result<()> {
         if reveal {
             command.arg("/select,");
         }
-        return command.arg(path).spawn().map(|_| ());
+        command.arg(path).spawn().map(|_| ())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     let status = Command::new("xdg-open")

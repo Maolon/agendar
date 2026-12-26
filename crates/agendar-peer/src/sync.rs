@@ -18,6 +18,7 @@ use agendar_core::vault::paths::{
 use agendar_core::vault::reader::read_complete_lines;
 
 use crate::config::PinnedPeer;
+use crate::duplex::Duplex;
 use crate::gc::hash_prefix;
 use crate::protocol::{
     BlobDataMsg, BlobGetMsg, DeltaMsg, Frame, HelloMsg, decode_frame, write_frame,
@@ -25,6 +26,8 @@ use crate::protocol::{
 use crate::{HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerError, Result};
 
 const DELTA_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_DELTA_BYTES: u64 = MAX_SERVED_BLOB_BYTES;
+const SEND_PASS_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_millis(80);
 pub(crate) const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -180,28 +183,32 @@ where
 
     let remote_host = validate_hello(ctx, peer, &remote_hello)?;
 
+    let tls = &mut Duplex::new(tls);
     let mut remote_watermarks = remote_hello.watermarks;
     let mut send_offsets = init_send_offsets(ctx, &remote_host, &remote_watermarks)?;
     let mut pending_blob_gets: VecDeque<BlobGetMsg> =
         missing_cached_blob_requests(ctx, MAX_SEEDED_BLOB_GETS).into();
     let mut expected_blobs: HashMap<String, String> = HashMap::new();
 
-    tls.sock.set_read_timeout(Some(POLL_TIMEOUT))?;
-    tls.sock.set_write_timeout(Some(FRAME_IO_TIMEOUT))?;
+    tls.sock().set_read_timeout(Some(POLL_TIMEOUT))?;
+    tls.sock().set_write_timeout(Some(FRAME_IO_TIMEOUT))?;
 
     let mut pacer = ScanPacer::new(ctx.dirty_now());
     while !stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         let dirty = ctx.dirty_now();
         if pacer.due(dirty, Instant::now()) {
             ctx.relay_scans.fetch_add(1, Ordering::Relaxed);
-            let sent_any = send_relay_deltas(
+            let stats = send_relay_deltas(
                 ctx,
                 &remote_host,
                 &remote_watermarks,
                 &mut send_offsets,
                 tls,
             )?;
-            pacer.scanned(dirty, sent_any, Instant::now());
+            pacer.scanned(dirty, stats.deltas > 0, Instant::now());
+            if stats.more {
+                pacer.rescan();
+            }
         }
 
         while let Some(req) = pending_blob_gets.pop_front() {
@@ -232,9 +239,7 @@ where
                             .entry(delta.rel_path.clone())
                             .and_modify(|offset| *offset = (*offset).max(end))
                             .or_insert(end);
-                        for req in new_blob_requests {
-                            pending_blob_gets.push_back(req);
-                        }
+                        queue_blob_gets(new_blob_requests, &expected_blobs, &mut pending_blob_gets);
                     }
                     DeltaOutcome::NeedResync => {
                         let resync = build_local_hello(ctx)?;
@@ -435,7 +440,7 @@ pub fn apply_incoming_delta(
             let (vp, _) = vault_file
                 .as_ref()
                 .expect("vault_len > 0 implies vault_file");
-            let mut seeded = read_exact_prefix(vp, delta.byte_start)?;
+            let mut seeded = read_range(vp, 0, delta.byte_start)?;
             seeded.extend_from_slice(&delta.bytes);
             atomic_write_cache_file(&ctx.peer_cache_dir, &target, &seeded)?;
             wrote = true;
@@ -503,11 +508,12 @@ fn materialized_vault_file(vault_root: &Path, rel_path: &str) -> Option<(PathBuf
     Some((path, meta.len()))
 }
 
-fn read_exact_prefix(path: &Path, len: u64) -> Result<Vec<u8>> {
-    let cap = usize::try_from(len)
-        .map_err(|_| PeerError::Validation("segment prefix length overflow".into()))?;
+fn read_range(path: &Path, start: u64, end: u64) -> Result<Vec<u8>> {
+    let len = usize::try_from(end - start)
+        .map_err(|_| PeerError::Validation("segment range length overflow".into()))?;
     let mut file = File::open(path)?;
-    let mut buf = vec![0u8; cap];
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
     file.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -740,26 +746,14 @@ fn compute_initial_offset(
     }
 }
 
-fn send_relay_deltas<W: Write>(
-    ctx: &SyncContext,
-    remote_host: &HostId,
-    remote_watermarks: &BTreeMap<String, (u64, String)>,
-    send_offsets: &mut HashMap<String, u64>,
-    writer: &mut W,
-) -> Result<bool> {
-    let stats =
-        send_relay_deltas_counted(ctx, remote_host, remote_watermarks, send_offsets, writer)?;
-    Ok(stats.deltas > 0)
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SendStats {
     pub deltas: u32,
     pub bytes: u64,
-    pub progressed: bool,
+    pub more: bool,
 }
 
-pub(crate) fn send_relay_deltas_counted<W: Write>(
+pub(crate) fn send_relay_deltas<W: Write>(
     ctx: &SyncContext,
     remote_host: &HostId,
     remote_watermarks: &BTreeMap<String, (u64, String)>,
@@ -779,37 +773,36 @@ pub(crate) fn send_relay_deltas_counted<W: Write>(
         if offset >= seg.len {
             continue;
         }
+        if stats.bytes >= SEND_PASS_BYTES {
+            stats.more = true;
+            break;
+        }
         let Ok(batch) = read_complete_lines(&seg.path, offset, DELTA_CHUNK_BYTES) else {
             continue;
         };
-        if batch.lines.is_empty() {
+        let Some(end) = batch
+            .lines
+            .iter()
+            .map(|line| line.end)
+            .take_while(|end| end - offset <= MAX_DELTA_BYTES)
+            .last()
+        else {
             continue;
-        }
-        let mut payload = Vec::new();
-        let byte_start = batch.lines[0].start;
-        for line in &batch.lines {
-            if line.oversized {
-                continue;
-            }
-            payload.extend_from_slice(&line.bytes);
-        }
-        if !payload.is_empty() {
-            let len = payload.len() as u64;
-            write_frame(
-                writer,
-                &Frame::Delta(DeltaMsg {
-                    rel_path: seg.rel_path.clone(),
-                    byte_start,
-                    bytes: payload,
-                }),
-            )?;
-            stats.deltas = stats.deltas.saturating_add(1);
-            stats.bytes = stats.bytes.saturating_add(len);
-        }
-        if batch.next_offset > offset {
-            stats.progressed = true;
-        }
-        send_offsets.insert(seg.rel_path, batch.next_offset);
+        };
+        let Ok(bytes) = read_range(&seg.path, offset, end) else {
+            continue;
+        };
+        write_frame(
+            writer,
+            &Frame::Delta(DeltaMsg {
+                rel_path: seg.rel_path.clone(),
+                byte_start: offset,
+                bytes,
+            }),
+        )?;
+        stats.deltas = stats.deltas.saturating_add(1);
+        stats.bytes = stats.bytes.saturating_add(end - offset);
+        send_offsets.insert(seg.rel_path, end);
     }
     Ok(stats)
 }
@@ -974,6 +967,20 @@ pub(crate) const MAX_SERVED_BLOB_BYTES: u64 = (MAX_FRAME_BYTES - 64 * 1024) as u
 
 pub(crate) const MAX_SEEDED_BLOB_GETS: usize = 64;
 
+pub(crate) fn queue_blob_gets(
+    found: Vec<BlobGetMsg>,
+    expected: &HashMap<String, String>,
+    pending: &mut VecDeque<BlobGetMsg>,
+) {
+    for req in found {
+        if !expected.contains_key(&req.rel_path)
+            && !pending.iter().any(|held| held.rel_path == req.rel_path)
+        {
+            pending.push_back(req);
+        }
+    }
+}
+
 pub(crate) fn missing_cached_blob_requests(ctx: &SyncContext, limit: usize) -> Vec<BlobGetMsg> {
     let mut reqs: Vec<BlobGetMsg> = Vec::new();
     if limit == 0 {
@@ -1065,7 +1072,7 @@ pub(crate) fn read_frame_blocking<R: Read>(reader: &mut R) -> Result<Option<Fram
     crate::protocol::read_frame(reader)
 }
 
-fn read_frame_poll<C, S>(tls: &mut StreamOwned<C, TcpStream>) -> Result<PollFrame>
+fn read_frame_poll<C, S>(tls: &mut Duplex<'_, C, S>) -> Result<PollFrame>
 where
     C: DerefMut + Deref<Target = ConnectionCommon<S>>,
     S: SideData,
@@ -1074,7 +1081,7 @@ where
 }
 
 pub(crate) fn read_frame_poll_with<C, S>(
-    tls: &mut StreamOwned<C, TcpStream>,
+    tls: &mut Duplex<'_, C, S>,
     poll_timeout: Duration,
 ) -> Result<PollFrame>
 where
@@ -1095,19 +1102,19 @@ where
         Err(e) => return Err(PeerError::Io(e)),
     }
 
-    tls.sock.set_read_timeout(Some(FRAME_IO_TIMEOUT))?;
+    tls.sock().set_read_timeout(Some(FRAME_IO_TIMEOUT))?;
     let mut len_buf = [first[0], 0, 0, 0];
     tls.read_exact(&mut len_buf[1..])?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
-        let _ = tls.sock.set_read_timeout(Some(poll_timeout));
+        let _ = tls.sock().set_read_timeout(Some(poll_timeout));
         return Err(PeerError::Protocol(format!(
             "invalid frame length {len} (max {MAX_FRAME_BYTES})"
         )));
     }
     let mut payload = vec![0u8; len];
     tls.read_exact(&mut payload)?;
-    tls.sock.set_read_timeout(Some(poll_timeout))?;
+    tls.sock().set_read_timeout(Some(poll_timeout))?;
     decode_frame(&payload).map(PollFrame::Frame)
 }
 
