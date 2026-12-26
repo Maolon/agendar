@@ -4762,7 +4762,7 @@ fn an_untracked_window_shows_its_linked_project() {
         &fixture.data,
         "claude_code:plain",
         "claude_code",
-        &repo.join("src"),
+        &repo.join("src").canonicalize().expect("canonical"),
         None,
         Observation::State(PresenceState::Waiting),
         now,
@@ -6615,7 +6615,7 @@ fn the_owner_arms_this_computer_and_asks_it_to_wake_an_agent() {
                 "label": "/bin/sh -c",
                 "harness": "claude_code",
                 "driver": "cli_headless",
-                "executable": "/nonexistent/agendar-app-wake-test",
+                "executable": fixture._root.path().join("agendar-app-wake-test"),
                 "cwd": fixture._root.path().join("repo"),
                 "projects": ["demo"],
             }

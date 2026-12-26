@@ -623,7 +623,17 @@ fn refuse_broad_link(canonical: &Path, home: Option<&Path>) -> Result<()> {
 
 const PRIVATE_ALIASES: &[&str] = &["var", "tmp", "etc"];
 
+#[cfg(windows)]
+fn without_verbatim_disk(path: &Path) -> PathBuf {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let path = &*without_verbatim_disk(path);
     let mut parts: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
@@ -737,6 +747,19 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().expect("temporary directory")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_folder_equals_the_plain_path_an_agent_reports() {
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"\\?\C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
     }
 
     #[test]

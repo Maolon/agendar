@@ -419,7 +419,9 @@ fn antigravity_reads_usage_times_steps_and_dedups_across_databases() {
         ],
         &[],
     );
-    let ws = format!("[\"file://{}/work/app\"]", home.path().display());
+    let folder = home.path().join("work").join("app");
+    let ws =
+        serde_json::json!([url::Url::from_file_path(&folder).expect("url").as_str()]).to_string();
     summaries_db(
         &root.join("conversation_summaries.db"),
         &[("conv-a", &ws, None), ("conv-b", "[]", Some("conv-a"))],
@@ -617,8 +619,9 @@ fn an_old_cache_gains_sessions_and_stays_usable_by_an_older_build() {
     let data = tempfile::tempdir().expect("data");
     let now = now_ms();
     let hour = now - HOUR - (now - HOUR).rem_euclid(HOUR);
-    let first = home.path().join(".claude/projects/-w/s1.jsonl");
-    let second = home.path().join(".claude/projects/-w/s2.jsonl");
+    let sessions = home.path().join(".claude").join("projects").join("-w");
+    let first = sessions.join("s1.jsonl");
+    let second = sessions.join("s2.jsonl");
     write(
         &first,
         &claude_line(now - HOUR, "/w/a", "s1", "m1", Some("r1"), 5, 5),

@@ -189,6 +189,7 @@ where
     let mut pending_blob_gets: VecDeque<BlobGetMsg> =
         missing_cached_blob_requests(ctx, MAX_SEEDED_BLOB_GETS).into();
     let mut expected_blobs: HashMap<String, String> = HashMap::new();
+    let mut blob_retries = BlobRetries::default();
 
     tls.sock().set_read_timeout(Some(POLL_TIMEOUT))?;
     tls.sock().set_write_timeout(Some(FRAME_IO_TIMEOUT))?;
@@ -211,6 +212,11 @@ where
             }
         }
 
+        queue_blob_gets(
+            blob_retries.take_due(ctx, Instant::now()),
+            &expected_blobs,
+            &mut pending_blob_gets,
+        );
         while let Some(req) = pending_blob_gets.pop_front() {
             expected_blobs.insert(req.rel_path.clone(), req.expected_sha256.clone());
             write_frame(tls, &Frame::BlobGet(req))?;
@@ -258,6 +264,8 @@ where
                         )));
                     };
                     apply_incoming_blob(ctx, &remote_host, &data, &expected)?;
+                    let found = !data.bytes.is_empty();
+                    blob_retries.answered(data.rel_path, expected, found, Instant::now());
                 }
             },
         }
@@ -967,6 +975,56 @@ pub(crate) const MAX_SERVED_BLOB_BYTES: u64 = (MAX_FRAME_BYTES - 64 * 1024) as u
 
 pub(crate) const MAX_SEEDED_BLOB_GETS: usize = 64;
 
+const FIRST_BLOB_RETRY: Duration = Duration::from_secs(1);
+const LAST_BLOB_RETRY: Duration = Duration::from_secs(64);
+
+struct BlobRetry {
+    sha256: String,
+    wait: Duration,
+    due: Instant,
+}
+
+#[derive(Default)]
+struct BlobRetries(HashMap<String, BlobRetry>);
+
+impl BlobRetries {
+    fn answered(&mut self, rel_path: String, sha256: String, found: bool, now: Instant) {
+        if found {
+            self.0.remove(&rel_path);
+            return;
+        }
+        let wait = self.0.get(&rel_path).map_or(FIRST_BLOB_RETRY, |retry| {
+            (retry.wait * 2).min(LAST_BLOB_RETRY)
+        });
+        let due = now + wait;
+        self.0.insert(rel_path, BlobRetry { sha256, wait, due });
+    }
+
+    fn take_due(&mut self, ctx: &SyncContext, now: Instant) -> Vec<BlobGetMsg> {
+        let mut due = Vec::new();
+        self.0.retain(|rel_path, retry| {
+            if retry.due > now {
+                return true;
+            }
+            if blob_is_held(ctx, rel_path) {
+                return false;
+            }
+            retry.due = now + LAST_BLOB_RETRY;
+            due.push(BlobGetMsg {
+                rel_path: rel_path.clone(),
+                expected_sha256: retry.sha256.clone(),
+            });
+            true
+        });
+        due
+    }
+}
+
+fn blob_is_held(ctx: &SyncContext, rel_path: &str) -> bool {
+    materialized_vault_file(ctx.vault.root(), rel_path).is_some()
+        || contained_path(&ctx.peer_cache_dir, rel_path).is_ok_and(|path| path.exists())
+}
+
 pub(crate) fn queue_blob_gets(
     found: Vec<BlobGetMsg>,
     expected: &HashMap<String, String>,
@@ -1038,11 +1096,7 @@ fn collect_blob_refs_from_json(
                     (Sha256::parse(sha), parse_blob_ext(ext))
             {
                 let rel = blob_relative_path(project, origin_host, &parsed_sha, parsed_ext);
-                let in_vault = materialized_vault_file(ctx.vault.root(), &rel).is_some();
-                let in_cache = contained_path(&ctx.peer_cache_dir, &rel)
-                    .map(|p| p.exists())
-                    .unwrap_or(false);
-                if !in_vault && !in_cache {
+                if !blob_is_held(ctx, &rel) {
                     out.push(BlobGetMsg {
                         rel_path: rel,
                         expected_sha256: parsed_sha.as_str().to_owned(),

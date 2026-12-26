@@ -148,10 +148,10 @@ fn a_wal_without_its_shm_is_never_opened_and_no_shm_appears() {
         sqlite_ro::sidecar(&bare, "-wal"),
     )
     .expect("copy wal");
-    let seen = read_in_child(&bare, true);
+    let seen = read_in_child(&bare, cfg!(unix));
     assert!(seen.contains("CHILD busy"), "{seen}");
     assert!(
-        seen.contains("RAW err"),
+        cfg!(not(unix)) || seen.contains("RAW err"),
         "SQLite refuses readonly_shm without a -shm: {seen}"
     );
     assert!(

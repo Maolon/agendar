@@ -98,6 +98,12 @@ impl Host {
     }
 }
 
+#[cfg(windows)]
+const SHELL_METACHARACTERS: &[char] = &[
+    ';', '|', '&', '$', '`', '<', '>', '{', '}', '*', '?', '!', '\'', '"', '#', '[', ']', '%', '^',
+];
+
+#[cfg(not(windows))]
 const SHELL_METACHARACTERS: &[char] = &[
     ';', '|', '&', '$', '`', '<', '>', '(', ')', '{', '}', '*', '?', '!', '\'', '"', '\\', '#',
     '~', '[', ']',
@@ -139,14 +145,21 @@ mod tests {
 
     #[test]
     fn usual_wake_programs_stay_valid() {
-        for ok in [
-            "claude",
-            "codex",
-            "/opt/homebrew/bin/claude",
-            "/Applications/Some App.app/Contents/MacOS/agent",
-            "/usr/local/bin/gemini-cli",
-            "node_20",
-        ] {
+        for ok in ["claude", "codex", "node_20"] {
+            assert_eq!(executable_problem(ok), None, "{ok}");
+        }
+        let absolute = if cfg!(windows) {
+            [
+                r"C:\Program Files (x86)\Agent\agent.exe",
+                r"C:\Users\me\AppData\Roaming\npm\claude.cmd",
+            ]
+        } else {
+            [
+                "/opt/homebrew/bin/claude",
+                "/Applications/Some App.app/Contents/MacOS/agent",
+            ]
+        };
+        for ok in absolute {
             assert_eq!(executable_problem(ok), None, "{ok}");
         }
     }

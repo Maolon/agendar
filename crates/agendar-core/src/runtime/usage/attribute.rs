@@ -386,9 +386,11 @@ mod tests {
             attribution.project_for("agy", &workspaces(&["/w/a", "/nowhere"]), 0),
             None
         );
-        assert_eq!(
-            file_uri_path("file:///home/me/My%20Repo"),
-            Some(PathBuf::from("/home/me/My Repo"))
-        );
+        let (uri, path) = if cfg!(windows) {
+            ("file:///C:/me/My%20Repo", r"C:\me\My Repo")
+        } else {
+            ("file:///home/me/My%20Repo", "/home/me/My Repo")
+        };
+        assert_eq!(file_uri_path(uri), Some(PathBuf::from(path)));
     }
 }

@@ -210,6 +210,30 @@ fn one_attachment_named_by_several_events_is_asked_for_once() {
 }
 
 #[test]
+fn an_attachment_the_peer_gets_later_is_asked_for_again() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (a, b) = hosts(temp.path());
+    let image = vec![9_u8; 5_000];
+    let sha = Sha256::from_bytes(&image);
+    let blob = format!("projects/demo/{}/blobs/{}.png", a.id.as_str(), sha.as_str());
+    let event = format!(
+        "{{\"blob\":{{\"host\":\"{}\",\"sha256\":\"{}\",\"ext\":\"png\"}}}}\n",
+        a.id.as_str(),
+        sha.as_str()
+    );
+    let rel = stream(&a, 101);
+    write(&a, &rel, event.as_bytes());
+
+    let session = Session::start(&a, &b);
+    session.wait("the event", || holds(&b.cache, &rel, event.as_bytes()));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!b.cache.join(&blob).exists());
+    write(&a, &blob, &image);
+    session.wait("the late image", || holds(&b.cache, &blob, &image));
+    session.finish();
+}
+
+#[test]
 fn two_hosts_with_much_to_send_each_other_both_finish() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (a, b) = hosts(temp.path());
