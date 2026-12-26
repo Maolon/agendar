@@ -1,7 +1,7 @@
 import { isApiError } from "../api/client";
-import { newRequestId } from "../api/format";
 import type { DropStepsRequest, FeatureState } from "../api/types";
 import { tx } from "../i18n";
+import { retriedRequests } from "./requests";
 
 export const DROP_NOTE_MAX = 240;
 
@@ -21,13 +21,15 @@ export function refusedIndex(error: unknown): number | null {
   return match ? Number(match[1]) : null;
 }
 
-export function dropRequests(): (project: string, nodes: string[], note: string) => DropStepsRequest {
-  let last: { key: string; id: string } | null = null;
-  return (project, nodes, note) => {
+export function dropRequests() {
+  const send = retriedRequests();
+  return <R>(
+    project: string,
+    nodes: string[],
+    note: string,
+    drop: (request: DropStepsRequest) => Promise<R>,
+  ): Promise<R> => {
     const trimmed = note.trim();
-    const body = { project, nodes, ...(trimmed ? { note: trimmed } : {}) };
-    const key = JSON.stringify(body);
-    if (last?.key !== key) last = { key, id: newRequestId() };
-    return { request_id: last.id, ...body };
+    return send({ project, nodes, ...(trimmed ? { note: trimmed } : {}) }, drop);
   };
 }

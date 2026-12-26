@@ -23,7 +23,7 @@ import { MailMarkdown, sameMailProps } from "./MailMarkdown";
 import { MediaViewer } from "./MediaViewer";
 import { BlobImage } from "./OptionImages";
 import { OriginatorChip } from "./OriginatorChip";
-import { stepRequests } from "./StepInspector";
+import { retriedRequests } from "../state/requests";
 import { TagPills } from "./TagPill";
 
 type ThreadWrite = (id: string, send: () => Promise<unknown>) => Promise<unknown>;
@@ -33,7 +33,7 @@ export function useThreadStatus(project: string, thread: MailThreadState, onRefr
   const client = useClient();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   const write = useContext(ThreadWriteContext);
   const resolved = thread.status === "resolved";
 
@@ -41,9 +41,7 @@ export function useThreadStatus(project: string, thread: MailThreadState, onRefr
     setBusy(true);
     setFailure(null);
     try {
-      await write(thread.id, () => client.mailSetStatus(
-        request.current({ project, thread_id: thread.id, status: resolved ? "open" : "resolved" }),
-      ));
+      await write(thread.id, () => request.current({ project, thread_id: thread.id, status: resolved ? "open" as const : "resolved" as const }, (request) => client.mailSetStatus(request)));
       await onRefresh();
     } catch (cause) {
       setFailure(cause instanceof Error ? cause.message : tx("mb.send_failed"));
@@ -60,7 +58,7 @@ export function useThreadArchive(project: string, thread: MailThreadState, onRef
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [armed, setArmed] = useState(false);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   const write = useContext(ThreadWriteContext);
   const archived = thread.archived === true;
 
@@ -84,7 +82,7 @@ export function useThreadArchive(project: string, thread: MailThreadState, onRef
   }
 
   const toggle = () =>
-    run(() => client.mailArchive(request.current({ project, thread_id: thread.id, archived: !archived })));
+    run(() => request.current({ project, thread_id: thread.id, archived: !archived }, (request) => client.mailArchive(request)));
 
   function remove(): void {
     if (!armed) {
@@ -92,7 +90,7 @@ export function useThreadArchive(project: string, thread: MailThreadState, onRef
       return;
     }
     setArmed(false);
-    void run(() => client.mailDelete(request.current({ project, thread_id: thread.id })));
+    void run(() => request.current({ project, thread_id: thread.id }, (request) => client.mailDelete(request)));
   }
 
   return { busy, failure, archived, armed, toggle, remove };
@@ -138,7 +136,7 @@ export function ArchiveButtons({
 export function useMarkRead(project: string, thread: MailThreadState, onRefresh: () => Promise<void> | void) {
   const client = useClient();
   const [failure, setFailure] = useState<string | null>(null);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   const sent = useRef<string | null>(null);
   const latest = thread.messages[thread.messages.length - 1]?.id;
 
@@ -149,7 +147,7 @@ export function useMarkRead(project: string, thread: MailThreadState, onRefresh:
     sent.current = key;
     setFailure(null);
     try {
-      await client.mailMarkRead(request.current({ project, thread_id: thread.id, read_up_to: latest }));
+      await request.current({ project, thread_id: thread.id, read_up_to: latest }, (request) => client.mailMarkRead(request));
       await onRefresh();
     } catch (cause) {
       sent.current = null;
@@ -372,7 +370,7 @@ export const MailMessage = memo(function MailMessage({
   const viewing = viewer !== null;
   const gallery = useMemo(() => viewing ? threadImageItems(thread) : [], [viewing, thread]);
   const [failure, setFailure] = useState<string | null>(null);
-  const edit = useRef(stepRequests());
+  const edit = useRef(retriedRequests());
   const status = useThreadStatus(slug, thread, onRefresh);
   const archive = useThreadArchive(slug, thread, onRefresh);
   const human = message.author.role === "human";
@@ -399,8 +397,7 @@ export const MailMessage = memo(function MailMessage({
   }
 
   async function saveEdit(mail: ComposedMail): Promise<boolean> {
-    await client.mailEdit(
-      edit.current({
+    await edit.current({
         project: slug,
         thread_id: thread.id,
         message_id: message.id,
@@ -408,8 +405,7 @@ export const MailMessage = memo(function MailMessage({
         ...(mail.attachmentsChanged
           ? { keep_attachments: mail.kept, ...(mail.images.length ? { new_images: mail.images } : {}) }
           : {}),
-      }),
-    );
+      }, (request) => client.mailEdit(request));
     await onRefresh();
     setEditing(false);
     return true;

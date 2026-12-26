@@ -16,7 +16,7 @@ import {
 } from "../state/mailDrafts";
 import { isTriageTag, MAX_MAIL_TAGS, orderTags, projectTags, withStandardTriageTags } from "../state/tags";
 import { composedArtifacts, MailComposer, type ComposedMail } from "./MailComposer";
-import { stepRequests } from "./StepInspector";
+import { retriedRequests } from "../state/requests";
 import { shortProjectTitle } from "./TrayPopover";
 
 function draftedProject(saved: StoredChannelMetaDraft | null, draftKey: string): string | undefined {
@@ -56,7 +56,7 @@ export function ChannelComposer({
   const destination = channels ? picked : undefined;
   const [node, setNode] = useState(() => initialNode ?? initialMeta.current?.node ?? "");
   const [pickingChannel, setPickingChannel] = useState(false);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   const insertTrigger = useRef<((kind: MentionKind) => void) | null>(null);
   const channelMenuRef = useRef<HTMLSpanElement | null>(null);
   const [selectedTags, setSelectedTags] = useState<string[]>(() => initialMeta.current?.tags ?? []);
@@ -139,15 +139,13 @@ export function ChannelComposer({
 
   async function send(mail: ComposedMail): Promise<boolean> {
     if (!slug) return false;
-    const data = await client.mailPost(
-      request.current({
+    const data = await request.current({
         project: slug,
         ...(node ? { node } : {}),
         body: mail.body,
         ...(mail.images.length ? { images: mail.images } : {}),
         ...composedArtifacts(mail),
-      }),
-    );
+      }, (request) => client.mailPost(request));
     setNode("");
     setTagError(null);
     clearChannelMetaDraft(metaKey);

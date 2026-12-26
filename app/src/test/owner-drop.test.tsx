@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, createClient, type Transport } from "../api/client";
 import { ClientContext } from "../api/store";
-import type { FeatureState, Graph, ProjectState, SessionState } from "../api/types";
+import type { DropStepsRequest, FeatureState, Graph, ProjectState, SessionState } from "../api/types";
 import { PlanMap } from "../components/PlanMap";
 import { StepDrop } from "../components/StepDrop";
 import { createFixtureTransport } from "../dev/fixtureTransport";
@@ -51,13 +51,23 @@ describe("dropSteps on the client", () => {
     expect(invoke).toHaveBeenCalledWith("drop_steps", request);
   });
 
-  it("repeats the request id for the same steps and note, and takes a new one when they change", () => {
-    const build = dropRequests();
-    const first = build("alpha", ["a/b"], " late ");
-    expect(first).toEqual({ request_id: first.request_id, project: "alpha", nodes: ["a/b"], note: "late" });
-    expect(build("alpha", ["a/b"], "late").request_id).toBe(first.request_id);
-    expect(build("alpha", ["a/b"], "").request_id).not.toBe(first.request_id);
-    expect(build("alpha", ["a/b"], "")).not.toHaveProperty("note");
+  it("repeats the request id until the drop succeeds, and takes a new one for any other drop", async () => {
+    const drop = dropRequests();
+    const sent: DropStepsRequest[] = [];
+    const attempt = (note: string, works: boolean) =>
+      drop("alpha", ["a/b"], note, async (request) => {
+        sent.push(request);
+        if (!works) throw new Error("no answer");
+      }).catch(() => undefined);
+    await attempt(" late ", false);
+    await attempt("late", true);
+    await attempt("late", true);
+    await attempt("", true);
+    expect(sent[0]).toEqual({ request_id: sent[0]!.request_id, project: "alpha", nodes: ["a/b"], note: "late" });
+    expect(sent[1]!.request_id).toBe(sent[0]!.request_id);
+    expect(sent[2]!.request_id).not.toBe(sent[0]!.request_id);
+    expect(sent[3]!.request_id).not.toBe(sent[2]!.request_id);
+    expect(sent[3]).not.toHaveProperty("note");
   });
 
   it("reads the refused step from the error's field", () => {

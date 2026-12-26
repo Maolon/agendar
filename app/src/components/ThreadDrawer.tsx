@@ -24,7 +24,7 @@ import {
 import { MailTagEditor } from "./MailTagEditor";
 import { OriginatorChip } from "./OriginatorChip";
 import { TagPill } from "./TagPill";
-import { stepRequests } from "./StepInspector";
+import { retriedRequests } from "../state/requests";
 import { WakeAction } from "./WakeAction";
 import { ViewStage } from "../motion";
 
@@ -59,7 +59,7 @@ export function ThreadDrawer({
 }: ThreadDrawerProps) {
   const client = useClient();
   const slug = project.summary.slug;
-  const reply = useRef(stepRequests());
+  const reply = useRef(retriedRequests());
   const write = useContext(ThreadWriteContext);
   const status = useThreadStatus(slug, thread, onRefresh);
   const archive = useThreadArchive(slug, thread, onRefresh);
@@ -97,15 +97,13 @@ export function ThreadDrawer({
   }, [thread.messages.length, incomingCount]);
 
   async function sendReply(mail: ComposedMail): Promise<boolean> {
-    await write(thread.id, () => client.mailPost(
-      reply.current({
+    await write(thread.id, () => reply.current({
         project: slug,
         thread_id: thread.id,
         body: mail.body,
         ...(mail.images.length ? { images: mail.images } : {}),
         ...composedArtifacts(mail),
-      }),
-    ));
+      }, (request) => client.mailPost(request)));
     bookmark.clear();
     await onRefresh();
     return true;

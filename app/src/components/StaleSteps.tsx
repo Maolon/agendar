@@ -4,7 +4,8 @@ import { ClientContext } from "../api/store";
 import type { FeatureState, ProjectState } from "../api/types";
 import { tx } from "../i18n";
 import { canDrop, DROP_NOTE_MAX, dropRequests, refusedIndex } from "../state/drop";
-import { canClose, canReopen, StepClose, StepReopen, stepRequests } from "./StepInspector";
+import { canClose, canReopen, StepClose, StepReopen } from "./StepInspector";
+import { retriedRequests } from "../state/requests";
 import { Icon, type IconName } from "./Icon";
 import { harnessLabel } from "./NowCards";
 import { StepDrop } from "./StepDrop";
@@ -124,8 +125,8 @@ export function StaleSteps({ project, steps, anchor, canMutate, onRefresh, onDet
   const [refused, setRefused] = useState<{ node: string; why: string } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const request = useRef(dropRequests());
-  const closing = useRef(stepRequests());
-  const reopening = useRef(stepRequests());
+  const closing = useRef(retriedRequests());
+  const reopening = useRef(retriedRequests());
   if (!steps.length) return null;
 
   const slug = project.summary.slug;
@@ -168,13 +169,13 @@ export function StaleSteps({ project, steps, anchor, canMutate, onRefresh, onDet
     const shared = trimmed ? { note: trimmed } : {};
     type Call = { nodes: string[]; run: (nodes: string[]) => Promise<unknown> };
     const all: Call[] = [
-      { nodes: of("drop"), run: (nodes) => client.dropSteps(request.current(slug, nodes, note)) },
+      { nodes: of("drop"), run: (nodes) => request.current(slug, nodes, note, (request) => client.dropSteps(request)) },
       {
         nodes: of("done"),
         run: (nodes) =>
-          client.closeSteps(closing.current({ project: slug, nodes, reason: "completed" as const, ...shared })),
+          closing.current({ project: slug, nodes, reason: "completed" as const, ...shared }, (request) => client.closeSteps(request)),
       },
-      { nodes: of("reopen"), run: (nodes) => client.reopenSteps(reopening.current({ project: slug, nodes, ...shared })) },
+      { nodes: of("reopen"), run: (nodes) => reopening.current({ project: slug, nodes, ...shared }, (request) => client.reopenSteps(request)) },
     ];
     const calls = all.filter((call) => call.nodes.length > 0);
     setBusy(true);

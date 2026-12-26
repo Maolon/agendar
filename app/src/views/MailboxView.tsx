@@ -38,7 +38,7 @@ import {
   useThreadStatus,
   useThreadArchive,
 } from "../components/MailMessage";
-import { stepRequests } from "../components/StepInspector";
+import { retriedRequests } from "../state/requests";
 import { TagFilter, TagPills } from "../components/TagPill";
 import { ThreadDrawer } from "../components/ThreadDrawer";
 import { WakeAction } from "../components/WakeAction";
@@ -875,7 +875,7 @@ const ThreadCard = memo(function ThreadCard({
   const loading = useThreadsLoading();
   const read = useMarkRead(slug, thread, onRefresh);
   const bookmark = useNewBookmark(thread);
-  const reply = useRef(stepRequests());
+  const reply = useRef(retriedRequests());
   const card = useRef<HTMLElement | null>(null);
   const latestReply = useRef<HTMLLIElement | null>(null);
   const latest = thread.messages[thread.messages.length - 1]?.id;
@@ -904,15 +904,13 @@ const ThreadCard = memo(function ThreadCard({
   const replyPlaceholder = status.resolved ? tx("mb.reply_reopens") : tx("mb.reply_ph");
 
   async function sendReply(mail: ComposedMail): Promise<boolean> {
-    await write(thread.id, () => client.mailPost(
-      reply.current({
+    await write(thread.id, () => reply.current({
         project: slug,
         thread_id: thread.id,
         body: mail.body,
         ...(mail.images.length ? { images: mail.images } : {}),
         ...composedArtifacts(mail),
-      }),
-    ));
+      }, (request) => client.mailPost(request)));
     await onRefresh();
     return true;
   }

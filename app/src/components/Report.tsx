@@ -31,7 +31,7 @@ import { CopyButton, MarkdownView, type LinkScope } from "./MarkdownView";
 import { MediaViewer, useReturnFocus, type ViewerItem } from "./MediaViewer";
 import { BlobImage } from "./OptionImages";
 import { ReportFrame } from "./ReportFrame";
-import { stepRequests } from "./StepInspector";
+import { retriedRequests } from "../state/requests";
 import { isVideoBlob, VideoPlayer } from "./VideoPlayer";
 
 export function isMarkdownBlob(blob: BlobRef | undefined, mime?: string | undefined): boolean {
@@ -211,7 +211,7 @@ export function ReportPanel({ project, blob, title, onClose, annotate, openRail,
   const [flashId, setFlashId] = useState<string | null>(null);
   const [posting, setPosting] = useState(false);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const requests = useRef(stepRequests());
+  const requests = useRef(retriedRequests());
   const mainRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -396,8 +396,7 @@ export function ReportPanel({ project, blob, title, onClose, annotate, openRail,
     const bodies = formatAnnotationsMarkdown(title, sha, sent, language);
     const threadId = annotate.threadId;
     try {
-      const result = await client.mailPost(
-        requests.current({
+      const result = await requests.current({
           project,
           ...(threadId
             ? { thread_id: threadId }
@@ -412,8 +411,7 @@ export function ReportPanel({ project, blob, title, onClose, annotate, openRail,
             ...(annotate.reportId ? { report_id: annotate.reportId } : {}),
             items: sent.map((draft) => ({ anchor: toWire(draft.anchor), text: draft.text })),
           },
-        }),
-      );
+        }, (request) => client.mailPost(request));
       clearDrafts(project, sha);
       setDrafts([]);
       setActiveId(null);

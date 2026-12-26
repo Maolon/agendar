@@ -10,6 +10,18 @@ use tempfile::TempDir;
 use agendar_core::model::{EventId, OptionId, ProjectSlug};
 use agendar_core::service::Service;
 
+pub fn feed(child: &mut std::process::Child, bytes: &[u8]) {
+    use std::io::Write as _;
+    let written = child.stdin.take().expect("stdin").write_all(bytes);
+    if let Err(error) = written {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "a silent hook may only stop reading"
+        );
+    }
+}
+
 pub struct CliEnv {
     pub root: TempDir,
     pub vault: PathBuf,

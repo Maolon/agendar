@@ -33,7 +33,7 @@ export function StepDrop({ project, feature, canMutate, onRefresh }: StepDropPro
     setPending(true);
     setFailure(null);
     try {
-      await client.dropSteps(request.current(project.summary.slug, [feature.node], note));
+      await request.current(project.summary.slug, [feature.node], note, (request) => client.dropSteps(request));
       setOpen(false);
       setNote("");
       onRefresh?.();

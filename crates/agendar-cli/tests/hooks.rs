@@ -1234,12 +1234,10 @@ fn a_claude_hook_inside_cursor_stays_silent() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(serde_json::to_vec(&input).expect("input").as_slice())
-        .expect("write");
+    support::feed(
+        &mut child,
+        serde_json::to_vec(&input).expect("input").as_slice(),
+    );
     let output = child.wait_with_output().expect("hook");
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty(), "no Claude context inside Cursor");
@@ -1286,12 +1284,10 @@ fn a_claude_hook_inside_grok_cli_stays_silent() {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().expect("spawn");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(serde_json::to_vec(&input).expect("input").as_slice())
-            .expect("write");
+        support::feed(
+            &mut child,
+            serde_json::to_vec(&input).expect("input").as_slice(),
+        );
         let output = child.wait_with_output().expect("hook");
         assert_eq!(output.status.code(), Some(0), "{action} exited non-zero");
         assert!(

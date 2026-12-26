@@ -122,7 +122,7 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
       const nodes = drops.map((step) => step.node);
       if (nodes.length) {
         try {
-          await client.dropSteps(request.current(slug, nodes, note));
+          await request.current(slug, nodes, note, (request) => client.dropSteps(request));
         } catch (cause) {
           const node = nodes[refusedIndex(cause) ?? -1];
           if (node) setRefused({ [node]: reason(cause) });

@@ -398,6 +398,24 @@ describe("Threads channel (a project's Threads tab)", () => {
     expect(screen.getByRole("textbox", { name: "Message #alpha…" })).toBeInTheDocument();
   });
 
+  it("sends the same reply twice when the owner writes it twice", async () => {
+    const user = userEvent.setup();
+    const { client, ids } = renderChannel(["replied"], "beta");
+    const posts = () =>
+      client.calls
+        .filter((call) => call.command === "mail_post")
+        .map((call) => call.request as { body: string; request_id: string });
+    await user.click(within(channelMessage(ids.replied!)).getByRole("button", { name: "Reply in thread" }));
+    const box = () => within(drawer()).getByRole("textbox", { name: "Reply in thread…" });
+    for (const sent of [1, 2]) {
+      await user.type(box(), "ok{Meta>}{Enter}{/Meta}");
+      await waitFor(() => expect(posts()).toHaveLength(sent));
+      await waitFor(() => expect(box()).toHaveValue(""));
+    }
+    expect(posts().map((post) => post.body)).toEqual(["ok", "ok"]);
+    expect(posts()[1]!.request_id).not.toBe(posts()[0]!.request_id);
+  });
+
   it("opens a thread pane from the reply summary or Reply in thread, replies, and closes on Escape and ×", async () => {
     const user = userEvent.setup();
     const { client, ids } = renderChannel(["replied"], "beta");

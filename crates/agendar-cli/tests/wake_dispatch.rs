@@ -1,6 +1,5 @@
 mod support;
 
-use std::io::Write;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
@@ -37,12 +36,7 @@ fn feed(mut command: Command, event: &str, harness_session: &str, env: &CliEnv) 
         "hook_event_name": event,
         "stop_hook_active": true,
     });
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(serde_json::to_vec(&input).expect("input").as_slice())
-        .expect("write stdin");
+    support::feed(&mut child, &serde_json::to_vec(&input).expect("input"));
     child
 }
 

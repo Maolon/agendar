@@ -1,9 +1,10 @@
 import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { formatHostTag, newRequestId } from "../api/format";
+import { formatHostTag } from "../api/format";
 import { useClient } from "../api/store";
 import type { ActivityItem, CloseReason, FeatureState, ProjectState } from "../api/types";
 import { OverlayPortal } from "../motion";
 import { tx } from "../i18n";
+import { retriedRequests } from "../state/requests";
 import { formatDeadline } from "../state/agenda";
 import { useOpenInbox } from "../state/mailbox";
 import { canDrop, DROP_NOTE_MAX, droppedLabel } from "../state/drop";
@@ -27,15 +28,6 @@ export function canClose(feature: Pick<FeatureState, "progress">, reason: CloseR
 export function canReopen(feature: Pick<FeatureState, "progress" | "owner_close" | "claim">): boolean {
   if (feature.progress === "dropped" || feature.owner_close) return true;
   return feature.progress === "doing" && feature.claim !== undefined && feature.claim.state !== "held";
-}
-
-export function stepRequests() {
-  let last: { key: string; id: string } | null = null;
-  return <T extends object>(body: T): T & { request_id: string } => {
-    const key = JSON.stringify(body);
-    if (last?.key !== key) last = { key, id: newRequestId() };
-    return { request_id: last.id, ...body };
-  };
 }
 
 export type StepOutcome = CloseReason | "reopened";
@@ -90,7 +82,7 @@ export function StepClose({ project, feature, canMutate, onRefresh, compact = fa
   const [target, setTarget] = useState("");
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   const done = only !== "superseded" && canClose(feature, "completed");
   const superseded = only !== "completed" && canClose(feature, "superseded");
   if (!mode && !done && !superseded) return null;
@@ -108,15 +100,13 @@ export function StepClose({ project, feature, canMutate, onRefresh, compact = fa
     setFailure(null);
     const trimmed = note.trim();
     try {
-      await client.closeSteps(
-        request.current({
+      await request.current({
           project: project.summary.slug,
           nodes: [feature.node],
           reason,
           ...(reason === "superseded" && target ? { superseded_by: target } : {}),
           ...(trimmed ? { note: trimmed } : {}),
-        }),
-      );
+        }, (request) => client.closeSteps(request));
       leave();
       onRefresh?.(reason);
     } catch (cause) {
@@ -227,7 +217,7 @@ export function StepReopen({
   const [note, setNote] = useState("");
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const request = useRef(stepRequests());
+  const request = useRef(retriedRequests());
   if (!canReopen(feature)) return null;
 
   function leave(): void {
@@ -242,13 +232,11 @@ export function StepReopen({
     setFailure(null);
     const trimmed = note.trim();
     try {
-      await client.reopenSteps(
-        request.current({
+      await request.current({
           project: project.summary.slug,
           nodes: [feature.node],
           ...(trimmed ? { note: trimmed } : {}),
-        }),
-      );
+        }, (request) => client.reopenSteps(request));
       leave();
       onRefresh?.("reopened");
     } catch (cause) {
