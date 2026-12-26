@@ -1,10 +1,3 @@
-//! Delivery, Seen observation and review projections.
-//!
-//! Deliveries are immutable agent claims. A later `evidence.observed` event
-//! overlays Seen results without rewriting the delivery; reviews are retained
-//! with their own causal history/frontier and become pending again when a new
-//! observation the review never saw arrives.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::cards::{CheckResult, Criterion, ReviewVerdict};
@@ -16,7 +9,6 @@ use crate::model::state::{
 };
 use crate::reduce::CausalView;
 
-/// Raw delivery/observation/review events collected while folding one project.
 #[derive(Debug, Default)]
 pub struct EvidenceFold {
     pub deliveries: BTreeMap<EventId, Event>,
@@ -78,8 +70,6 @@ fn order_of(order_index: &BTreeMap<EventId, usize>, id: &EventId) -> usize {
     order_index.get(id).copied().unwrap_or(usize::MAX)
 }
 
-/// True when `later` causally observes `earlier` or is the same writer's later
-/// sequence. Timestamps alone never establish observation.
 fn observed_after(causal: &CausalView<'_>, later: &Event, earlier: &Event) -> bool {
     if later.id == earlier.id {
         return false;
@@ -118,7 +108,6 @@ fn effective_receipt<'a>(
         .and_then(|decision| decision.effective_receipt.as_ref())
 }
 
-/// Project every delivery of one project at the current evaluation time.
 pub fn finalize(
     fold: &EvidenceFold,
     decisions: &BTreeMap<EventId, DecisionState>,
@@ -147,12 +136,10 @@ pub fn finalize(
         let EventPayload::Delivery(body) = &event.payload else {
             continue;
         };
-        // A delivery of finished work no decision asked for has no receipt.
         let receipt_id = event.refs.receipt.clone();
         let receipt = match &receipt_id {
             Some(id) => match receipts.get(id) {
                 Some(receipt) => Some(receipt),
-                // The resolver keeps a delivery pending until its receipt exists.
                 None => continue,
             },
             None => None,
@@ -188,11 +175,11 @@ pub fn finalize(
             DeliveryState {
                 id: delivery_id.clone(),
                 node,
-                attempt: event.refs.attempt.clone().unwrap_or_else(|| {
-                    // The wire decoder requires an attempt reference; retain a
-                    // deterministic placeholder rather than dropping the event.
-                    event.id.clone()
-                }),
+                attempt: event
+                    .refs
+                    .attempt
+                    .clone()
+                    .unwrap_or_else(|| event.id.clone()),
                 receipt: receipt_id,
                 name: body.name.clone(),
                 demos: body.demos.clone(),
@@ -213,14 +200,12 @@ pub fn finalize(
     states
 }
 
-/// The delivery this one replaces, when it exists on the same feature.
 fn supersedes_on_feature(fold: &EvidenceFold, event: &Event) -> Option<EventId> {
     let previous = event.refs.supersedes.as_ref()?;
     let target = fold.deliveries.get(previous)?;
     (target.refs.node.is_some() && target.refs.node == event.refs.node).then(|| previous.clone())
 }
 
-/// The delivery's latest send-back by order, whatever happened after it.
 fn latest_send_back(
     fold: &EvidenceFold,
     delivery_id: &EventId,
@@ -371,8 +356,6 @@ fn project_reviews(
     let eligible: Vec<&Review<'_>> = history
         .iter()
         .filter(|review| {
-            // A delivery bound to a receipt is reviewed only while that
-            // receipt is current; one without a receipt has nothing to go stale.
             let receipt_current = match delivery.refs.receipt.as_ref() {
                 Some(bound) => {
                     current_receipt.as_ref() == Some(bound) && review.causes.contains(bound)
@@ -413,9 +396,6 @@ fn project_reviews(
     )
 }
 
-/// True when this project's raw events reference the exact blob. The media
-/// protocol and report reader only expose referenced bytes, never a guessed
-/// digest or an arbitrary Vault path.
 pub fn blob_referenced(
     events: &[Event],
     project: &ProjectSlug,
@@ -434,8 +414,6 @@ pub fn blob_referenced(
     })
 }
 
-/// Whether `blob` is (or was) the icon of `project`: the one path an SVG is
-/// served on.
 pub fn project_icon_referenced(events: &[Event], project: &ProjectSlug, blob: &BlobRef) -> bool {
     events.iter().any(|event| {
         &event.project == project
@@ -443,8 +421,6 @@ pub fn project_icon_referenced(events: &[Event], project: &ProjectSlug, blob: &B
     })
 }
 
-/// Nodes whose active delivery still needs a human review before downstream work
-/// may proceed, and nodes whose delivery has an accepted review.
 pub fn review_gates(
     deliveries: &BTreeMap<EventId, DeliveryState>,
 ) -> (BTreeSet<NodePath>, BTreeSet<NodePath>) {

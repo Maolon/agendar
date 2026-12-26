@@ -1,11 +1,12 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  /**
-   * Development only: "1" (the `pnpm dev` default) serves the fixture
-   * transport in a plain browser; "0" uses the native shell. Not set in builds.
-   */
   readonly VITE_AGENDAR_FIXTURES?: string;
+  readonly VITE_AGENDAR_MOCK_PLUGIN?: string;
+  readonly VITE_AGENDAR_DEV_PLUGIN_FIXTURE?: string;
+  readonly VITE_AGENDAR_DEV_PLUGIN_STAGE?: "atlas";
+  readonly VITE_AGENDAR_DEV_PLUGIN_DIAGNOSTICS?: "1";
+  readonly VITE_AGENDAR_DEV_PLUGIN_RETRY?: "1";
 }
 
 interface ImportMeta {

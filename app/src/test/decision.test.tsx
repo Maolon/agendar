@@ -7,7 +7,7 @@ import { ClientContext } from "../api/store";
 import { ICON_NAMES, Icon, PROJECT_GLYPHS, isIconName, isProjectGlyph } from "../components/Icon";
 import { initialUiState, uiReducer } from "../state/ui";
 import { useAnswerAction } from "../state/answer";
-import type { AnswerDecisionData, BlobRef, DecisionCard as DecisionCardDto, ReportState } from "../api/types";
+import type { AnswerDecisionData, BlobRef, Guard, DecisionCard as DecisionCardDto, ReportState } from "../api/types";
 import { Decision } from "../views/Decision";
 import {
   ASK_ONE,
@@ -28,16 +28,18 @@ function Harness({
   onAnswered = vi.fn(),
   onRefresh = vi.fn(),
   reports,
+  guard,
 }: {
   client: FakeClient;
   card: DecisionCardDto;
+  guard?: Guard;
   reports?: ReportState[];
   canMutate?: boolean;
   onAnswered?: (data: AnswerDecisionData) => void;
   onRefresh?: () => void;
 }) {
   const [ui, dispatch] = useReducer(uiReducer, initialUiState);
-  const decision = makeDecision(ASK_ONE, card);
+  const decision = makeDecision(ASK_ONE, card, guard ? { guard } : {});
   const project = makeProject("alpha");
   project.decisions = { [ASK_ONE]: decision };
   if (reports) project.reports = reports;
@@ -53,7 +55,6 @@ function Harness({
         canMutate={canMutate}
         ui={ui}
         onSelectOption={(optionId) => {
-          // A changed selection is a new action and disarms the prepared token.
           if (optionId !== ui.option_by_ask[decision.id]) action.invalidate(decision.id);
           dispatch({ type: "choose_option", ask: decision.id, option: optionId, explicit: true });
         }}
@@ -116,7 +117,6 @@ describe("decision view", () => {
     expect(primary?.textContent).toContain("Use harness adapters");
     expect(primary?.disabled).toBe(false);
     expect(screen.getByText("Already checked")).toBeInTheDocument();
-    // The answer bar stays pinned in reach, and the confidence level is copy, not an enum.
     expect(primary?.closest(".acts")?.classList.contains("dc-acts")).toBe(true);
     expect(container.querySelector(".recommendation")?.textContent).toMatch(/confidence (low|medium|high) —/);
   });
@@ -133,7 +133,6 @@ describe("decision view", () => {
     expect(primary().textContent).toContain("Send your answer");
     expect(primary().disabled).toBe(true);
     await user.type(screen.getByRole("textbox", { name: "Your own answer" }), "Poll every minute");
-    // The receipt shows your words; every option is ruled out.
     expect(screen.getAllByText("Poll every minute").length).toBeGreaterThan(0);
     expect(primary().disabled).toBe(false);
     primary().click();
@@ -153,8 +152,6 @@ describe("decision view", () => {
     );
     container.querySelector<HTMLButtonElement>("[data-primary-action]")?.click();
     await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
-    // `get_project` is a projection read the unblock text needs; the writes
-    // themselves still happen in exactly this order.
     expect(client.order.filter((command) => command !== "get_project")).toEqual([
       "prepare_answer",
       "answer_decision",
@@ -206,7 +203,6 @@ describe("decision view", () => {
     const confirm = await screen.findByRole("button", { name: "Confirm: Deploy now" });
     expect(confirm).toBeInTheDocument();
 
-    // Changing the choice disarms the token.
     const [waitOption] = screen.getAllByRole("button", { name: /Wait until Friday/ });
     await user.click(waitOption!);
     expect(screen.queryByRole("button", { name: /Confirm:/ })).toBeNull();
@@ -230,7 +226,6 @@ describe("decision view", () => {
     const { container } = render(<Harness client={client} card={easyCard()} />);
     const primary = () => container.querySelector<HTMLButtonElement>("[data-primary-action]");
 
-    // The implicit recommendation is not a choice: the escalation asks for one.
     await user.click(primary()!);
     expect(await screen.findByRole("alert")).toHaveTextContent("explicit choice");
     expect(screen.queryByRole("button", { name: /Confirm:/ })).toBeNull();
@@ -246,6 +241,41 @@ describe("decision view", () => {
 
     await user.click(confirm);
     await waitFor(() => expect(client.order).toContain("answer_decision"));
+  });
+
+  it("asks for the choice and confirm the host enforces up front, never a silent second click", async () => {
+    const user = userEvent.setup();
+    const client = new FakeClient();
+    const { container } = render(<Harness client={client} card={easyCard()} guard="confirm" />);
+    const primary = () => container.querySelector<HTMLButtonElement>("[data-primary-action]");
+    expect(primary()?.textContent).toContain("Pick an option");
+    expect(primary()?.disabled).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: /Use harness adapters/ }));
+    await user.click(primary()!);
+    const confirm = await screen.findByRole("button", { name: "Confirm: Use harness adapters" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(client.order).not.toContain("answer_decision");
+    await user.click(confirm);
+    await waitFor(() => expect(client.order).toContain("answer_decision"));
+  });
+
+  it("keeps the answered card in its sending state until the refresh removes it", async () => {
+    const client = new FakeClient();
+    const onAnswered = vi.fn();
+    const { container } = render(
+      <Harness client={client} card={easyCard()} onAnswered={onAnswered} />,
+    );
+    const primary = () => container.querySelector<HTMLButtonElement>("[data-primary-action]")!;
+    expect(primary().textContent).toContain("Use harness adapters");
+    primary().click();
+    await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
+    expect(primary().disabled).toBe(true);
+    expect(primary().textContent).toContain("Saving…");
+    expect(primary().textContent).not.toContain("Use harness adapters");
+    primary().click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(client.order.filter((command) => command === "answer_decision")).toHaveLength(1);
   });
 
   it("labels each checked fact with its provenance in readable text", () => {
@@ -274,7 +304,6 @@ describe("decision view", () => {
     expect(answered()).toHaveLength(1);
     const first = answered()[0];
 
-    // The retry re-sends the retained payload, token included, with no new prepare.
     client.answerError = null;
     await user.click(container.querySelector<HTMLButtonElement>("[data-primary-action]")!);
     await waitFor(() => expect(answered()).toHaveLength(2));

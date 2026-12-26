@@ -1,28 +1,16 @@
-//! The checks one answer passes before any host writes it.
-//!
-//! [`check_answer`] reads reduced state and decides; the caller refreshes the
-//! state first and writes the answer afterwards. The desktop maps a denial to
-//! its own errors; a mobile client returns the [`Refusal`] code as it is.
-
 use crate::model::{
     DecisionLifecycle, DecisionOption, DecisionState, EventId, OWN_ANSWER_MAX, OptionId,
-    ProjectSlug, Reversibility, Sha256, State,
+    ProjectSlug, ProjectState, ReceiptSource, Reversibility, Sha256, State,
 };
 
 use super::{Guard, Surface, decision_revision, effective_risk, guard_for, surface_allows};
 
-/// Why an answer is not written although the request is well formed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Refusal {
-    /// This host has not read the question yet.
     NotSynced,
-    /// The card, the policy or the receipt changed after the caller read it.
     StaleRevision,
-    /// The question has an answer already (a human's, or its default).
     AlreadyAnswered,
-    /// The agent withdrew the question or replaced it with a new one.
     Withdrawn,
-    /// This surface may not answer a card with this guard.
     SurfaceNotAllowed,
 }
 
@@ -46,65 +34,52 @@ impl Refusal {
     }
 }
 
-/// What the human chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice<'a> {
-    /// One of the card's options.
     Option(&'a OptionId),
-    /// An answer in the human's own words.
     Own(&'a str),
 }
 
-/// One answer as a surface submits it.
 #[derive(Debug, Clone, Copy)]
 pub struct AnswerRequest<'a> {
     pub ask: &'a EventId,
     pub choice: Choice<'a>,
-    /// The [`decision_revision`] of the card the human looked at.
     pub expected_revision: &'a Sha256,
     pub surface: Surface,
-    /// The label of the chosen option as the surface showed it. A choose or
-    /// confirm card needs it; an easy card may leave it out, and a label that
-    /// is given must match on every card.
     pub echo_label: Option<&'a str>,
 }
 
-/// An answer that passed every check, ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedAnswer {
     pub project: ProjectSlug,
-    /// The chosen option; for own words, the card's reserved own option.
     pub chosen: DecisionOption,
-    /// The trimmed text of an answer in the human's own words.
     pub own_answer: Option<String>,
     pub guard: Guard,
     pub risk: Reversibility,
     pub revision: Sha256,
+    pub stage: AnswerStage,
 }
 
-/// Why [`check_answer`] did not pass an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnswerStage {
+    First,
+    Change { acked: bool },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerDenial {
-    /// A typed refusal. `revision_current` says whether the expected revision
-    /// still matched the card, which is false whenever the card is unknown.
     Refused {
         refusal: Refusal,
         revision_current: bool,
     },
-    /// The option is not one of the current card's.
     UnknownOption,
-    /// An answer in the human's own words has no text.
     OwnAnswerMissing,
-    /// An answer in the human's own words is longer than [`OWN_ANSWER_MAX`].
     OwnAnswerTooLong,
-    /// The echoed label is not the chosen option's label.
     EchoMismatch,
-    /// A choose or confirm card was answered without an echoed label.
     EchoMissing,
 }
 
 impl AnswerDenial {
-    /// The typed refusal, or `None` when the request itself was invalid.
     pub const fn refusal(&self) -> Option<Refusal> {
         match self {
             Self::Refused { refusal, .. } => Some(*refusal),
@@ -113,7 +88,6 @@ impl AnswerDenial {
     }
 }
 
-/// The project and state of one question.
 pub fn find_decision<'a>(
     state: &'a State,
     ask: &EventId,
@@ -124,13 +98,56 @@ pub fn find_decision<'a>(
         .find_map(|(slug, project)| project.decisions.get(ask).map(|decision| (slug, decision)))
 }
 
-/// Checks one answer against current state, in this order: the question is
-/// known, still open, unchanged since the caller read it, answerable from this
-/// surface, and the choice and its echoed label belong to the card.
-///
-/// A closed question is reported as answered or withdrawn even when its
-/// revision moved too, because that is the more useful thing to tell the
-/// human.
+pub fn answer_stage(
+    project: &ProjectState,
+    decision: &DecisionState,
+    surface: Surface,
+) -> Result<AnswerStage, Refusal> {
+    let acked = match decision.lifecycle {
+        DecisionLifecycle::Open => return Ok(AnswerStage::First),
+        DecisionLifecycle::Withdrawn => return Err(Refusal::Withdrawn),
+        DecisionLifecycle::Defaulted => return Err(Refusal::AlreadyAnswered),
+        DecisionLifecycle::Answered => false,
+        DecisionLifecycle::Acked | DecisionLifecycle::Amended => true,
+    };
+    let human = decision
+        .effective_receipt
+        .as_ref()
+        .and_then(|id| project.receipts.get(id))
+        .is_some_and(|receipt| receipt.source == ReceiptSource::Human);
+    if !human || surface != Surface::App {
+        return Err(Refusal::AlreadyAnswered);
+    }
+    Ok(AnswerStage::Change { acked })
+}
+
+pub fn answer_guard(project: &ProjectState, decision: &DecisionState) -> Guard {
+    let card = guard_for(&decision.card);
+    match answer_stage(project, decision, Surface::App) {
+        Ok(AnswerStage::Change { acked: true }) => Guard::Confirm,
+        Ok(AnswerStage::Change { acked: false }) => card.max(Guard::Choose),
+        Ok(AnswerStage::First) | Err(_) => card,
+    }
+}
+
+pub fn same_as_effective(
+    project: &ProjectState,
+    decision: &DecisionState,
+    choice: Choice<'_>,
+) -> bool {
+    let Some(receipt) = decision
+        .effective_receipt
+        .as_ref()
+        .and_then(|id| project.receipts.get(id))
+    else {
+        return false;
+    };
+    match choice {
+        Choice::Option(option) => receipt.own_answer.is_none() && &receipt.chose.id == option,
+        Choice::Own(text) => receipt.own_answer.as_deref() == Some(text.trim()),
+    }
+}
+
 pub fn check_answer(
     state: &State,
     request: &AnswerRequest<'_>,
@@ -141,23 +158,16 @@ pub fn check_answer(
     };
     let (project, decision) =
         find_decision(state, request.ask).ok_or(refused(Refusal::NotSynced, false))?;
-    let policy = &state.projects[project].policy.revision;
-    let revision = decision_revision(project, decision, policy);
+    let project_state = &state.projects[project];
+    let revision = decision_revision(project, decision, &project_state.policy.revision);
     let current = &revision == request.expected_revision;
-    match decision.lifecycle {
-        DecisionLifecycle::Open => {}
-        DecisionLifecycle::Withdrawn => return Err(refused(Refusal::Withdrawn, current)),
-        DecisionLifecycle::Answered
-        | DecisionLifecycle::Acked
-        | DecisionLifecycle::Defaulted
-        | DecisionLifecycle::Amended => return Err(refused(Refusal::AlreadyAnswered, current)),
-    }
+    let stage = answer_stage(project_state, decision, request.surface)
+        .map_err(|refusal| refused(refusal, current))?;
     if !current {
         return Err(refused(Refusal::StaleRevision, false));
     }
-    let guard = guard_for(&decision.card);
+    let guard = answer_guard(project_state, decision);
     let own = matches!(request.choice, Choice::Own(_));
-    // Own words are written in the app, never on a button surface.
     if !surface_allows(guard, request.surface) || (own && request.surface != Surface::App) {
         return Err(refused(Refusal::SurfaceNotAllowed, true));
     }
@@ -183,6 +193,11 @@ pub fn check_answer(
             (decision.card.own_option(text), Some(text.to_owned()))
         }
     };
+    if matches!(stage, AnswerStage::Change { .. })
+        && same_as_effective(project_state, decision, request.choice)
+    {
+        return Err(refused(Refusal::AlreadyAnswered, true));
+    }
     match request.echo_label {
         Some(echo) => {
             if echo.trim() != chosen.label.trim() {
@@ -205,5 +220,6 @@ pub fn check_answer(
         guard,
         risk: effective_risk(&decision.card),
         revision,
+        stage,
     })
 }

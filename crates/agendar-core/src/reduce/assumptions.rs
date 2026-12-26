@@ -1,19 +1,3 @@
-//! Assumption consumption, confirmation and transitive taint
-//!.
-//!
-//! One assumed receipt belongs to the ask it assumed and to the attempts that
-//! consumed it: the choice's own attempt when the author had one, and any later
-//! start that names the receipt in `refs.basis`. Consumption is a causal fact,
-//! never a wall-clock or "current attempt" guess, so a concurrent attempt that
-//! never cited the assumption stays firm.
-//!
-//! The human answer decides the fate of every consumed assumption:
-//! matching the recommendation confirms it (basis only, progress untouched), a
-//! different option taints it. A taint is sticky — an override that happened
-//! after an attempt started survives a later answer that returns to the
-//! recommendation — and only an explicit restart that cites the current
-//! overriding answer repairs it.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::ids::{EventId, NodePath, SessionId};
@@ -22,31 +6,17 @@ use crate::model::state::{ProjectState, Receipt, ReceiptSource};
 use super::decisions::AskFold;
 use super::plan::AttemptFold;
 
-/// When a confirm item appears: features built on the choice, or
-/// the age of the assumption.
 pub const CONFIRM_BUILT_ON: usize = 5;
-/// Seconds after which an unconfirmed assumption is worth confirming.
 pub const CONFIRM_AGE_S: i64 = 86_400;
 
-/// How one attempt stands with the assumption receipts it consumed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Consumption {
-    /// Consumed assumed receipts whose ask has no confirming human answer; a
-    /// tainted receipt stays here because the choice is still unconfirmed.
     pub unconfirmed: Vec<EventId>,
-    /// The asks (`d` in `tainted(d)`) whose assumption this attempt consumed and
-    /// that the human overrode without this attempt repairing it.
     pub tainted: Vec<EventId>,
 }
 
-impl Consumption {
-    pub fn is_firm(&self) -> bool {
-        self.unconfirmed.is_empty()
-    }
-}
+impl Consumption {}
 
-/// A human answer that matches the card recommendation confirms the assumption;
-/// any other answer is an override.
 pub fn is_confirmed(
     receipt: &EventId,
     decisions: &BTreeMap<EventId, crate::model::state::DecisionState>,
@@ -70,7 +40,6 @@ pub fn is_confirmed(
     chosen.source == ReceiptSource::Human && chosen.chose.id == decision.card.recommended.option
 }
 
-/// Assumed receipts of one attempt that no human answer has confirmed.
 pub fn unconfirmed(
     assumptions: &[EventId],
     decisions: &BTreeMap<EventId, crate::model::state::DecisionState>,
@@ -83,8 +52,6 @@ pub fn unconfirmed(
         .collect()
 }
 
-/// Every assumption receipt one attempt consumed, through its own choice
-/// binding or through an explicit causal citation.
 fn consumed(
     attempt: &AttemptFold,
     consumed_choices: Option<&BTreeSet<EventId>>,
@@ -106,19 +73,13 @@ fn consumed(
     consumed
 }
 
-/// Fate of one consumed assumption receipt for one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
-    /// A human answer settled it (recommendation, or an override this attempt
-    /// cited): the attempt is firm for this decision.
     Resolved,
-    /// Still an open assumption.
     Assumed,
-    /// The human chose differently and this attempt never repaired it.
     Tainted,
 }
 
-/// Classify one assumption receipt against the human answers on its ask.
 fn classify(
     attempt: &AttemptFold,
     ask: &AskFold,
@@ -131,9 +92,6 @@ fn classify(
             receipt.source == ReceiptSource::Human && &receipt.chose.id != recommended
         })
     };
-    // Sticky taint: an override authored after this attempt started and not
-    // cited by it. A later answer that returns to the recommendation never
-    // erases a taint that was already incurred.
     let unapplied_override = ask.answers.iter().any(|answer| {
         is_override(&answer.id)
             && answer.order > attempt.order
@@ -151,9 +109,6 @@ fn classify(
     if &effective.chose.id == recommended {
         return Fate::Resolved;
     }
-    // A restart that cites the current overriding answer in its basis is the
-    // only repair; anything else stays tainted. A later
-    // completion that mentions the answer is receipt application, not repair.
     if attempt.start_basis.contains(&effective.id) {
         Fate::Resolved
     } else {
@@ -161,7 +116,6 @@ fn classify(
     }
 }
 
-/// Per-receipt classification of one attempt's own consumption.
 fn classify_attempt(
     attempt: &AttemptFold,
     consumed_choices: Option<&BTreeSet<EventId>>,
@@ -187,7 +141,6 @@ fn classify_attempt(
     out
 }
 
-/// The chain of attempts this one replaces, oldest first.
 fn lineage<'a>(
     current: &'a AttemptFold,
     feature: &'a super::plan::FeatureFold,
@@ -213,7 +166,6 @@ fn lineage<'a>(
     chain
 }
 
-/// Did this attempt explicitly cite the current human answer of `ask`?
 fn cites_current_answer(
     attempt: &AttemptFold,
     ask: &EventId,
@@ -229,12 +181,6 @@ fn cites_current_answer(
             .is_some_and(|receipt| receipt.source == ReceiptSource::Human)
 }
 
-/// Assumption standing of one feature's current attempt.
-///
-/// Taint is a fact about work already done: a restart inherits it from the
-/// attempt it replaces until it explicitly cites the current human answer. That
-/// is why a feature cannot shed rework by silently starting again.
-/// Assumptions, by contrast, are only ever acquired by citation.
 pub fn feature_consumption(
     feature: &super::plan::FeatureFold,
     consumed_choices: &BTreeMap<EventId, BTreeSet<EventId>>,
@@ -256,7 +202,6 @@ pub fn feature_consumption(
             effective,
             receipts,
         );
-        // An explicit repair drops the carried taint for that decision.
         carried.retain(|ask, _| !cites_current_answer(attempt, ask, effective, receipts));
         for (receipt, ask, fate) in &pairs {
             if *fate == Fate::Tainted {
@@ -289,9 +234,6 @@ pub fn feature_consumption(
     out
 }
 
-/// Per ask, the distinct features whose current attempt consumed one of its
-/// assumption receipts (`built_on`), sorted lexically and counted once per
-/// feature. A tainted feature still counts: it consumed the choice.
 pub fn built_on_by_ask(
     consumed: &BTreeMap<crate::model::ids::NodePath, Consumption>,
     receipts: &BTreeMap<EventId, Receipt>,
@@ -313,8 +255,6 @@ pub fn built_on_by_ask(
         .collect()
 }
 
-/// Did a human answer this ask with something other than the recommendation?
-/// That is an override: every `assumed(d)` becomes `tainted(d)`.
 pub fn is_override(
     project: &ProjectState,
     ask: &EventId,
@@ -332,7 +272,6 @@ pub fn is_override(
     })
 }
 
-/// Sorted redo set of one overridden decision: the features still tainted by it.
 pub fn pivot_redo(project: &ProjectState, ask: &EventId) -> Vec<NodePath> {
     let mut redo: Vec<NodePath> = project
         .features
@@ -345,8 +284,6 @@ pub fn pivot_redo(project: &ProjectState, ask: &EventId) -> Vec<NodePath> {
     redo
 }
 
-/// Every non-lost session that owns a feature still tainted by this override.
-/// The pivot packet goes to each of them, never only to the first.
 pub fn pivot_recipients(project: &ProjectState, ask: &EventId) -> Vec<SessionId> {
     let mut sessions: BTreeSet<SessionId> = BTreeSet::new();
     for node in pivot_redo(project, ask) {

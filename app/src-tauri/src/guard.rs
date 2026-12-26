@@ -1,10 +1,3 @@
-//! The backend rubber-stamp guard and the prepare-token store.
-//!
-//! A token is issued only by `prepare_answer`, lives 60 seconds and is bound to
-//! the native caller, ask, chosen option and decision revision. `answer_decision`
-//! rechecks the current card; a changed revision, receipt or lifecycle is a
-//! stale answer with no write.
-
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -14,13 +7,10 @@ use agendar_core::model::{
     canonical_json,
 };
 
-/// Prepare-token lifetime.
 pub const TOKEN_TTL_S: i64 = 60;
 
-/// The guard itself is shared with every other host.
 pub use agendar_core::guard::{Guard, effective_risk, guard_for};
 
-/// One issued prepare token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedToken {
     pub surface: String,
@@ -31,19 +21,11 @@ pub struct PreparedToken {
     pub label: String,
     pub risk: Reversibility,
     pub guard: Guard,
-    /// The human picked a non-recommended option on an easy card from the main
-    /// window. The plain-Enter shortcut is reserved for the
-    /// recommendation; an explicit pointer/number choice of another option is
-    /// still a valid answer, so this token is validated as an explicit choice
-    /// instead of the one-key recommendation path.
     pub explicit_choice: bool,
     pub expires_at: UtcTime,
     pub used: bool,
-    /// Notification route when this token was minted for a native action.
     pub notice_id: Option<String>,
-    /// Stable request id for a notification action; none for UI preparation.
     pub request_id: Option<String>,
-    /// The human's own words, bound to the token, when the option is `own`.
     pub own_answer: Option<String>,
 }
 
@@ -53,8 +35,6 @@ impl PreparedToken {
     }
 }
 
-/// In-memory token store. Tokens are never persisted, never placed in OS
-/// notification text and never renewed on click.
 #[derive(Debug, Default)]
 pub struct TokenStore {
     tokens: BTreeMap<String, PreparedToken>,
@@ -62,7 +42,6 @@ pub struct TokenStore {
 
 impl TokenStore {
     pub fn insert(&mut self, token: String, value: PreparedToken) {
-        // Drop expired tokens opportunistically; the store is process-local.
         self.tokens.retain(|_, candidate| !candidate.used);
         self.tokens.insert(token, value);
     }
@@ -75,18 +54,11 @@ impl TokenStore {
         self.tokens.get_mut(token)
     }
 
-    /// Invalidate every outstanding token when the app quits or a window closes.
     pub fn clear(&mut self) {
         self.tokens.clear();
     }
-
-    /// Remove tokens bound to one surface (a reopened window gets a new one).
-    pub fn clear_surface(&mut self, surface: &str) {
-        self.tokens.retain(|_, token| token.surface != surface);
-    }
 }
 
-/// An opaque random 128-bit token rendered as 32 lowercase hex characters.
 pub fn new_token() -> String {
     let first = ulid::Ulid::generate();
     let second = ulid::Ulid::generate();
@@ -94,17 +66,14 @@ pub fn new_token() -> String {
     digest.as_str()[..32].to_owned()
 }
 
-/// A canonical ULID for the idempotent answer request.
 pub fn new_request_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-/// A random 128-bit notification routing handle.
 pub fn new_notice_id() -> String {
     new_token()
 }
 
-/// The receipt preview shown before a commit; it is explicitly unsaved.
 pub fn receipt_preview(decision: &DecisionState, chosen: &DecisionOption) -> Value {
     let ruled_out: Vec<&DecisionOption> = decision
         .card
@@ -129,7 +98,6 @@ pub fn receipt_preview(decision: &DecisionState, chosen: &DecisionOption) -> Val
     value
 }
 
-/// One prepare result returned to the frontend.
 pub fn prepare_data(
     token: String,
     expires_at: UtcTime,
@@ -148,12 +116,10 @@ pub fn prepare_data(
     })
 }
 
-/// Payload digest for the app-side request journal (request id excluded).
 pub fn payload_digest(value: &Value) -> Sha256 {
     Sha256::from_bytes(canonical_json(value).as_bytes())
 }
 
-/// Parses an optional ETA request field.
 pub fn parse_eta(value: Option<&Value>) -> Result<Option<EtaRange>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),

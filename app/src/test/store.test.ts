@@ -127,7 +127,6 @@ describe("SnapshotStore", () => {
     store.start();
     await vi.waitFor(() => expect(client.snapshotCalls).toBe(1));
 
-    // Event sequence 2 arrives before snapshot sequence 1.
     client.emit("agendar://notification-focus", focus(snapshot.navigation_epoch, 2));
     client.releaseSnapshot();
     await vi.waitFor(() => expect(store.getState().phase).toBe("ready"));
@@ -136,11 +135,9 @@ describe("SnapshotStore", () => {
     store.acknowledgeFocus(2);
     expect(store.getState().focus).toBeNull();
 
-    // An older duplicate after the applied one is ignored.
     client.emit("agendar://notification-focus", focus(snapshot.navigation_epoch, 1));
     expect(store.getState().focus).toBeNull();
 
-    // A new process navigation epoch resets the cursor and accepts sequence 1.
     const next = makeSnapshot();
     next.navigation_epoch = ulid(902);
     next.notification_focus = { ...focus(next.navigation_epoch, 1), project: "alpha", item_id: "need-one" };

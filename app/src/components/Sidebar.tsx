@@ -1,9 +1,10 @@
 import { needQuestion, needReason } from "../i18n/msg";
 import { shortcut } from "../state/shortcut";
 import { tx, type MessageKey } from "../i18n";
-import { useState } from "react";
-import { formatAge, formatWaiting } from "../api/format";
-import { activeNeeds, closedStepNeeds, snoozedNeeds } from "../state/snooze";
+import { useState, type ReactNode } from "react";
+import { formatAgo, formatClockTime } from "../api/format";
+import { closedStepNeeds, snoozedNeeds } from "../state/snooze";
+import { boardCounts, isQuietProject, movingStepsOf, shownNeeds } from "../state/counts";
 import { isActiveNeed } from "../state/claim";
 import type {
   FeatureState,
@@ -13,21 +14,37 @@ import type {
   Snapshot,
   Variance,
 } from "../api/types";
-import { agentsLine, projectFinishLabel, totalAgents } from "../state/project";
+import {
+  agentsLine,
+  byFreshness,
+  etaText,
+  isActive,
+  isOverdue,
+  lastActivity,
+  projectFinishLabel,
+  staleCount,
+  watchingCount,
+  totalAgents,
+} from "../state/project";
 import { demoGap, demoGapLine } from "../state/demoGap";
+import { lateText } from "../state/now";
 import { isRadarCandidate } from "../graph/display";
+import { inboxCounts, inboxProjects } from "../state/mailbox";
 import type { Selection } from "../state/ui";
+import { DisclosureMotion } from "../motion";
 import { FootStatus } from "./FootStatus";
 import { Icon, type IconName } from "./Icon";
 import { ProjectAvatar } from "./ProjectAvatar";
 
 const VARIANCE_ORDER: Variance[] = ["rework", "stopped", "no_demo", "active", "quiet"];
 
-const VARIANCE_LABEL: Record<Exclude<Variance, "active">, { icon: IconName; text: MessageKey }> = {
+export const WORKING_CAP = 4;
+
+const VARIANCE_LABEL: Record<Exclude<Variance, "active">, { icon?: IconName; text: MessageKey }> = {
   rework: { icon: "refresh-cw", text: "variance.rework" },
   stopped: { icon: "pause-circle", text: "variance.stopped" },
   no_demo: { icon: "eye-off", text: "variance.no_demo" },
-  quiet: { icon: "eye-off", text: "variance.quiet" },
+  quiet: { text: "variance.quiet" },
 };
 
 const NEED_ICON: Record<NeedsYouItem["kind"], IconName> = {
@@ -37,12 +54,14 @@ const NEED_ICON: Record<NeedsYouItem["kind"], IconName> = {
   rescue: "alert-triangle",
 };
 
-/** Visible needs then project rows, in shown order (↑/↓ traversal). */
+function isQuiet(snapshot: Snapshot, summary: ProjectSummary): boolean {
+  const project = snapshot.state.projects[summary.slug];
+  return project !== undefined && isQuietProject(project);
+}
+
 export function sidebarRows(snapshot: Snapshot, quietOpen: boolean): Selection[] {
-  const needs = activeNeeds(snapshot);
-  const visible = orderedProjects(snapshot).filter(
-    (summary) => summary.variance !== "quiet" || quietOpen,
-  );
+  const needs = shownNeeds(snapshot);
+  const visible = orderedProjects(snapshot).filter((summary) => quietOpen || !isQuiet(snapshot, summary));
   return [
     ...needs.map((item) => ({ kind: "need" as const, id: item.id })),
     ...visible.map((summary) => ({ kind: "project" as const, id: summary.slug })),
@@ -61,8 +80,6 @@ export function orderedProjects(snapshot: Snapshot): ProjectSummary[] {
   return summaries.sort((a, b) => {
     const byVariance = VARIANCE_ORDER.indexOf(a.variance) - VARIANCE_ORDER.indexOf(b.variance);
     if (byVariance !== 0) return byVariance;
-    // A project with a need comes before one without; two missing needs fall
-    // through to the slug instead of subtracting infinities.
     const aNeed = firstNeed(a.slug);
     const bNeed = firstNeed(b.slug);
     if (aNeed !== bNeed) return aNeed < bNeed ? -1 : 1;
@@ -74,7 +91,6 @@ function needIcon(item: NeedsYouItem, snapshot: Snapshot): { icon: IconName; red
   const feature = item.node
     ? snapshot.state.projects[item.project]?.features[item.node]
     : undefined;
-  // The same claim the board shows: a step whose claim ended is red.
   const ended = feature?.claim ? feature.claim.state === "free" : feature?.liveness === "lost";
   return { icon: NEED_ICON[item.kind], red: item.kind === "rescue" && ended === true };
 }
@@ -90,8 +106,6 @@ export function ProjectTrack({
   motion?: boolean;
   pulses?: ReadonlySet<string>;
 }) {
-  // Finished steps first, then moving ones, then the rest: the strip reads
-  // left to right like the project's progress, one discrete segment per step.
   const rank = (feature: FeatureState): number =>
     feature.progress === "verified" || feature.progress === "done"
       ? 0
@@ -100,9 +114,9 @@ export function ProjectTrack({
         : feature.gate === "awaiting_decision" || feature.gate === "awaiting_upstream"
           ? 2
           : 3;
-  const list = Object.values(features)
-    .filter((feature) => feature.progress !== "dropped")
-    .sort((a, b) => rank(a) - rank(b));
+  const open = Object.values(features).filter((feature) => feature.progress !== "dropped");
+  const touched = open.filter((feature) => feature.untouched !== true);
+  const list = (touched.length ? touched : open).sort((a, b) => rank(a) - rank(b));
   if (!list.length) return null;
   const label = list
     .map((feature) => `${feature.title}: ${feature.progress}`)
@@ -115,8 +129,6 @@ export function ProjectTrack({
         : feature.gate === "awaiting_decision" || feature.gate === "awaiting_upstream"
           ? "h"
           : "";
-  // Only a live, firm, unpaused doing step breathes: blocked, stopped,
-  // tainted and stale work stays still.
   const isLive = (feature: FeatureState): boolean =>
     feature.progress === "doing" &&
     feature.gate === "open" &&
@@ -125,9 +137,7 @@ export function ProjectTrack({
     !feature.paused;
   const isFlashing = (feature: FeatureState): boolean =>
     motion === true && slug !== undefined && pulses?.has(`${slug}/${feature.node}`) === true;
-  if (list.length > 8) {
-    // Too many steps for one segment each: one block per state, sized by its
-    // count, so finished work and the outlined remainder both stay readable.
+  if (list.length > 8 || list.every((feature) => stateOf(feature) === "d")) {
     const groups: { state: string; steps: FeatureState[] }[] = [];
     for (const feature of list) {
       const state = stateOf(feature);
@@ -175,9 +185,8 @@ function NeedRow({
   selected: boolean;
   onSelect: () => void;
 }) {
-  const evaluatedAt = snapshot.state.evaluated_at;
   const icon = needIcon(item, snapshot);
-  const age = formatAge(item.since, evaluatedAt);
+  const age = formatAgo(item.since, snapshot.state.evaluated_at);
   return (
     <button
       type="button"
@@ -216,16 +225,12 @@ function NeedRow({
             ))}
           </span>
         ) : null}
-        {item.waiting_minutes > 0 ? formatWaiting(item.waiting_minutes) : age}
+        {age}
       </span>
     </button>
   );
 }
 
-/**
- * The finish in as few characters as possible for a narrow sidebar:
- * "~10:54–11:51" → "~11:51", "1.5h left" → "1.5h".
- */
 export function shortFinish(eta: string): string {
   if (eta.endsWith(" left")) return eta.slice(0, -" left".length);
   const parts = eta.split("–");
@@ -234,14 +239,56 @@ export function shortFinish(eta: string): string {
   return eta.startsWith("~") ? `~${end}` : end;
 }
 
+const HOUR_MS = 3_600_000;
+
+function compactAhead(ms: number): string {
+  const hours = Math.max(1, Math.round(ms / HOUR_MS));
+  return hours < 24 ? `~${tx("time.hour", { n: hours })}` : `~${tx("time.day", { n: Math.round(hours / 24) })}`;
+}
+
+function movingStepFinish(project: ProjectState): string {
+  let latest: number | undefined;
+  for (const feature of Object.values(project.features)) {
+    if (!isActive(feature) || feature.paused || !feature.eta || feature.eta.paused || feature.eta.late_by_s > 0) continue;
+    const at = Date.parse((feature.eta.likely_finish ?? feature.eta.agent_finish).latest);
+    if (!Number.isNaN(at) && (latest === undefined || at < latest)) latest = at;
+  }
+  return latest === undefined ? "" : `~${formatClockTime(new Date(latest).toISOString())}`;
+}
+
+export function sidebarEta(project: ProjectState, now: string): string {
+  const label = projectFinishLabel(project);
+  const finish = project.stats?.forecast?.finish;
+  if (!finish) return label ? shortFinish(label) : "";
+  const lo = Date.parse(finish.earliest);
+  const hi = Date.parse(finish.latest);
+  const at = Date.parse(now);
+  if ([lo, hi, at].some(Number.isNaN)) return label ? shortFinish(label) : "";
+  const sprawls = hi - lo > 12 * HOUR_MS || new Date(hi).toDateString() !== new Date(at).toDateString();
+  if (!sprawls) return `~${formatClockTime(finish.latest)}`;
+  return movingStepFinish(project) || (hi > at ? compactAhead(hi - at) : shortFinish(label));
+}
+
+function VarianceLabel({ variance }: { variance: Exclude<Variance, "active"> }) {
+  const { icon, text } = VARIANCE_LABEL[variance];
+  return (
+    <span className="pvar">
+      {icon ? <Icon name={icon} className="c2" /> : null}
+      {tx(text)}
+    </span>
+  );
+}
+
 function ProjectRow({
   project,
+  anchor,
   selected,
   motion,
   pulses,
   onSelect,
 }: {
   project: ProjectState;
+  anchor: string;
   selected: boolean;
   motion?: boolean;
   pulses?: ReadonlySet<string>;
@@ -249,21 +296,51 @@ function ProjectRow({
 }) {
   const summary = project.summary;
   const variance = summary.variance;
-  const eta = projectFinishLabel(project);
-  // "No demo" says what is missing and what clears it.
-  const gap = variance === "no_demo" ? demoGap(project) : null;
-  const why = gap ? demoGapLine(gap) : undefined;
-  // A project that still has live work keeps its state; its stopped steps are
-  // a count beside it. A project that is only stopped says so by its chip.
-  const stoppedSteps = variance === "stopped" ? 0 : (summary.stopped_steps ?? 0);
-  const stoppedLabel =
-    stoppedSteps === 1
-      ? tx("variance.stopped_steps.one")
-      : tx("variance.stopped_steps.other", { n: stoppedSteps });
+  const full = projectFinishLabel(project);
+  const eta = sidebarEta(project, anchor);
+  const features = Object.values(project.features);
+  const working = features.filter(isActive).length;
+  const watching = watchingCount(project);
+  const overdue = features.filter(isOverdue).length;
+  const stale = staleCount(project);
+  const gap = working + overdue > 0 ? demoGap(project) : null;
+  const unverified = gap?.over && !gap.review ? gap : null;
+  const why = unverified ? demoGapLine(unverified) : undefined;
+  const staleLabel =
+    stale === 1 ? tx("side.stale_title.one") : tx("side.stale_title.other", { n: stale });
+  const needs = summary.needs_count;
+  const etaChip = eta ? (
+    <span className="pe" title={full || eta}>
+      <Icon name={eta === tx("eta.paused") ? "pause-circle" : "clock"} />
+      <span className="pe-full">{eta}</span>
+    </span>
+  ) : null;
+  const hasWorkingBadge = needs === 0 && working > 0;
+  let status: ReactNode;
+  if (working > 0) {
+    status = hasWorkingBadge ? (
+      etaChip
+    ) : (
+      <>
+        <span className="pst on">{tx("side.status.working", { n: working })}</span>
+        {etaChip}
+      </>
+    );
+  } else if (etaChip) {
+    status = etaChip;
+  } else if (watching > 0 && variance !== "stopped") {
+    status = <span className="pst watching">{tx("side.status.watching", { n: watching })}</span>;
+  } else if (variance === "stopped" || variance === "quiet") {
+    status = <VarianceLabel variance={variance} />;
+  } else if (overdue > 0) {
+    status = <span className="pst amber">{tx("side.status.overdue", { n: overdue })}</span>;
+  } else {
+    status = <span className="pst">{tx("side.status.idle")}</span>;
+  }
   return (
     <button
       type="button"
-      className="row prow"
+      className="row prow prow2"
       title={summary.title}
       aria-description={why}
       aria-current={selected}
@@ -271,41 +348,166 @@ function ProjectRow({
       onClick={onSelect}
     >
       <ProjectAvatar glyph={summary.glyph} project={summary} />
-      <span className="t" title={summary.title}>
-        {summary.title}
-      </span>
-      <span className="tr">
-        {eta ? (
-          <span className="pe" title={eta} data-short={shortFinish(eta) !== eta ? "true" : undefined}>
-            <Icon name={eta === "paused" ? "pause-circle" : "clock"} />
-            <span className="pe-full">{eta}</span>
-            {shortFinish(eta) !== eta ? (
-              <span className="pe-short" aria-hidden="true">
-                {shortFinish(eta)}
+      <span className="prow-body">
+        <span className="prow-l1">
+          <span className="t" title={summary.title}>
+            {summary.title}
+          </span>
+          {needs > 0 ? (
+            <span
+              className="pneed"
+              title={needs === 1 ? tx("side.needs_pill.one") : tx("side.needs_pill.other", { n: needs })}
+            >
+              {needs}
+            </span>
+          ) : working > 0 ? (
+            <span
+              className="pwork"
+              title={
+                working === 1
+                  ? tx("side.working_pill_title.one")
+                  : tx("side.working_pill_title.other", { n: working })
+              }
+            >
+              <i className={motion ? "breath" : ""} aria-hidden="true" />
+              {working}
+            </span>
+          ) : null}
+        </span>
+        <span className="prow-l2">
+          {features.some((feature) => feature.progress !== "dropped") ? (
+            <ProjectTrack features={project.features} slug={summary.slug} motion={motion} pulses={pulses} />
+          ) : null}
+          {status}
+          <span className="pbadges">
+            {variance === "rework" ? <VarianceLabel variance="rework" /> : null}
+            {stale > 0 ? (
+              <span className="pstale" role="img" aria-label={staleLabel} title={staleLabel}>
+                <span aria-hidden="true">{tx("side.stale", { n: stale })}</span>
+              </span>
+            ) : null}
+            {unverified ? (
+              <span className="punv" title={why}>
+                {tx("side.unverified", { d: lateText(unverified.limitS) })}
               </span>
             ) : null}
           </span>
-        ) : null}
-        {stoppedSteps > 0 ? (
-          <span className="pstop" role="img" aria-label={stoppedLabel} title={stoppedLabel}>
-            <Icon name="pause-circle" />
-            <span aria-hidden="true">{stoppedSteps}</span>
-          </span>
-        ) : null}
-        {variance === "active" ? (
-          <ProjectTrack
-            features={project.features}
-            slug={summary.slug}
-            motion={motion}
-            pulses={pulses}
-          />
-        ) : (
-          <span className="pvar" title={why}>
-            <Icon name={VARIANCE_LABEL[variance].icon} className="c2" />
-            {tx(VARIANCE_LABEL[variance].text)}
-          </span>
-        )}
+        </span>
       </span>
+    </button>
+  );
+}
+
+export interface WorkingStep {
+  project: ProjectState;
+  feature: FeatureState;
+}
+
+export function workingSteps(projects: readonly ProjectState[]): WorkingStep[] {
+  const fresh = byFreshness(() => undefined);
+  return projects
+    .flatMap((project) => movingStepsOf(project).map((feature) => ({ project, feature })))
+    .sort((a, b) => fresh(a.feature, b.feature));
+}
+
+export type NowSection = "needs" | "moving" | "stalled";
+
+function JumpRow({
+  section,
+  label,
+  count,
+  tone,
+  motion,
+  onJump,
+}: {
+  section: NowSection;
+  label: string;
+  count: number;
+  tone: "need" | "live" | "plain";
+  motion?: boolean | undefined;
+  onJump: (section: NowSection) => void;
+}) {
+  const lead =
+    tone === "live" ? (
+      <i className={`wdot${motion ? " breath" : ""}`} aria-hidden="true" />
+    ) : (
+      <Icon name={tone === "need" ? "hand" : "pause-circle"} className="c2" />
+    );
+  return (
+    <button
+      type="button"
+      className="row side-jump"
+      data-jump={section}
+      aria-label={tx("side.jump", { label, n: count })}
+      title={tx("side.jump", { label, n: count })}
+      onClick={() => onJump(section)}
+    >
+      {lead}
+      <span className="t">{label}</span>
+      <span className={tone === "need" ? "side-jump-n on" : "side-jump-n"}>{count}</span>
+    </button>
+  );
+}
+
+function WorkingNow({
+  steps,
+  anchor,
+  motion,
+  onOpen,
+}: {
+  steps: WorkingStep[];
+  anchor: string;
+  motion?: boolean;
+  onOpen: (step: WorkingStep) => void;
+}) {
+  if (!steps.length) return null;
+  const more = steps.length - WORKING_CAP;
+  return (
+    <div className="wnow" data-testid="working-now">
+      <div className="gh" style={{ marginTop: 6 }}>
+        {tx("side.working_now")} <span className="n">{steps.length}</span>
+      </div>
+      {steps.slice(0, WORKING_CAP).map((step) => {
+        const last = lastActivity(step.feature);
+        const when = Number.isNaN(last)
+          ? etaText(step.feature, anchor)
+          : formatAgo(new Date(last).toISOString(), anchor);
+        return (
+          <button
+            type="button"
+            key={`${step.project.summary.slug}/${step.feature.node}`}
+            className="row wrow"
+            title={`${step.feature.title} · ${step.project.summary.title}`}
+            data-working={`${step.project.summary.slug}/${step.feature.node}`}
+            onClick={() => onOpen(step)}
+          >
+            <i className={`wdot${motion ? " breath" : ""}`} aria-hidden="true" />
+            <span className="wbody">
+              <span className="t">{step.feature.title}</span>
+              <span className="s">
+                <span className="wproj">{step.project.summary.title}</span>
+                {when ? <span className="wwhen">{when}</span> : null}
+              </span>
+            </span>
+          </button>
+        );
+      })}
+      {more > 0 ? <div className="wmore">{tx("side.working_more", { n: more })}</div> : null}
+    </div>
+  );
+}
+
+function InboxRow({ snapshot, selected, onSelect }: { snapshot: Snapshot; selected: boolean; onSelect: () => void }) {
+  const { unread } = inboxCounts(inboxProjects(snapshot));
+  return (
+    <button type="button" className="row side-inbox" data-row="inbox" aria-current={selected} onClick={onSelect}>
+      <Icon name="message-square" className="c2" />
+      <span className="t">{tx("side.inbox")}</span>
+      {unread ? (
+        <span className="tr inbox-pill unread" title={tx("mb.unread_n", { n: unread })}>
+          {unread}
+        </span>
+      ) : null}
     </button>
   );
 }
@@ -314,15 +516,14 @@ interface SidebarProps {
   snapshot: Snapshot;
   selection: Selection | null;
   quietOpen: boolean;
-  /** Motion is allowed right now; the track segment flashes on a pulse. */
   motion?: boolean;
-  /** `${project}/${node}` keys pulsed in the latest batch. */
   pulses?: ReadonlySet<string>;
-  onSelect: (selection: Selection) => void;
+  onSelect: (selection: Selection | null) => void;
+  onJump?: (section: NowSection) => void;
+  onSelectStep?: (project: string, node: string) => void;
   onToggleQuiet: () => void;
   onOpenSettings?: () => void;
   settingsOpen?: boolean;
-  /** Flip the stored motion preference (shown when provided). */
 }
 
 export function Sidebar({
@@ -332,21 +533,37 @@ export function Sidebar({
   motion,
   pulses,
   onSelect,
+  onJump,
+  onSelectStep,
   onToggleQuiet,
   onOpenSettings,
   settingsOpen = false,
 }: SidebarProps) {
-  const needs = activeNeeds(snapshot);
-  // Snoozed items leave Needs you until their time but stay reachable to restore.
+  const needs = shownNeeds(snapshot);
+  const onNow = selection === null;
+  const counts = boardCounts(snapshot);
   const snoozed = snoozedNeeds(snapshot);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
-  // Questions on closed steps fold away; they stay answerable here.
   const closed = closedStepNeeds(snapshot);
   const [closedOpen, setClosedOpen] = useState(false);
   const projects = orderedProjects(snapshot);
-  const visibleProjects = projects.filter((summary) => summary.variance !== "quiet" || quietOpen);
-  const quiet = projects.filter((summary) => summary.variance === "quiet");
-  // Archived projects leave the lists but stay reachable, to look or restore.
+  const shownProjects = projects.filter((summary) => !isQuiet(snapshot, summary));
+  const quiet = projects.filter((summary) => isQuiet(snapshot, summary));
+  const projectRow = (summary: ProjectSummary) => {
+    const project = snapshot.state.projects[summary.slug];
+    if (!project) return null;
+    return (
+      <ProjectRow
+        key={summary.slug}
+        project={project}
+        anchor={snapshot.state.evaluated_at}
+        selected={selection?.kind === "project" && selection.id === summary.slug}
+        motion={motion}
+        pulses={pulses}
+        onSelect={() => onSelect({ kind: "project", id: summary.slug })}
+      />
+    );
+  };
   const archived = Object.values(snapshot.state.projects)
     .filter((project) => project.summary.archived)
     .sort((a, b) => a.summary.title.localeCompare(b.summary.title));
@@ -356,109 +573,152 @@ export function Sidebar({
     .filter((project): project is ProjectState => project !== undefined);
   const agents = agentsLine(totalAgents(live)) ?? tx("agents.none");
   const health = snapshot.local.health;
-  // The footer radar means the fleet has work in progress: a live agent on a
-  // doing feature. Without one it is not decoration, so it is not shown.
   const moving = projects.some((summary) => {
     const project = snapshot.state.projects[summary.slug];
     if (!project) return false;
-    // The plan's rule: a step waiting for the owner's review is not moving.
     return Object.values(project.features).some(isRadarCandidate);
   });
 
+  const jump = (section: NowSection) => onJump?.(section);
+
   return (
-    <aside className="side">
+    <aside className="side" data-now={onNow ? "" : undefined}>
+      <div className="side-drag" data-tauri-drag-region="deep" aria-hidden="true" />
       <div className="side-scroll">
-        <div className="gh">
-          {tx("side.needs")}{" "}
-          <span className={needs.length ? "n on" : "n"}>{needs.length}</span>
-        </div>
-        {needs.length ? (
-          needs.map((item) => (
-            <NeedRow
-              key={item.id}
-              item={item}
-              snapshot={snapshot}
-              selected={selection?.kind === "need" && selection.id === item.id}
-              onSelect={() => onSelect({ kind: "need", id: item.id })}
-            />
-          ))
+        <nav className="side-nav" aria-label={tx("side.nav")}>
+          <button
+            type="button"
+            className="row side-home"
+            data-row="home"
+            aria-current={selection === null}
+            onClick={() => onSelect(null)}
+          >
+            <Icon name="radar" className="c2" />
+            <span className="t">{tx("side.overview")}</span>
+          </button>
+          <InboxRow
+            snapshot={snapshot}
+            selected={selection?.kind === "inbox"}
+            onSelect={() => onSelect({ kind: "inbox" })}
+          />
+          <button type="button" className="row" data-row="resources" aria-current={selection?.kind==="resources"}
+            onClick={()=>onSelect({kind:"resources",id:"resources"})}>
+            <Icon name="box" className="c2"/><span className="t">{tx("proj.tab.resources")}</span>
+          </button>
+        </nav>
+        {onNow ? (needs.length || counts.stalledSteps ? (
+          <div className="side-jumps" role="group" aria-label={tx("side.sections")} data-testid="side-jumps">
+            {needs.length ? (
+              <JumpRow section="needs" label={tx("side.needs")} count={needs.length} tone="need" onJump={jump} />
+            ) : null}
+            {counts.stalledSteps ? (
+              <JumpRow section="stalled" label={tx("now.atRisk")} count={counts.stalledSteps} tone="plain" onJump={jump} />
+            ) : null}
+          </div>
+        ) : null) : needs.length ? (
+          <>
+            <div className="gh">
+              {tx("side.needs")} <span className="n on">{needs.length}</span>
+            </div>
+            {needs.map((item) => (
+              <NeedRow
+                key={item.id}
+                item={item}
+                snapshot={snapshot}
+                selected={selection?.kind === "need" && selection.id === item.id}
+                onSelect={() => onSelect({ kind: "need", id: item.id })}
+              />
+            ))}
+          </>
         ) : (
-          <div className="empty-row">{tx("side.nothing")}</div>
+          <div className="gh side-needs-empty" title={tx("side.nothing")}>
+            {tx("side.needs")} <span className="n">· 0</span>
+          </div>
         )}
         {snoozed.length ? (
           <>
             <button type="button" className="more" onClick={() => setSnoozedOpen((open) => !open)}>
               {snoozedOpen ? tx("side.snoozed_hide") : tx("side.snoozed", { n: snoozed.length })}
             </button>
-            {snoozedOpen
-              ? snoozed.map((item) => (
-                  <NeedRow
-                    key={item.id}
-                    item={item}
-                    snapshot={snapshot}
-                    selected={selection?.kind === "need" && selection.id === item.id}
-                    onSelect={() => onSelect({ kind: "need", id: item.id })}
-                  />
-                ))
-              : null}
+            <DisclosureMotion open={snoozedOpen} mode="unmount" className="side-reveal m-disclosure">
+              {snoozed.map((item) => (
+                <NeedRow
+                  key={item.id}
+                  item={item}
+                  snapshot={snapshot}
+                  selected={selection?.kind === "need" && selection.id === item.id}
+                  onSelect={() => onSelect({ kind: "need", id: item.id })}
+                />
+              ))}
+            </DisclosureMotion>
           </>
         ) : null}
-        {closed.length ? (
+        {closed.length && !onNow ? (
           <>
             <button type="button" className="more" onClick={() => setClosedOpen((open) => !open)}>
               {closedOpen ? tx("side.closed_hide") : tx("side.closed", { n: closed.length })}
             </button>
-            {closedOpen
-              ? closed.map((item) => (
-                  <NeedRow
-                    key={item.id}
-                    item={item}
-                    snapshot={snapshot}
-                    selected={selection?.kind === "need" && selection.id === item.id}
-                    onSelect={() => onSelect({ kind: "need", id: item.id })}
-                  />
-                ))
-              : null}
+            <DisclosureMotion open={closedOpen} mode="unmount" className="side-reveal m-disclosure">
+              {closed.map((item) => (
+                <NeedRow
+                  key={item.id}
+                  item={item}
+                  snapshot={snapshot}
+                  selected={selection?.kind === "need" && selection.id === item.id}
+                  onSelect={() => onSelect({ kind: "need", id: item.id })}
+                />
+              ))}
+            </DisclosureMotion>
           </>
         ) : null}
+        {onNow ? null : (
+          <WorkingNow
+            steps={workingSteps(live)}
+            anchor={snapshot.state.evaluated_at}
+            motion={motion}
+            onOpen={(step) =>
+              onSelectStep
+                ? onSelectStep(step.project.summary.slug, step.feature.node)
+                : onSelect({ kind: "project", id: step.project.summary.slug })
+            }
+          />
+        )}
         <div className="gh" style={{ marginTop: 6 }}>
           {tx("side.projects")} <span className="n">{projects.length}</span>
         </div>
-        {visibleProjects.map((summary) => {
-          const project = snapshot.state.projects[summary.slug];
-          if (!project) return null;
-          return (
-            <ProjectRow
-              key={summary.slug}
-              project={project}
-              selected={selection?.kind === "project" && selection.id === summary.slug}
-              motion={motion}
-              pulses={pulses}
-              onSelect={() => onSelect({ kind: "project", id: summary.slug })}
-            />
-          );
-        })}
+        {shownProjects.map(projectRow)}
+        <DisclosureMotion open={quietOpen && quiet.length > 0} mode="unmount" className="side-reveal m-disclosure">
+          {quiet.map(projectRow)}
+        </DisclosureMotion>
         {quiet.length ? (
-          <button type="button" className="more" onClick={onToggleQuiet}>
+          <button type="button" className="more" aria-expanded={quietOpen} onClick={onToggleQuiet}>
             {quietOpen ? tx("side.quiet_hide") : tx("side.quiet_more", { n: quiet.length })}
+            <Icon name="chevron-right" className={quietOpen ? "more-chev open" : "more-chev"} />
           </button>
         ) : null}
         {archived.length ? (
           <>
-            <button type="button" className="more" onClick={() => setArchivedOpen((open) => !open)}>
+            <button
+              type="button"
+              className="more"
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((open) => !open)}
+            >
               {archivedOpen ? tx("side.archived_hide") : tx("side.archived", { n: archived.length })}
+              <Icon name="chevron-right" className={archivedOpen ? "more-chev open" : "more-chev"} />
             </button>
-            {archivedOpen
-              ? archived.map((project) => (
-                  <ProjectRow
-                    key={project.summary.slug}
-                    project={project}
-                    selected={selection?.kind === "project" && selection.id === project.summary.slug}
-                    motion={false}
-                    onSelect={() => onSelect({ kind: "project", id: project.summary.slug })}
-                  />
-                ))
-              : null}
+            <DisclosureMotion open={archivedOpen} mode="unmount" className="side-reveal m-disclosure">
+              {archived.map((project) => (
+                <ProjectRow
+                  key={project.summary.slug}
+                  project={project}
+                  anchor={snapshot.state.evaluated_at}
+                  selected={selection?.kind === "project" && selection.id === project.summary.slug}
+                  motion={false}
+                  onSelect={() => onSelect({ kind: "project", id: project.summary.slug })}
+                />
+              ))}
+            </DisclosureMotion>
           </>
         ) : null}
       </div>

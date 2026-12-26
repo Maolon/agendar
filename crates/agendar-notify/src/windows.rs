@@ -1,15 +1,3 @@
-//! Windows backend: WinRT toasts with in-process `Activated` handlers.
-//!
-//! A dedicated worker thread owns the apartment, the `ToastNotifier` and the
-//! retained toasts, so no WinRT handle is ever moved between threads. The
-//! worker calls `RoInitialize` when it starts and balances it with
-//! `RoUninitialize` on the same thread after the toasts and handlers are gone.
-//!
-//! Only the in-process `Activated` handler is registered. The installed COM
-//! activator/CLSID path and Notification Center cold activation are
-//! deliberately absent; without installed identity the
-//! notifier is reported unavailable, never silently banner-only.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -27,13 +15,9 @@ use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
 use crate::{Capability, Ingress, Notice, NoticeAction, NoticeId, NotifyError, Transport};
 
-/// Toasts kept alive at once; beyond this the oldest toast is hidden.
 const MAX_LIVE_TOASTS: usize = 4;
-/// How long `start` waits for the worker's apartment/notifier initialisation.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a command waits for the worker before reporting a timeout.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Label of the foreground open action.
 const OPEN_LABEL: &str = "Open";
 
 enum Command {
@@ -52,8 +36,6 @@ struct RetainedToast {
     id: NoticeId,
     toast: ToastNotification,
     token: i64,
-    /// Keeps our handler alive beyond banner dismissal; the token is removed on
-    /// withdrawal or shutdown.
     _handler: TypedEventHandler<ToastNotification, IInspectable>,
 }
 
@@ -95,8 +77,6 @@ fn escape_attribute(value: &str) -> String {
     escaped
 }
 
-/// Builds the toast XML: Open plus one button per choice the notice carries;
-/// every argument uses the `v=1&notice=…&action=…` grammar.
 fn toast_xml(notice: &Notice) -> String {
     let open_arguments = escape_attribute(&NoticeAction::Open.arguments(&notice.id));
     let mut actions = String::new();
@@ -123,9 +103,14 @@ fn toast_xml(notice: &Notice) -> String {
          <visual><binding template=\"ToastGeneric\">\
          <text>{title}</text><text>{body}</text>\
          </binding></visual>\
-         <actions>{actions}</actions></toast>",
+         <actions>{actions}</actions>{audio}</toast>",
         title = escape_text(&notice.title),
         body = escape_text(&notice.body),
+        audio = if notice.sound {
+            ""
+        } else {
+            "<audio silent=\"true\"/>"
+        },
     )
 }
 
@@ -151,8 +136,6 @@ fn show(
     let ingress = Arc::clone(ingress);
     let handler = TypedEventHandler::new(
         move |_sender: Ref<'_, ToastNotification>, args: Ref<'_, IInspectable>| {
-            // A panic must never unwind across the WinRT ABI; the notifier is
-            // marked degraded instead.
             let decoded = catch_unwind(AssertUnwindSafe(|| {
                 let Some(object) = args.as_ref() else {
                     return;
@@ -179,7 +162,6 @@ fn show(
     );
     let token = toast.Activated(&handler).map_err(backend_error)?;
     if let Err(error) = notifier.Show(&toast) {
-        // Showing failed: drop the handler registration before the toast.
         let _ = toast.RemoveActivated(token);
         return Err(backend_error(error));
     }
@@ -220,8 +202,6 @@ fn worker(
     commands: Receiver<Command>,
     ready: SyncSender<Result<(), String>>,
 ) {
-    // SAFETY: initialising the dedicated worker's MTA apartment. The matching
-    // `RoUninitialize` runs on this same thread on every return path below.
     if let Err(error) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
         let _ = ready.send(Err(format!(
             "WinRT apartment initialisation failed (the thread may already be in STA mode): {error}"
@@ -237,17 +217,13 @@ fn worker(
             let _ = ready.send(Err(format!(
                 "the application id has no installed toast identity: {error}"
             )));
-            // SAFETY: balances the successful `RoInitialize` above on this thread.
             unsafe { RoUninitialize() };
             return;
         }
     };
 
     if ready.send(Ok(())).is_err() {
-        // The caller is gone before the toasts can be shown; drop the WinRT
-        // object first so no object outlives the apartment it belongs to.
         drop(notifier);
-        // SAFETY: balances the successful `RoInitialize` above on this thread.
         unsafe { RoUninitialize() };
         return;
     }
@@ -271,8 +247,6 @@ fn worker(
         hide(&notifier, retained);
     }
     drop(notifier);
-    // SAFETY: balances the successful `RoInitialize` above, after the handlers
-    // and toasts owned by this apartment are gone and on the same thread.
     unsafe { RoUninitialize() };
 }
 
@@ -416,6 +390,19 @@ mod tests {
     }
 
     #[test]
+    fn silent_notices_mute_the_default_toast_sound() {
+        let default = toast_xml(&notice());
+        assert!(
+            !default.contains("<audio"),
+            "default notices keep the system sound"
+        );
+
+        let silent = toast_xml(&notice().with_sound(false));
+        assert!(silent.ends_with("<audio silent=\"true\"/></toast>"));
+        assert_eq!(silent.matches("<audio ").count(), 1);
+    }
+
+    #[test]
     fn arguments_are_escaped_for_xml_and_round_trip() {
         let xml = toast_xml(&notice());
         assert!(!xml.contains("&notice="), "raw ampersands must be escaped");
@@ -438,9 +425,6 @@ mod tests {
         )
         .unwrap();
         let xml = toast_xml(&injected);
-        // Markup in user text must stay escaped text: the document contains
-        // exactly one `<action>` element, that element is the open action, and
-        // the only `action=approve` occurrence sits inside the escaped body.
         assert_eq!(xml.matches("<action ").count(), 1);
         assert!(xml.contains(&format!(
             "<action content=\"Open\" arguments=\"v=1&amp;notice={ID}&amp;action=open\" activationType=\"foreground\"/>"

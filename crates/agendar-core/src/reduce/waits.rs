@@ -1,34 +1,11 @@
-//! Human-wait replay over the accepted dependency history, near-linear.
-//!
-//! Semantics (see `eta`): every winning `depends_on` patch is one transition.
-//! Between transitions the accepted graph is the declared graph minus the edges
-//! that would close a cycle, chosen greedily in downstream-node order and then
-//! declaration order. An ask on feature `u` holds a downstream feature `n` over
-//! each transition span during which `u` is an accepted transitive prerequisite
-//! of `n`, clipped to the ask, skipped when `u` was satisfied at the span start
-//! and ended by `u`'s next completion.
-//!
-//! The interval of one span does not depend on `n`, so each ask computes its
-//! span intervals once and then only tracks which features descend from `u` at
-//! those spans. Descendants are kept incrementally while the transitions are
-//! swept. Consumers only measure the union of a feature's intervals (an open
-//! one ends at `as_of`) and ask whether one is open, so each feature's list is
-//! reduced to an equivalent minimal one: merged closed intervals plus the
-//! earliest open interval.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::ids::{NodePath, UtcTime};
 use crate::reduce::eta::{WaitAsk, completion_after, satisfied_at};
 use crate::reduce::plan::FeatureFold;
 
-/// One human-wait interval; `None` is still open.
 pub type Interval = (UtcTime, Option<UtcTime>);
 
-/// The replayed human-wait intervals of every feature.
-///
-/// For each feature the union of its intervals, and whether any is open, equal
-/// what a per-transition replay of the full closure of every feature yields.
 pub fn by_node(
     features: &BTreeMap<NodePath, FeatureFold>,
     asks: &[WaitAsk],
@@ -114,11 +91,6 @@ pub fn by_node(
     waits
 }
 
-/// Replace one feature's intervals by the smallest list with the same union
-/// for every clip window and the same "any open" answer: the union of the
-/// closed intervals as disjoint sorted intervals, then the earliest open one.
-/// An open interval reads as ending at `as_of`, so several of them cover
-/// exactly what the earliest covers; closed ones never merge into it.
 fn minimize(intervals: &mut Vec<Interval>) {
     let mut closed: Vec<(UtcTime, UtcTime)> = intervals
         .iter()
@@ -151,17 +123,11 @@ fn minimize(intervals: &mut Vec<Interval>) {
     }
 }
 
-/// The dependency transitions in causal order.
 struct Transitions {
-    /// Effective time of each transition, forced monotonic.
     at: Vec<UtcTime>,
-    /// Per transition: the features whose declaration changed and their valid
-    /// upstreams.
     changes: Vec<Vec<Declaration>>,
 }
 
-/// One feature and its valid upstreams (known, not itself) in declaration
-/// order.
 type Declaration = (usize, Vec<usize>);
 
 impl Transitions {
@@ -187,8 +153,6 @@ impl Transitions {
         let mut changes = Vec::with_capacity(updates.len());
         let mut last: Option<UtcTime> = None;
         for (ts, list) in updates.into_values() {
-            // Keep the transition times monotonic even when replicated clocks
-            // skew: an interval whose start is after its end would vanish.
             let time = last.map_or(ts, |previous| ts.max(previous));
             last = Some(time);
             at.push(time);
@@ -197,9 +161,6 @@ impl Transitions {
         Self { at, changes }
     }
 
-    /// The interval each transition span contributes for one ask whose
-    /// upstream is `feature`, in transition order. Spans that end before the
-    /// ask starts or start after it ends are skipped without being visited.
     fn pieces(&self, ask: &WaitAsk, feature: &FeatureFold) -> Vec<(usize, Interval)> {
         let count = self.at.len();
         if count == 0 {
@@ -241,14 +202,12 @@ impl Transitions {
     }
 }
 
-/// One feature's declaration change as applied to the graph.
 struct Change {
     node: usize,
     before: Vec<usize>,
     after: Vec<usize>,
 }
 
-/// The declared (not yet cycle-filtered) dependency graph at one transition.
 struct DeclaredGraph {
     declared: Vec<Vec<usize>>,
     downstreams: Vec<BTreeSet<usize>>,
@@ -279,7 +238,6 @@ impl DeclaredGraph {
         }
     }
 
-    /// Every node reachable from `start` along declared edges, `start` included.
     fn reach(&self, start: usize) -> BTreeSet<usize> {
         let mut seen = BTreeSet::from([start]);
         let mut queue = VecDeque::from([start]);
@@ -294,27 +252,17 @@ impl DeclaredGraph {
     }
 }
 
-/// Marks a node that is not a current descendant in `Tracker::joined_at`.
 const ABSENT: usize = usize::MAX;
 
-/// Descendant tracking for one ask while its spans are swept.
 struct Tracker {
     upstream: usize,
     pieces: Vec<(usize, Interval)>,
-    /// Pieces recorded so far.
     recorded: usize,
-    /// Forward reach of `upstream` in the declared graph, upstream included,
-    /// as a membership table and a list.
     in_region: Vec<bool>,
     region: Vec<usize>,
-    /// Whether the declared graph has no cycle inside the region; then every
-    /// declared edge there is accepted and the descendants are the region.
     acyclic: bool,
-    /// Per node, the piece a current accepted descendant joined at.
     joined_at: Vec<usize>,
-    /// The current accepted descendants of `upstream`.
     members: Vec<usize>,
-    /// Finished runs: node and the piece range `[from, to)` it descended in.
     runs: Vec<(usize, usize, usize)>,
 }
 
@@ -333,9 +281,6 @@ impl Tracker {
         }
     }
 
-    /// Whether a declaration change can alter the region: it is inside it, or
-    /// it now depends on a node inside it. A node outside the forward-closed
-    /// region had no edge from it before, so nothing else can matter.
     fn touches(&self, change: &Change) -> bool {
         self.in_region[change.node]
             || change
@@ -344,8 +289,6 @@ impl Tracker {
                 .any(|upstream| self.in_region[*upstream])
     }
 
-    /// Follow the only declaration change of one transition made after the
-    /// tracker started.
     fn apply(&mut self, change: &Change, graph: &DeclaredGraph) {
         if !self.touches(change) {
             return;
@@ -356,12 +299,6 @@ impl Tracker {
             }
             return;
         }
-        // A node outside the region joins it with everything it reaches. If
-        // that part is acyclic and does not lead back into the region, no
-        // component inside the region changes, so no acceptance there changes;
-        // the new edges into the node and every edge inside the part are
-        // accepted. The part descends when the node now depends on the
-        // tracked feature or one of its accepted descendants.
         let added = graph.reach(change.node);
         if added.iter().any(|node| self.in_region[*node]) || !acyclic(graph, &added) {
             self.recompute(graph);
@@ -381,7 +318,6 @@ impl Tracker {
         }
     }
 
-    /// Recompute the accepted descendants from the current graph.
     fn recompute(&mut self, graph: &DeclaredGraph) {
         let nodes = graph.declared.len();
         if self.joined_at.is_empty() {
@@ -433,9 +369,6 @@ impl Tracker {
         self.region = region;
     }
 
-    /// Record the piece of `step` if it has one. Returns whether the tracker
-    /// still has pieces to come; a finished tracker closes its runs and drops
-    /// its tables.
     fn record(&mut self, step: usize) -> bool {
         if self.pieces.get(self.recorded).map(|(at, _)| *at) == Some(step) {
             self.recorded += 1;
@@ -455,8 +388,6 @@ impl Tracker {
         false
     }
 
-    /// Push the merged intervals of pieces `[from, to)`: consecutive closed
-    /// pieces that touch become one interval; an open piece stays separate.
     fn components(&self, from: usize, to: usize, target: &mut Vec<Interval>) {
         let mut current: Option<Interval> = None;
         for (_, piece) in &self.pieces[from..to] {
@@ -478,7 +409,6 @@ impl Tracker {
     }
 }
 
-/// Whether the declared graph restricted to `nodes` has no cycle.
 fn acyclic(graph: &DeclaredGraph, nodes: &BTreeSet<usize>) -> bool {
     let mut indegree: BTreeMap<usize, usize> = nodes.iter().map(|&node| (node, 0)).collect();
     for &node in nodes {
@@ -508,9 +438,6 @@ fn acyclic(graph: &DeclaredGraph, nodes: &BTreeSet<usize>) -> bool {
     removed == nodes.len()
 }
 
-/// The nodes of the forward-closed `region` that Kahn's algorithm cannot
-/// remove: those on a cycle of the declared graph or downstream of one. Empty
-/// exactly when the region is acyclic.
 fn cyclic_part(graph: &DeclaredGraph, region: &[usize]) -> Vec<usize> {
     let mut indegree = vec![0_usize; graph.declared.len()];
     for &node in region {
@@ -538,21 +465,11 @@ fn cyclic_part(graph: &DeclaredGraph, region: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// Accepted descendants of `upstream` when its region has a cycle; `cyclic`
-/// is [`cyclic_part`] of that region.
-///
-/// An edge whose ends lie in different strongly connected components of the
-/// declared graph can never close a cycle, so it is always accepted. Whether an
-/// edge inside a component closes a cycle depends only on the edges of that
-/// component accepted before it, so the greedy rule (downstream-node order,
-/// then declaration order) runs per component and gives the global result.
-/// Every cycle lies inside `cyclic`, so its components are the ones to check.
 fn accepted_descendants(graph: &DeclaredGraph, upstream: usize, cyclic: &[usize]) -> Vec<usize> {
     let (component_of, components) = strongly_connected(graph, cyclic);
     let mut rejected: BTreeSet<(usize, usize)> = BTreeSet::new();
     for members in components.iter().filter(|members| members.len() > 1) {
         let component = component_of[members[0]];
-        // `members` is sorted by node id, which is node-path order.
         let mut inner: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for &downstream in members {
             for &candidate in &graph.declared[downstream] {
@@ -583,7 +500,6 @@ fn accepted_descendants(graph: &DeclaredGraph, upstream: usize, cyclic: &[usize]
     descendants
 }
 
-/// Is `to` reachable from `from` (or equal) along `edges`?
 fn reaches(edges: &BTreeMap<usize, BTreeSet<usize>>, from: usize, to: usize) -> bool {
     let mut seen = BTreeSet::from([from]);
     let mut stack = vec![from];
@@ -602,9 +518,6 @@ fn reaches(edges: &BTreeMap<usize, BTreeSet<usize>>, from: usize, to: usize) -> 
     false
 }
 
-/// Strongly connected components of the declared graph restricted to `nodes`
-/// (iterative Tarjan): the component of every node (`ABSENT` outside
-/// `nodes`) and each component's members sorted by node id.
 fn strongly_connected(graph: &DeclaredGraph, nodes: &[usize]) -> (Vec<usize>, Vec<Vec<usize>>) {
     let size = graph.declared.len();
     let mut inside = vec![false; size];
@@ -684,8 +597,6 @@ mod tests {
     use crate::reduce::eta::{WaitAsk, union_millis};
     use crate::reduce::plan::{AttemptFold, DependencyChange, FeatureFold};
 
-    /// The replay this module replaced: every known feature's full closure at
-    /// every transition, then every span of every ask. Kept as the oracle.
     mod reference {
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -710,22 +621,12 @@ mod tests {
                 .collect()
         }
 
-        /// One accepted-dependency snapshot of one feature, effective from `at` until
-        /// the next step (or forever). `upstreams` is the transitive closure of the
-        /// accepted edges at that moment.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct DependencyStep {
             at: UtcTime,
             upstreams: BTreeSet<NodePath>,
         }
 
-        /// Reconstruct the accepted dependency graph over causal time.
-        ///
-        /// Each winning `depends_on` patch is one transition. Between transitions the
-        /// map holds the transitive upstream closure of every known node, so a wait can
-        /// ask which prerequisite edges were live when a human was asked. A dependency
-        /// that is added later never backdates a hold, and one that is removed later
-        /// closes an open hold at the removal instead of erasing it.
         fn dependency_steps(
             features: &BTreeMap<NodePath, FeatureFold>,
             known: &BTreeSet<NodePath>,
@@ -753,8 +654,6 @@ mod tests {
                 for (node, depends_on) in transition.changes {
                     declared.insert(node, depends_on);
                 }
-                // Keep the transition times monotonic even when replicated clocks skew:
-                // an interval whose start is after its end would silently vanish.
                 let at = last_at.map_or(transition.ts, |previous| transition.ts.max(previous));
                 last_at = Some(at);
                 for (node, upstreams) in accepted_closures(&declared, known) {
@@ -767,7 +666,6 @@ mod tests {
             steps
         }
 
-        /// Accepted edges and their transitive upstream closure at one snapshot.
         fn accepted_closures(
             declared: &BTreeMap<NodePath, Vec<NodePath>>,
             known: &BTreeSet<NodePath>,
@@ -787,7 +685,6 @@ mod tests {
                         .insert(downstream.clone());
                 }
             }
-            // One reversed view serves every node's ancestor walk.
             let mut reverse: BTreeMap<NodePath, BTreeSet<NodePath>> = BTreeMap::new();
             for (upstream, downstreams) in &adjacency {
                 for downstream in downstreams {
@@ -806,8 +703,6 @@ mod tests {
                 .collect()
         }
 
-        /// Periods during which `upstream` was an accepted (transitive) prerequisite of
-        /// the feature described by `steps`.
         fn upstream_spans(
             steps: &[DependencyStep],
             upstream: &NodePath,
@@ -822,14 +717,6 @@ mod tests {
             spans
         }
 
-        /// Reconstruct the human-wait intervals of one feature.
-        ///
-        /// An ask on the feature's own node holds it until the ask is cleared. An ask on
-        /// a prerequisite holds it only while that dependency edge is live and the
-        /// prerequisite is still pending; the hold ends at the answer, at the edge
-        /// removal or at the prerequisite's completion transition, whichever is first.
-        /// Closed intervals stay in the list: a later restarted or re-planned upstream
-        /// must not rewrite time the human already cost.
         fn waits(
             node: &NodePath,
             steps: &[DependencyStep],
@@ -903,8 +790,8 @@ mod tests {
             harness: Harness::Generic,
             started_at: time(started),
             order: id,
-            start_eta: eta,
-            eta,
+            start_eta: Some(eta),
+            eta: Some(eta),
             eta_ts: time(started),
             eta_order: id,
             status: if dropped {
@@ -925,11 +812,10 @@ mod tests {
             settle: crate::reduce::settle::Settle::default(),
             last_word: (time(started), event(id)),
             words: Vec::new(),
+            reconciled_by: None,
         }
     }
 
-    /// Closed intervals as their union (disjoint, sorted) and the earliest
-    /// open start: the only facts union measures and pause checks read.
     fn normalize(intervals: &[Interval]) -> (Vec<(i64, i64)>, Option<i64>) {
         let mut closed: Vec<(i64, i64)> = intervals
             .iter()
@@ -984,9 +870,6 @@ mod tests {
         }
     }
 
-    /// Random plans with re-declarations, removals, self and unknown edges,
-    /// cycles, skewed transition clocks, restarts, drops and open or closed
-    /// asks on known and unknown features.
     #[test]
     fn incremental_waits_match_the_full_replay() {
         let mut random = Random(0x2545_f491_4f6c_dd1d);
@@ -1010,7 +893,6 @@ mod tests {
             orders.swap(index, random.below(index + 1));
         }
         for order in orders {
-            // Now and then two changes share one transition.
             let order = if order > 0 && random.below(8) == 0 {
                 order - 1
             } else {
@@ -1019,13 +901,11 @@ mod tests {
             let target = node(random.below(count));
             let mut depends_on = Vec::new();
             for _ in 0..random.below(4) {
-                // `count` names a feature that is never declared.
                 depends_on.push(node(random.below(count + 1)));
             }
             let feature = features.get_mut(&target).expect("feature");
             feature.depends_on_history.push(DependencyChange {
                 order,
-                // Not monotonic in `order`: the replay forces it.
                 ts: time(random.below(40)),
                 depends_on,
             });
@@ -1060,8 +940,6 @@ mod tests {
         assert_same(&features, &asks, context);
     }
 
-    /// A long-open ask on the head of a chain: the hold follows edges as they
-    /// are added and removed, and a cycle keeps only the edges accepted first.
     #[test]
     fn holds_follow_dependency_adds_removes_and_cycles() {
         let mut features: BTreeMap<NodePath, FeatureFold> = BTreeMap::new();
@@ -1069,12 +947,12 @@ mod tests {
             features.insert(node(index), FeatureFold::new(node(index)));
         }
         let history = [
-            (1, 1, vec![node(0)]),           // n1 <- n0
-            (2, 2, vec![node(1)]),           // n2 <- n1
-            (1, 10, vec![]),                 // n1 drops n0: n1 and n2 stop waiting
-            (1, 20, vec![node(0)]),          // back again
-            (3, 30, vec![node(2)]),          // n3 <- n2
-            (1, 40, vec![node(0), node(3)]), // n1 <- n3 closes a cycle
+            (1, 1, vec![node(0)]),
+            (2, 2, vec![node(1)]),
+            (1, 10, vec![]),
+            (1, 20, vec![node(0)]),
+            (3, 30, vec![node(2)]),
+            (1, 40, vec![node(0), node(3)]),
         ];
         for (order, (target, minute, depends_on)) in history.into_iter().enumerate() {
             features
@@ -1100,8 +978,6 @@ mod tests {
         }];
         assert_same(&features, &asks, "chain");
         let waits = by_node(&features, &asks);
-        // n1 is held from its first edge until the removal, then from the
-        // re-add on; touching spans are merged and the last one stays open.
         assert_eq!(
             waits[&node(1)],
             vec![
@@ -1119,8 +995,6 @@ mod tests {
                 (time(40), None)
             ]
         );
-        // n3 joins at minute 30. At 40 `n1 <- n3` is accepted first (n1 sorts
-        // before n3), so `n3 <- n2` is the rejected edge and n3 stops waiting.
         assert_eq!(waits[&node(3)], vec![(time(30), Some(time(40)))]);
     }
 }

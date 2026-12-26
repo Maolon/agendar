@@ -1,13 +1,3 @@
-//! The hand-written facade: owned, typed records over one `Service`.
-//!
-//! One file per group of calls, so each can change without touching the
-//! others: `read` (refresh, Now, projects) with `activity` (the project page's
-//! feed, numbers and deliveries), `card`, `write` (answer, rescue, receipt),
-//! `delivery` with `demo` (read one delivery) and `review` (its verdict),
-//! `snooze`, `open` (the constructor and whose fault a failed open is), and
-//! `spike` (the early probe calls). `types` and `review_types` hold
-//! the contract v1 records and enums; they mirror `agendar.udl` field for
-//! field.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -17,42 +7,51 @@ use agendar_core::error::details;
 use agendar_core::service::Service;
 
 mod activity;
+mod annotations;
 mod card;
 mod delivery;
 mod demo;
+mod detail;
+mod detail_types;
+mod icon;
+mod mail;
+mod mail_types;
 mod open;
+mod owner;
+mod peer;
+mod peer_types;
+mod points;
 mod read;
 mod review;
 mod review_types;
+mod search;
 mod shared;
 mod snooze;
-mod spike;
 mod types;
+mod wake;
+mod wake_types;
 mod write;
 
-pub use crate::profile::ColdSplit;
 pub use demo::{LINE_MAX_CHARS, TEXT_MAX_BYTES, TEXT_MAX_LINES};
+pub use detail::TIMELINE_MAX;
+pub use detail_types::*;
+pub use icon::{SVG_ICON_MAX_BYTES, SVG_ICON_MAX_PX, SVG_ICON_MIN_PX, render_svg_icon_png};
+pub use mail::{HTML_REPORT_MAX_BYTES, REPORT_TEXT_MAX_BYTES};
+pub use mail_types::*;
+pub use peer_types::*;
 pub use review_types::*;
-pub use spike::{Need, ProjectSummary, SnapshotSummary, VaultHealth};
 pub use types::*;
+pub use wake_types::*;
 
-/// The code of a call that a contract declares before it is built.
 pub const NOT_IMPLEMENTED: &str = "E_NOT_IMPLEMENTED";
 
-/// Why the core refused a request without writing anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalCode {
-    /// This device has not read enough of the Vault to judge the request.
     NotSynced,
-    /// The card or row changed since the caller read it.
     StaleRevision,
-    /// The question already has an answer.
     AlreadyAnswered,
-    /// The question was withdrawn or replaced by a newer one.
     Withdrawn,
-    /// The guard does not allow an answer from this surface.
     SurfaceNotAllowed,
-    /// The bounded refresh before the check did not finish in time.
     RefreshTimeout,
 }
 
@@ -69,16 +68,11 @@ impl RefusalCode {
     }
 }
 
-/// What is wrong with the input of a send-back (`FfiError::SendBackRefused`).
-/// `as_str` is the core's own detail code for the same refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SendBackDetail {
-    /// Neither a reason nor a comment.
     SendBackRequiresReason,
     TooManyComments,
-    /// A text that is blank: the comment's, or the file of a diff line.
     BlankString,
-    /// A text that is too long: the reason's when no comment is named.
     Length,
     ControlCharacter,
     DemoOutOfRange,
@@ -89,7 +83,6 @@ pub enum SendBackDetail {
     LineNotInDiff,
     LineNotInTranscript,
     DemoNotText,
-    /// The demo file a line comment points into is not on this device yet.
     DemoNotOnDevice,
 }
 
@@ -130,22 +123,14 @@ impl SendBackDetail {
         }
     }
 
-    /// The detail a core validation error carries in its `detail` field.
     pub(crate) fn of(error: &AgendarError) -> Option<Self> {
         let code = error.detail()?;
         Self::ALL.into_iter().find(|detail| detail.as_str() == code)
     }
 }
 
-/// A typed core error for generated bindings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfiError {
-    /// `code` is the stable public error code (`E_CONTEXT`, `E_NOT_FOUND`, ...).
-    /// `detail` names the rule that failed, one of the codes the core lists
-    /// in `agendar_core::error::details`; `field` is the JSON Pointer of the
-    /// input or file at fault; `retryable` is true when the same call can
-    /// succeed later without a change. `message` is an English sentence for
-    /// logs.
     Core {
         code: String,
         detail: Option<String>,
@@ -153,11 +138,10 @@ pub enum FfiError {
         retryable: bool,
         message: String,
     },
-    /// A checked request the core refused; nothing was written.
-    Refused { code: RefusalCode, message: String },
-    /// `review` refused the input of a send-back; nothing was written.
-    /// `comment` is the 1-based number of the comment at fault, absent when
-    /// the refusal is about the reason or the comments as a whole.
+    Refused {
+        code: RefusalCode,
+        message: String,
+    },
     SendBackRefused {
         detail: SendBackDetail,
         comment: Option<u32>,
@@ -166,8 +150,7 @@ pub enum FfiError {
 }
 
 impl FfiError {
-    /// A refusal with its sentence for the owner.
-    #[allow(dead_code)] // Constructed by the write and read modules.
+    #[allow(dead_code)]
     pub(crate) fn refused(code: RefusalCode, message: impl Into<String>) -> Self {
         Self::Refused {
             code,
@@ -205,10 +188,6 @@ impl fmt::Display for FfiError {
 impl std::error::Error for FfiError {}
 
 impl From<AgendarError> for FfiError {
-    /// The core's error, field for field. Only a detail the contract lists
-    /// (`details::listed`) is a `detail`: the other end mirrors that list as
-    /// a closed set. One it does not list stays in the message for the log,
-    /// in brackets as before.
     fn from(error: AgendarError) -> Self {
         let detail = error.detail().and_then(details::listed);
         let message = match (error.detail(), detail) {
@@ -225,12 +204,10 @@ impl From<AgendarError> for FfiError {
     }
 }
 
-/// The core version this library was built from.
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// One opened Vault plus this device's local data root.
 pub struct Session {
     service: Service,
 }
@@ -269,8 +246,6 @@ mod tests {
         );
     }
 
-    /// The closed set: a detail the contract does not list never crosses as
-    /// one, whatever the core put there.
     #[test]
     fn a_detail_the_contract_does_not_list_stays_in_the_message() {
         for unlisted in ["sqlite: disk I/O error", "check_spawn", "Not A Code"] {

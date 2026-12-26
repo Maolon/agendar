@@ -1,0 +1,221 @@
+:root {
+  --dur-micro: 130ms;
+  --dur-control: 200ms;
+  --dur-nav: 240ms;
+  --dur-surface: 260ms;
+  --ease-out: cubic-bezier(0.2, 0.85, 0.25, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-in-out: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+[data-motion="off"] {
+  --dur-micro: 0ms;
+  --dur-control: 0ms;
+  --dur-nav: 0ms;
+  --dur-surface: 0ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-motion] {
+    --dur-micro: 0ms;
+    --dur-control: 0ms;
+    --dur-nav: 0ms;
+    --dur-surface: 0ms;
+  }
+}
+[data-motion="off"] .m-stage,
+[data-motion="off"] .m-disclosure,
+[data-motion="off"] .m-slider-track,
+[data-motion="off"] .m-slider-thumb {
+  transition: none;
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .m-stage,
+  .m-disclosure,
+  .m-slider-track,
+  .m-slider-thumb {
+    transition: none;
+    animation: none;
+  }
+}
+
+.m-root,
+.m-presence {
+  display: contents;
+}
+.m-presence[data-presence="exiting"] > * {
+  pointer-events: none;
+}
+
+.m-stage {
+  contain: style;
+}
+.main:has(> .view.pagents),
+.main:has(> .m-stage > .view.pthreads),
+.main:has(> .m-stage > .m-stage > .view.pthreads),
+.main:has(> .m-stage > .view.pagents),
+.main:has(> .m-stage > .m-stage > .view.pagents) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.m-stage:has(> .view.pthreads),
+.m-stage:has(> .m-stage > .view.pthreads),
+.m-stage:has(> .view.pagents),
+.m-stage:has(> .m-stage > .view.pagents) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.main:has(> .m-stage > .mb.all),
+.main:has(> .view.dl-view),
+.main:has(> .m-stage > .view.dl-view),
+.main:has(> .m-stage > .m-stage > .view.dl-view) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  grid-row-end: -1;
+}
+.m-stage:has(> .mb.all),
+.m-stage:has(> .view.dl-view),
+.m-stage:has(> .m-stage > .view.dl-view) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.search-panel,
+.mb-tagfilter-pop,
+.cc-tag-menu,
+.toast {
+  contain: layout style;
+}
+
+.m-disclosure {
+  contain: style;
+}
+
+.m-slider-track {
+  position: relative;
+  isolation: isolate;
+}
+.m-slider-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: -1;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+.stabs > .m-slider-thumb {
+  border-radius: 9px;
+  background: var(--win);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.mb-filters > .m-slider-thumb {
+  border-radius: 6px;
+  background: var(--win);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.tl-chips > .m-slider-thumb {
+  border-radius: 999px;
+  background: var(--tile);
+}
+.m-slider-track[data-sliding] > .stab[aria-selected="true"],
+.m-slider-track[data-sliding] > .mb-filter[aria-pressed="true"] {
+  background: none;
+  box-shadow: none;
+}
+.m-slider-track[data-sliding] > .tl-chip {
+  background: transparent;
+}
+.m-slider-track[data-sliding] > .tl-chip[aria-pressed="true"] {
+  color: var(--fg2);
+}
+
+.m-root .fold-chevron,
+.m-root .tray-chev,
+.m-root .more .more-chev {
+  transition: transform var(--dur-control) var(--ease-out);
+}
+
+[data-motion="on"] :is(
+    .row,
+    .opt,
+    .btn,
+    .icon-btn,
+    .more,
+    .stab,
+    .mb-filter,
+    .tl-chip,
+    .mb-tagfilter-opt,
+    .tray-quiet-row,
+    .settings-btn
+  ) {
+  transition:
+    transform var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+[data-motion="on"] .m-slider-track > :is(.stab, .mb-filter, .tl-chip) {
+  transition:
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out);
+}
+[data-motion="on"] .ptab {
+  transition:
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-motion="on"] :is(.btn, .icon-btn, .stab, .mb-filter, .tl-chip):active:not(:disabled) {
+    transform: scale(0.975);
+  }
+  [data-motion="on"] :is(.row, .opt):active:not(:disabled) {
+    transform: scale(0.99);
+  }
+}
+
+.mb.chan .chan-body:has(> .m-presence[data-presence="exiting"] > .td) {
+  grid-template-columns: minmax(0, 1fr) var(--td-w, min(clamp(460px, 42%, 560px), max(360px, 100% - 320px)));
+}
+@media (max-width: 980px) {
+  .mb.chan .chan-body:has(> .m-presence[data-presence="exiting"] > .td) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.tab-stage :is(.chan-h, .at-bar, .ptabs) {
+  position: relative;
+  z-index: 1;
+}
+.tab-stage :is(.phead, .chan-lead, .at-bar-lead) > .av,
+.tab-stage :is(.phead h2, .chan-title) {
+  transform-origin: left top;
+}
+
+:root[data-pane-fade] {
+  view-transition-name: none;
+}
+:root[data-pane-fade]::view-transition {
+  pointer-events: none;
+}
+::view-transition-group(outgoing-pane) {
+  animation: none;
+  clip-path: inset(var(--fade-inset, 0px) 0 0);
+}
+::view-transition-old(outgoing-pane) {
+  animation: pane-out var(--dur-control) var(--ease-out) both;
+  mix-blend-mode: normal;
+}
+@keyframes pane-out {
+  to { opacity: 0; }
+}

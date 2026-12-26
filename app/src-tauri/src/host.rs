@@ -1,12 +1,6 @@
-//! Host state and command implementations.
-//!
-//! Everything here runs without a Tauri window so the same logic is exercised
-//! by `cargo test -p agendar-app`: the IPC wrappers in `commands` only add the
-//! native caller check and the wire envelope.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,15 +8,15 @@ use serde_json::{Value, json};
 
 use agendar_core::error::{AgendarError, ErrorCode};
 use agendar_core::guard::{
-    AnswerDenial, AnswerRequest, Choice, Refusal, ReviewDenial, Surface, check_answer,
-    check_review, current_receipt, find_decision,
+    AnswerDenial, AnswerRequest, AnswerStage, Choice, Refusal, ReviewDenial, Surface, answer_guard,
+    answer_stage, check_answer, check_review, current_receipt, find_decision, same_as_effective,
 };
 use agendar_core::index::Index;
 use agendar_core::index::query::recent_project_events;
 use agendar_core::model::{
-    BlobExt, BlobRef, CheckResult, Confidence, CriterionId, DecisionLifecycle, DecisionState,
-    Event, EventId, EventPayload, EvidenceObserved, Harness, NeedsKind, ObservationMethod,
-    OptionId, PlanFeature, PolicySet, ProjectDeclared, ProjectSlug, ProjectState, ReceiptSource,
+    BlobExt, BlobRef, CheckResult, Confidence, CriterionId, DecisionState, Event, EventId,
+    EventPayload, EvidenceObserved, Harness, HostId, NeedsKind, ObservationMethod, OptionId,
+    PlanFeature, PolicySet, ProjectDeclared, ProjectSlug, ProjectState, ReceiptSource,
     RescueAction, Reversibility, ReviewVerdict, RuleSet, Sha256, State, UtcTime,
 };
 use agendar_core::reduce::activity;
@@ -32,6 +26,7 @@ use agendar_core::runtime::install::{
     HookSet, home_dir, install_claude_hook_set, install_claude_hooks, install_path_link,
     plan_claude_hook_set, plan_claude_hooks, plan_path_link,
 };
+use agendar_core::runtime::local_state::normalize_lexical_path;
 use agendar_core::runtime::{Config, LocalPaths, VaultWatch};
 use agendar_core::service::{Fresh, Service};
 use agendar_core::vault::blobs::{put_blob, read_blob};
@@ -47,10 +42,17 @@ use crate::preferences::Preferences;
 use crate::projection;
 use crate::ui::Ui;
 
+pub mod icloud;
+mod mail;
+mod mail_file;
+mod report_open;
 mod updates;
 mod uploads;
+mod wake;
 
-/// Wall clock injection so a test can prove the 60 s token TTL.
+#[cfg(test)]
+mod lock_tests;
+
 pub trait WallClock: Send + Sync {
     fn now(&self) -> UtcTime;
 }
@@ -67,11 +69,9 @@ impl WallClock for SystemWallClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeAction {
     Open,
-    /// The answer button at this index of the notice's choices.
     Choose(usize),
 }
 
-/// Where an action came from. A late/cold callback may only navigate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Live,
@@ -100,7 +100,6 @@ struct RequestEntry {
     data: Value,
 }
 
-/// One answer button of a shown notice.
 #[derive(Debug, Clone)]
 struct NoticeChoice {
     token: String,
@@ -112,15 +111,11 @@ struct NoticeChoice {
 struct NoticeBinding {
     item_id: String,
     project: ProjectSlug,
-    /// The answer buttons, in the order the notice shows them.
     choices: Vec<NoticeChoice>,
     answered: bool,
-    /// The visible notice was taken down; the binding stays so a late click
-    /// still routes (and a repeated approve still reports a duplicate).
     withdrawn: bool,
 }
 
-/// One expiring opaque media capability returned by `read_report`.
 #[derive(Debug, Clone)]
 struct MediaToken {
     project: ProjectSlug,
@@ -145,74 +140,51 @@ struct Inner {
     journal: BTreeMap<String, JournalEntry>,
     notices: BTreeMap<String, NoticeBinding>,
     notice_dedupe: BTreeSet<String>,
-    /// Per-project progress seen at the last tick; `None` until the first tick
-    /// seeds it silently, so a restart never replays old milestones.
     progress_marks: Option<BTreeMap<ProjectSlug, notifications::ProgressMark>>,
     navigation: Navigation,
     media_tokens: BTreeMap<String, MediaToken>,
     requests: BTreeMap<String, RequestEntry>,
     epoch: String,
-    /// Event IDs this host has already published, so a change batch reports
-    /// each real pulse exactly once.
     seen_events: BTreeSet<EventId>,
-    /// The previously published projection, used only to derive the released
-    /// set of an `agendar://unblock` transition.
     previous_state: Option<State>,
-    /// Unblock notifications already emitted, keyed `<phase>:<event>`.
     unblocked: BTreeSet<String>,
-    /// The released set of each answer, kept so the `acked` phase reports the
-    /// same features the `answered` phase released (the release has already
-    /// happened by then, so it cannot be recomputed from a before/after diff).
     releases: BTreeMap<EventId, Vec<String>>,
-    /// Whether the initial history has been seeded. Only the first read (or the
-    /// first tick) consumes publication state; a later read must never swallow
-    /// pulses that still have to animate.
     hydrated: bool,
 }
 
-/// The shared app host.
 pub struct Host {
+    exports: Mutex<Vec<tempfile::TempDir>>,
     data_root: PathBuf,
     clock: std::sync::Arc<dyn WallClock>,
     ui: std::sync::Arc<dyn Ui>,
     sink: std::sync::Arc<dyn NoticeSink>,
     inner: Mutex<Inner>,
+    service_slot: Mutex<Option<std::sync::Arc<Service>>>,
     shutdown: AtomicBool,
-    /// Token counts from the agents' local logs, refreshed once a minute.
     usage: Mutex<agendar_core::runtime::usage::UsageScanner>,
-    /// One update check at a time, and the last one's failure (if any).
+    usage_view: Mutex<LocalUsageSnapshot>,
+    prices: Mutex<Option<std::sync::Arc<agendar_core::pricing::Pricer>>>,
     update_checking: AtomicBool,
     update_error: Mutex<Option<String>>,
-    /// Whether this host's own Vault writes have been uploaded (display only).
     uploads: uploads::Uploads,
-    /// Test seam: runs right after a command's durable Vault append, so a test
-    /// can take the ingest lock exactly where another process could.
     after_append: Mutex<Option<AppendHook>>,
-    /// Test seam: runs after a tick takes `tick_gate`, before it takes the due
-    /// flag, so a test can prove publisher/watcher coalescing deterministically.
     before_tick: Mutex<Option<TickHook>>,
-    /// Test seam: runs after the publisher sees a due write, before it waits
-    /// for `tick_gate`.
     before_publish: Mutex<Option<TickHook>>,
-    /// A committed write whose publication has not run yet. A command never
-    /// refreshes after its append: it sets this and the publisher thread (or
-    /// the next watch tick) converges the index and publishes.
     publish_due: Mutex<bool>,
     publish_wake: Condvar,
-    /// Serializes refresh+publish so publications never go back in time,
-    /// without holding `inner` while the index lock is awaited.
     tick_gate: Mutex<()>,
+    peer_dirty: Mutex<Option<std::sync::Arc<AtomicU64>>>,
 }
 
-/// How long one background publication waits for the index lock before it
-/// gives up and lets the publisher retry.
 const PUBLISH_LOCK_WAIT: Duration = Duration::from_secs(1);
 
-/// See [`Host::set_after_append`].
 pub type AppendHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// See [`Host::set_before_tick`].
 pub type TickHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn recover_index(service: &Service) {
+    let _ = agendar_core::index::open_index_recovering(service.local(), service.vault());
+}
 
 impl Host {
     pub fn new(
@@ -234,16 +206,21 @@ impl Host {
             match Service::open(Path::new(vault), &data_root) {
                 Ok(mut opened) => {
                     apply_bundled_cli(&mut opened);
+                    recover_index(&opened);
                     service = Some(std::sync::Arc::new(opened));
                 }
                 Err(error) => open_error = Some(error),
             }
         }
+        let usage =
+            agendar_core::runtime::usage::UsageScanner::open(&data_root).unwrap_or_default();
         let host = Self {
+            exports: Mutex::default(),
             data_root,
             clock,
             ui,
             sink,
+            service_slot: Mutex::new(service.clone()),
             inner: Mutex::new(Inner {
                 config,
                 preferences,
@@ -269,7 +246,9 @@ impl Host {
                 hydrated: false,
             }),
             shutdown: AtomicBool::new(false),
-            usage: Mutex::new(agendar_core::runtime::usage::UsageScanner::default()),
+            usage: Mutex::new(usage),
+            usage_view: Mutex::new(LocalUsageSnapshot::default()),
+            prices: Mutex::new(None),
             update_checking: AtomicBool::new(false),
             update_error: Mutex::new(None),
             uploads: uploads::Uploads::new(),
@@ -279,6 +258,7 @@ impl Host {
             publish_due: Mutex::new(false),
             publish_wake: Condvar::new(),
             tick_gate: Mutex::new(()),
+            peer_dirty: Mutex::new(None),
         };
         if host.notifications_consented() {
             host.sink.start();
@@ -286,8 +266,6 @@ impl Host {
         Ok(host)
     }
 
-    /// Test seam: run `hook` right after every durable Vault append a command
-    /// makes, before anything else the command does.
     #[doc(hidden)]
     pub fn set_after_append(&self, hook: Option<AppendHook>) {
         *self
@@ -296,8 +274,6 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
-    /// Test seam: pause one tick while it owns `tick_gate` and before it
-    /// consumes `publish_due`.
     #[doc(hidden)]
     pub fn set_before_tick(&self, hook: Option<TickHook>) {
         *self
@@ -306,8 +282,6 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
-    /// Test seam: mark the publisher's initial due check before it enters the
-    /// serialized tick.
     #[doc(hidden)]
     pub fn set_before_publish(&self, hook: Option<TickHook>) {
         *self
@@ -316,7 +290,26 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
+    pub fn set_peer_dirty(&self, handle: Option<std::sync::Arc<AtomicU64>>) {
+        *self
+            .peer_dirty
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    fn signal_peer_dirty(&self) {
+        if let Some(handle) = self
+            .peer_dirty
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            handle.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn appended(&self) {
+        self.signal_peer_dirty();
         let hook = self
             .after_append
             .lock()
@@ -327,7 +320,6 @@ impl Host {
         }
     }
 
-    /// Hand a committed write's refresh and publication to the publisher.
     fn request_publish(&self) {
         *self.due() = true;
         self.publish_wake.notify_all();
@@ -340,8 +332,6 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Block until a committed write wants publishing (true), the timeout
-    /// passes or the host shuts down (false unless a write is due).
     pub fn wait_for_publish(&self, timeout: Duration) -> bool {
         let due = self.due();
         let (due, _) = self
@@ -351,9 +341,6 @@ impl Host {
         *due && !self.is_shutdown()
     }
 
-    /// Converge and publish what committed writes left due. False when the
-    /// refresh failed (another process kept the index lock); the write then
-    /// stays due for the next attempt or tick. Never fails a command.
     pub fn publish_pending(&self) -> bool {
         if self.is_shutdown() || !*self.due() {
             return true;
@@ -379,17 +366,27 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The local config is shared with the CLI, which links folders on its own
-    /// (`agendar project link`). Re-read it before using it, so revision
-    /// guards, presence by folder and token lookups never act on a stale copy.
+    fn service_cloned(&self) -> Option<std::sync::Arc<Service>> {
+        self.service_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_service(&self, inner: &mut Inner, service: std::sync::Arc<Service>) {
+        *self
+            .service_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service.clone());
+        inner.service = Some(service);
+    }
+
     fn reload_config(&self, inner: &mut Inner) {
         if let Ok(config) = Config::load_or_default(&self.data_root) {
             inner.config = config;
         }
     }
 
-    /// Publish one committed change: the `agendar://changed` batch, then any
-    /// `agendar://unblock` transitions it implies, each exactly once.
     fn publish(
         &self,
         inner: &mut Inner,
@@ -399,7 +396,6 @@ impl Host {
         now: UtcTime,
         hint: &str,
     ) -> Value {
-        // Derive the release diff before `previous_state` moves forward.
         let unblocks = unblock_events(inner, state);
         let changed = changed_event(inner, state, events, generation, now, hint);
         remember(inner, state, events, false);
@@ -411,20 +407,40 @@ impl Host {
         changed
     }
 
-    /// Initial hydration: remember what exists so nothing old animates.
     fn hydrate(&self, inner: &mut Inner, state: &State, events: &[Event]) {
+        for project in state.projects.values() {
+            for id in project.points.keys() {
+                inner.notice_dedupe.insert(format!("point:{id}:new"));
+            }
+        }
         remember(inner, state, events, true);
         self.report_attention(inner, state);
     }
 
-    /// Hand the menu bar what it shows: items that need the person, projects
-    /// at work and projects on the board.
     fn report_attention(&self, inner: &Inner, state: &State) {
+        let now = self.clock.now();
+        let extra_local = self.local_unvaulted_working_count(inner, state, now);
         self.ui.attention(
             needs_count(state, &inner.preferences),
-            working_count(state),
+            working_count(state) + extra_local,
             project_count(state),
         );
+    }
+
+    fn local_unvaulted_working_count(&self, inner: &Inner, state: &State, now: UtcTime) -> usize {
+        use agendar_core::runtime::presence;
+        let in_vault: BTreeSet<&str> = state
+            .projects
+            .values()
+            .filter(|project| !project.summary.archived)
+            .flat_map(|project| project.observed_agents.iter())
+            .map(|agent| agent.observer_key.as_str())
+            .collect();
+        presence::untracked(&presence::load(&self.data_root), &local_runtime(inner), now)
+            .into_iter()
+            .filter(|(_, agent)| agent.state == presence::PresenceState::Working)
+            .filter(|(key, _)| !in_vault.contains(presence::observer_key(key).as_str()))
+            .count()
     }
 
     pub fn cancel(&self) {
@@ -446,10 +462,6 @@ impl Host {
         self.lock().preferences.notifications
     }
 
-    // -----------------------------------------------------------------
-    // Reads
-    // -----------------------------------------------------------------
-
     fn fresh_state(&self, inner: &Inner, now: UtcTime) -> ApiResult<(State, u64)> {
         let service = inner
             .service
@@ -459,8 +471,6 @@ impl Host {
         Ok((fresh.state, fresh.generation))
     }
 
-    /// One converged read that keeps the open index, for local extras such as
-    /// the activity feed that read `raw_events` directly.
     fn fresh_read(&self, inner: &Inner, now: UtcTime) -> ApiResult<Fresh> {
         let service = inner
             .service
@@ -469,8 +479,6 @@ impl Host {
         service.refresh(now, false).map_err(AppError::from)
     }
 
-    /// One converged read that also keeps the event set, for projections that
-    /// need event timestamps (the Brief's Delivered rows).
     fn fresh_state_with_events(
         &self,
         inner: &mut Inner,
@@ -481,8 +489,6 @@ impl Host {
             .as_ref()
             .ok_or_else(|| not_configured(inner))?
             .clone();
-        // An unchanged committed read returns before any lock wait. If the
-        // source changed, keep the pre-write guard non-blocking on contention.
         let deadline = service.has_committed_read().then(Instant::now);
         let fresh = service
             .refresh_until(now, false, deadline)
@@ -490,8 +496,6 @@ impl Host {
         Ok((fresh.state, fresh.events, fresh.generation))
     }
 
-    /// Local check proposals keyed by delivery id. They are local metadata,
-    /// never a Vault event; a read failure simply omits them.
     fn local_proposals(&self, inner: &Inner) -> BTreeMap<String, Vec<Value>> {
         inner
             .service
@@ -516,13 +520,20 @@ impl Host {
             .as_ref()
             .map(|service| service.waiting_asks(now))
             .unwrap_or_default();
-        let tokens = self.tokens_lookup(&inner.config, now);
-        let activity = project_extras_all(&index, &state, now, &waiting, &tokens);
+        let usage_snap = self.usage_snapshot();
+        let local_host = inner.service.as_ref().map(|service| service.host().clone());
+        let activity = project_extras_all(
+            &index,
+            &state,
+            now,
+            &waiting,
+            &usage_snap,
+            local_host.as_ref(),
+        );
         let source_notes =
             agendar_core::index::query::source_diagnostics(&index).unwrap_or_default();
         drop(index);
         inner.open_error = None;
-        // Hydration never animates: only the first read seeds the current facts.
         if !inner.hydrated {
             self.hydrate(&mut inner, &state, &events);
             inner.hydrated = true;
@@ -534,15 +545,13 @@ impl Host {
         projection::attach_check_proposals(&mut state_value, &self.local_proposals(&inner));
         projection::attach_activity(&mut state_value, &activity);
         let mut local = self.local_status(&inner, now);
-        // A Vault file the sync app has not downloaded yet, or a stray file
-        // name, degrades local health and is named in its diagnostics.
         if !source_notes.is_empty()
             && let Value::Object(object) = &mut local
         {
             object.insert("health".to_owned(), json!("degraded"));
             object.insert("diagnostics".to_owned(), json!(source_notes));
         }
-        let presence = self.presence_rows(&inner, now);
+        let presence = self.presence_rows(&inner, &state, now);
         let preferences = inner.preferences.view();
         let update = self.update_view(inner.preferences.update_check);
         let navigation_epoch = inner.navigation.epoch.clone();
@@ -569,20 +578,16 @@ impl Host {
         Ok(snapshot)
     }
 
-    /// The Host lock is held only to take the service and the local config:
-    /// the Vault read and the projection run without it, so the page's other
-    /// reads (and the media route) never queue behind this one.
     pub fn get_project(&self, request: &Value) -> ApiResult<Value> {
         let project =
             ProjectSlug::parse(required_str(request, "project")?).map_err(AppError::from)?;
-        let (service, config) = {
+        let service = {
             let inner = self.lock();
-            let service = inner
+            inner
                 .service
                 .as_ref()
                 .ok_or_else(|| not_configured(&inner))?
-                .clone();
-            (service, inner.config.clone())
+                .clone()
         };
         let now = self.clock.now();
         let fresh = service.refresh(now, false).map_err(AppError::from)?;
@@ -596,8 +601,15 @@ impl Host {
             &check_runtime::proposals(service.local(), service.vault()).unwrap_or_default(),
         );
         let waiting = service.waiting_asks(now);
-        let tokens = self.tokens_lookup(&config, now)(&project);
-        let extras = project_extras(&fresh.index, project_state, now, &waiting, tokens);
+        let usage_snap = self.usage_snapshot();
+        let extras = project_extras(
+            &fresh.index,
+            project_state,
+            now,
+            &waiting,
+            &usage_snap,
+            Some(service.host()),
+        );
         projection::attach_project_activity(&mut project_value, &extras);
         Ok(json!({
             "project": project_value,
@@ -722,14 +734,11 @@ impl Host {
             "notifications": notifications,
             "notification_actions": actions,
         });
-        // What the platform said when it refused the last notice (macOS says
-        // so only after `show` returned).
         if let Some(error) = self.sink.last_error()
             && let Value::Object(object) = &mut status
         {
             object.insert("notification_error".to_owned(), json!(error));
         }
-        // This host's writes that the sync folder has not uploaded yet.
         if let Some(upload) = self.upload_view()
             && let Value::Object(object) = &mut status
         {
@@ -738,18 +747,12 @@ impl Host {
         status
     }
 
-    /// Show one Open-only test notice now, whatever the consent setting, and
-    /// How each agent harness on this computer is bound to Agendar (hooks or
-    /// the MCP server), for Settings › Agents.
     pub fn bindings(&self) -> ApiResult<Value> {
-        let cli = bundled_cli_path()?;
-        let home = agendar_core::runtime::install::home_dir().map_err(AppError::from)?;
+        let (cli, home) = config_cli_path()?;
         let seen = self.last_seen_by_harness();
         let mut bindings =
             serde_json::to_value(agendar_core::runtime::install::bindings(&cli, &home))
                 .map_err(|error| AppError::new(ErrorCode::Io.as_str(), error.to_string()))?;
-        // An agent can use Agendar through the skill and the CLI without hooks
-        // or an MCP entry; when one reported from this computer, say so.
         if let Value::Array(rows) = &mut bindings {
             for row in rows {
                 let harness = row
@@ -769,8 +772,6 @@ impl Host {
         }))
     }
 
-    /// The newest event time of any session on this computer, per harness
-    /// (its wire name), for Settings › Agents.
     pub fn last_seen_by_harness(&self) -> BTreeMap<String, UtcTime> {
         let inner = self.lock();
         let Some(service) = inner.service.as_ref() else {
@@ -804,8 +805,16 @@ impl Host {
         seen
     }
 
-    /// Bind or unbind one harness from Settings (the person's explicit click).
     pub fn set_binding(&self, request: &Value) -> ApiResult<Value> {
+        let action = required_str(request, "action")?;
+        let (cli, home) = config_cli_path()?;
+        if action == "bind_all" {
+            let results = agendar_core::runtime::install::bind_all(&cli, &home, false, false);
+            let mut data = self.bindings()?;
+            data["results"] = serde_json::to_value(results)
+                .map_err(|error| AppError::new(ErrorCode::Io.as_str(), error.to_string()))?;
+            return Ok(data);
+        }
         let harness: agendar_core::model::Harness = serde_json::from_value(
             request
                 .get("harness")
@@ -813,16 +822,13 @@ impl Host {
                 .ok_or_else(|| AppError::validation("/harness", "harness is required."))?,
         )
         .map_err(|error| AppError::validation("/harness", format!("Unknown harness: {error}.")))?;
-        let action = required_str(request, "action")?;
-        let cli = bundled_cli_path()?;
-        let home = agendar_core::runtime::install::home_dir().map_err(AppError::from)?;
         let binding = match action {
             "bind" => agendar_core::runtime::install::bind(harness, &cli, &home),
             "unbind" => agendar_core::runtime::install::unbind(harness, &cli, &home),
             _ => {
                 return Err(AppError::validation(
                     "/action",
-                    "action must be bind or unbind.",
+                    "action must be bind, unbind or bind_all.",
                 ));
             }
         }
@@ -830,10 +836,48 @@ impl Host {
         Ok(json!({"binding": binding}))
     }
 
-    /// re-read the platform permission. A refusal macOS reports later appears
-    /// as `local.notification_error` in the next snapshot.
+    pub fn skill(&self, request: &Value) -> ApiResult<Value> {
+        use agendar_core::runtime::skill;
+        let install = match required_str(request, "action")? {
+            "status" => false,
+            "install" => true,
+            _ => {
+                return Err(AppError::validation(
+                    "/action",
+                    "action must be status or install.",
+                ));
+            }
+        };
+        let cli = bundled_cli_path()?;
+        let printed = std::process::Command::new(&cli)
+            .args(["skill", "print"])
+            .output()
+            .map_err(|error| AppError::new(ErrorCode::Io.as_str(), error.to_string()))?;
+        if !printed.status.success() || printed.stdout.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::Io.as_str(),
+                "The bundled agendar CLI did not print its skill.",
+            ));
+        }
+        let source = skill::SkillSource {
+            bytes: &printed.stdout,
+            version: env!("CARGO_PKG_VERSION"),
+        };
+        let local =
+            agendar_core::runtime::LocalPaths::new(self.data_root()).map_err(AppError::from)?;
+        let home = agendar_core::runtime::install::home_dir().map_err(AppError::from)?;
+        let report = if install {
+            skill::install_skill(source, local.data_root(), &home, false)
+        } else {
+            skill::skill_status(source, local.data_root(), &home)
+        }
+        .map_err(AppError::from)?;
+        Ok(json!({"skill": report}))
+    }
+
     pub fn test_notice(&self) -> ApiResult<Value> {
         self.sink.refresh();
+        let sound = self.lock().preferences.notification_sound;
         let spec = NoticeSpec {
             id: new_notice_id(),
             title: "Agendar".to_owned(),
@@ -841,16 +885,13 @@ impl Host {
             choices: Vec::new(),
             project: String::new(),
             item_id: "test".to_owned(),
+            sound,
         };
         Ok(match self.sink.show(&spec) {
             Ok(()) => json!({"sent": true}),
             Err(error) => json!({"sent": false, "error": error}),
         })
     }
-
-    // -----------------------------------------------------------------
-    // Prepare and answer
-    // -----------------------------------------------------------------
 
     pub fn prepare_answer(&self, surface: &str, request: &Value) -> ApiResult<Value> {
         let ask_id = EventId::parse(required_str(request, "ask_id")?).map_err(AppError::from)?;
@@ -870,13 +911,23 @@ impl Host {
             AppError::new(ErrorCode::NotFound.as_str(), "Decision was not found.")
                 .with_hint("Refresh the board.")
         })?;
-        if decision.lifecycle != DecisionLifecycle::Open {
-            return Err(AppError::new(
+        let project_state = &state.projects[project];
+        let stage = answer_stage(
+            project_state,
+            decision,
+            if surface == "main" {
+                Surface::App
+            } else {
+                Surface::Notification
+            },
+        )
+        .map_err(|_| {
+            AppError::new(
                 ErrorCode::StaleAnswer.as_str(),
                 "This decision was already answered or closed.",
             )
-            .with_hint("Refresh the current card."));
-        }
+            .with_hint("Refresh the current card.")
+        })?;
         let revision = projection::decision_revision(
             project,
             decision,
@@ -888,8 +939,6 @@ impl Host {
         if decision.effective_receipt != expected_receipt {
             return Err(stale_answer());
         }
-        // An answer in the human's own words: main window only, never a
-        // one-key or notification path.
         let own_answer = if option_id.as_str() == agendar_core::model::OWN_OPTION {
             if surface != "main" {
                 return Err(AppError::forbidden(
@@ -928,8 +977,25 @@ impl Host {
                     )
                 })?,
         };
+        let changing = matches!(stage, AnswerStage::Change { .. });
+        if changing
+            && same_as_effective(
+                project_state,
+                decision,
+                match &own_answer {
+                    Some(text) => Choice::Own(text),
+                    None => Choice::Option(&chosen.id),
+                },
+            )
+        {
+            return Err(AppError::new(
+                ErrorCode::StaleAnswer.as_str(),
+                "This is already the answer.",
+            )
+            .with_hint("Choose a different option to change it."));
+        }
         let risk = effective_risk(&decision.card);
-        let guard = guard::guard_for(&decision.card);
+        let guard = answer_guard(project_state, decision);
         if surface == "popover"
             && (guard != Guard::Easy
                 || chosen.id != decision.card.recommended.option
@@ -947,10 +1013,6 @@ impl Host {
                 decision.card.recommended.confidence,
                 Confidence::Med | Confidence::High
             );
-        // A main-window alternative on an easy card is a deliberate explicit
-        // choice. The notification and popover surfaces stay
-        // recommendation-only (the popover check above and the notification
-        // eligibility matrix never prepare an alternative).
         let explicit_choice = (guard == Guard::Easy && !recommended) || own_answer.is_some();
         let receipt = receipt_preview(decision, &chosen);
         let token = new_token();
@@ -986,7 +1048,7 @@ impl Host {
 
     pub fn answer_decision(&self, surface: &str, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?;
-        EventId::parse(request_id).map_err(AppError::from)?; // canonical ULID
+        EventId::parse(request_id).map_err(AppError::from)?;
         let mut digest_value = request.clone();
         if let Value::Object(object) = &mut digest_value {
             object.remove("request_id");
@@ -1036,18 +1098,18 @@ impl Host {
             return Err(stale_answer());
         }
         let (state, before_events, _) = self.fresh_state_with_events(inner, now)?;
-        // The token binds the receipt, guard and risk it was prepared for. All
-        // three are part of the revision the shared check compares next, so a
-        // mismatch here is the same stale answer.
         let (_, decision) = find_decision(&state, &token.ask).ok_or_else(stale_answer)?;
+        let project_state = state
+            .projects
+            .values()
+            .find(|project| project.decisions.contains_key(&token.ask))
+            .ok_or_else(stale_answer)?;
         if decide_receipt(decision) != token.receipt
-            || guard::guard_for(&decision.card) != token.guard
+            || answer_guard(project_state, decision) != token.guard
             || effective_risk(&decision.card) != token.risk
         {
             return Err(stale_answer());
         }
-        // The desktop decides at prepare time what each of its surfaces may
-        // offer (the token carries it), so the shared check runs as the app.
         let checked = check_answer(
             &state,
             &AnswerRequest {
@@ -1062,11 +1124,10 @@ impl Host {
             },
         )
         .map_err(answer_denied)?;
+        if matches!(checked.stage, AnswerStage::Change { .. }) && token.surface != "main" {
+            return Err(stale_answer());
+        }
         let project = checked.project;
-        // Only the one-key path is recommendation-only. A token prepared for a
-        // main-window explicit alternative carries that classification into
-        // the commit, so a deliberately chosen other option still answers the
-        // human's real question.
         if checked.guard == Guard::Easy
             && !token.explicit_choice
             && (checked.chosen.id != decision.card.recommended.option
@@ -1097,9 +1158,6 @@ impl Host {
             )
             .map_err(AppError::from)?;
         self.appended();
-        // The answer is durable: the reply depends on nothing else. The index
-        // refresh and publication run on the publisher, so another process
-        // holding the index lock never keeps this command waiting.
         self.request_publish();
         let event_id = answer.id.clone();
         if let Some(stored) = inner.tokens.get_mut(token_id) {
@@ -1114,10 +1172,6 @@ impl Host {
                 binding.answered = true;
             }
         }
-        // Receipt and released set come from folding the answer into the
-        // event set read before the write: no index, no lock. Evaluate with
-        // the current clock: the event's own timestamp may be a millisecond
-        // later than the pre-append read.
         let after_state = fold_appended(&before_events, &[answer], self.clock.now());
         let after = after_state
             .projects
@@ -1144,12 +1198,6 @@ impl Host {
         }))
     }
 
-    // -----------------------------------------------------------------
-    // Delivery review, house rules, reports and approved checks
-    // -----------------------------------------------------------------
-
-    /// Accept or send back one delivery. The caller echoes the delivery revision
-    /// it rendered; a changed observation or review frontier is stale.
     pub fn review_delivery(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1256,8 +1304,6 @@ impl Host {
             )
             .map_err(AppError::from)?;
         self.appended();
-        // The review is durable: the reply depends on nothing else. The index
-        // refresh and publication run on the publisher.
         self.request_publish();
         let event_id = review.id.clone();
         let rule_id = rule_event.as_ref().map(|rule| rule.id.clone());
@@ -1289,7 +1335,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Set one house rule for the project (human-authored operator event).
     pub fn set_rule(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1346,8 +1391,6 @@ impl Host {
         Ok(data)
     }
 
-    /// `set_policy`: presets, cells and budget numbers through the operator
-    /// writer. The backend re-validates the locked irreversible cells.
     pub fn set_policy(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1395,7 +1438,6 @@ impl Host {
         Ok(data)
     }
 
-    /// `update_project`: human-owned project fields with per-field guards.
     pub fn update_project(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1442,8 +1484,6 @@ impl Host {
         Ok(data)
     }
 
-    /// `update_feature`: human-owned agenda fields with per-field and graph
-    /// guards. Cycle-checked before any append.
     pub fn update_feature(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1496,9 +1536,89 @@ impl Host {
         Ok(data)
     }
 
-    /// `drop_steps`: the owner drops the listed steps, one event each. Every
-    /// node is checked before anything is written.
     pub fn drop_steps(&self, request: &Value) -> ApiResult<Value> {
+        let note = optional_str(request, "note");
+        self.owner_steps(request, "drop_steps", |service, project, nodes| {
+            service.drop_steps(project, nodes, note)
+        })
+    }
+
+    pub fn close_steps(&self, request: &Value) -> ApiResult<Value> {
+        let reason: agendar_core::model::CloseReason = serde_json::from_value(
+            request
+                .get("reason")
+                .cloned()
+                .ok_or_else(|| AppError::validation("/reason", "reason is required."))?,
+        )
+        .map_err(|_| AppError::validation("/reason", "reason is completed or superseded."))?;
+        let superseded_by = optional_str(request, "superseded_by")
+            .map(agendar_core::model::NodePath::parse)
+            .transpose()
+            .map_err(AppError::from)?;
+        let note = optional_str(request, "note");
+        self.owner_steps(request, "close_steps", |service, project, nodes| {
+            service.close_steps(project, nodes, reason, superseded_by.as_ref(), note)
+        })
+    }
+
+    pub fn reopen_steps(&self, request: &Value) -> ApiResult<Value> {
+        let note = optional_str(request, "note");
+        self.owner_steps(request, "reopen_steps", |service, project, nodes| {
+            service.reopen_steps(project, nodes, note)
+        })
+    }
+
+    pub fn track_window(&self, request: &Value) -> ApiResult<Value> {
+        let request_id = required_str(request, "request_id")?.to_owned();
+        EventId::parse(&request_id).map_err(AppError::from)?;
+        let project =
+            ProjectSlug::parse(required_str(request, "project")?).map_err(AppError::from)?;
+        let node = agendar_core::model::NodePath::parse(required_str(request, "node")?)
+            .map_err(AppError::from)?;
+        let title = required_str(request, "title")?.to_owned();
+        let mut digest_value = request.clone();
+        if let Value::Object(object) = &mut digest_value {
+            object.remove("request_id");
+        }
+        let digest = guard::payload_digest(&digest_value);
+        let mut inner = self.lock();
+        if let Some(entry) = inner.requests.get(&request_id) {
+            if entry.command == "track_window" && entry.digest == digest {
+                return Ok(entry.data.clone());
+            }
+            return Err(request_conflict());
+        }
+        let service = inner
+            .service
+            .as_ref()
+            .ok_or_else(|| not_configured(&inner))?;
+        let event_id = service
+            .track_window(&project, &node, &title)
+            .map_err(AppError::from)?;
+        self.appended();
+        self.request_publish();
+        let data = json!({"event_id": event_id});
+        inner.requests.insert(
+            request_id,
+            RequestEntry {
+                command: "track_window",
+                digest,
+                data: data.clone(),
+            },
+        );
+        Ok(data)
+    }
+
+    fn owner_steps(
+        &self,
+        request: &Value,
+        command: &'static str,
+        run: impl FnOnce(
+            &Service,
+            &ProjectSlug,
+            &[agendar_core::model::NodePath],
+        ) -> agendar_core::error::Result<Vec<EventId>>,
+    ) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
         let project =
@@ -1516,7 +1636,6 @@ impl Host {
                 agendar_core::model::NodePath::parse(node).map_err(AppError::from)
             })
             .collect::<ApiResult<Vec<_>>>()?;
-        let note = optional_str(request, "note");
         let mut digest_value = request.clone();
         if let Value::Object(object) = &mut digest_value {
             object.remove("request_id");
@@ -1524,7 +1643,7 @@ impl Host {
         let digest = guard::payload_digest(&digest_value);
         let mut inner = self.lock();
         if let Some(entry) = inner.requests.get(&request_id) {
-            if entry.command == "drop_steps" && entry.digest == digest {
+            if entry.command == command && entry.digest == digest {
                 return Ok(entry.data.clone());
             }
             return Err(request_conflict());
@@ -1533,16 +1652,14 @@ impl Host {
             .service
             .as_ref()
             .ok_or_else(|| not_configured(&inner))?;
-        let event_ids = service
-            .drop_steps(&project, &nodes, note)
-            .map_err(AppError::from)?;
+        let event_ids = run(service, &project, &nodes).map_err(AppError::from)?;
         self.appended();
         self.request_publish();
         let data = json!({"event_ids": event_ids});
         inner.requests.insert(
             request_id,
             RequestEntry {
-                command: "drop_steps",
+                command,
                 digest,
                 data: data.clone(),
             },
@@ -1550,9 +1667,11 @@ impl Host {
         Ok(data)
     }
 
-    /// Serve one report as text (escaped by the frontend) or an expiring media
-    /// capability. No report bytes are rendered by the backend.
     pub fn read_report(&self, request: &Value) -> ApiResult<Value> {
+        self.read_report_for(request, false)
+    }
+
+    pub fn read_report_for(&self, request: &Value, popover_only: bool) -> ApiResult<Value> {
         let project =
             ProjectSlug::parse(required_str(request, "project")?).map_err(AppError::from)?;
         let blob: BlobRef = serde_json::from_value(
@@ -1563,8 +1682,6 @@ impl Host {
         )
         .map_err(|error| AppError::validation("/blob", format!("Invalid blob: {error}.")))?;
         blob.validate("/blob").map_err(AppError::from)?;
-        // The Vault read, the reference check and the blob read run without
-        // the Host lock: a page asks for several blobs at once.
         let service = {
             let inner = self.lock();
             inner
@@ -1580,6 +1697,20 @@ impl Host {
                 ErrorCode::NotFound.as_str(),
                 "Project was not found.",
             ));
+        }
+        if popover_only {
+            let active_icon = fresh
+                .state
+                .projects
+                .get(&project)
+                .and_then(|state| state.summary.icon.as_ref());
+            if !agendar_core::model::validate::ICON_EXTS.contains(&blob.ext)
+                || active_icon != Some(&blob)
+            {
+                return Err(AppError::forbidden(
+                    "The popover may only read project icons.",
+                ));
+            }
         }
         if !agendar_core::reduce::evidence::blob_referenced(&fresh.events, &project, &blob, true) {
             return Err(AppError::new(
@@ -1601,14 +1732,22 @@ impl Host {
         if is_text(blob.ext) {
             let text = String::from_utf8(bytes)
                 .map_err(|_| AppError::validation("/blob", "A text report must be valid UTF-8."))?;
+            if blob.ext != BlobExt::Html {
+                return Ok(json!({
+                    "mime": mime,
+                    "text": text,
+                    "sha256": blob.sha256,
+                }));
+            }
+            let sha256 = blob.sha256.clone();
+            let token = self.issue_media_token(&service, project, blob, mime, now)?;
             return Ok(json!({
                 "mime": mime,
                 "text": text,
-                "sha256": blob.sha256,
+                "media_token": token,
+                "sha256": sha256,
             }));
         }
-        // SVG is served only as a project icon (and the media route adds a
-        // sandbox CSP), never as evidence or an option image.
         let svg_icon = blob.ext == BlobExt::Svg
             && agendar_core::reduce::evidence::project_icon_referenced(
                 &fresh.events,
@@ -1623,29 +1762,8 @@ impl Host {
                 )
                 .with_hint("Open the report as source text instead of media."));
             }
-            let token = guard::new_token();
-            let expires_at = now.add_millis(MEDIA_TOKEN_TTL_S * 1_000);
             let sha256 = blob.sha256.clone();
-            let mut inner = self.lock();
-            // The Vault was switched while this read ran: its tokens were
-            // cleared, and this one must not outlive them.
-            if !inner
-                .service
-                .as_ref()
-                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &service))
-            {
-                return Err(not_configured(&inner));
-            }
-            inner.media_tokens.insert(
-                token.clone(),
-                MediaToken {
-                    project,
-                    blob,
-                    mime: mime.to_owned(),
-                    expires_at,
-                },
-            );
-            drop(inner);
+            let token = self.issue_media_token(&service, project, blob, mime, now)?;
             return Ok(json!({
                 "mime": mime,
                 "media_token": token,
@@ -1658,8 +1776,41 @@ impl Host {
         ))
     }
 
-    /// Validate and persist one explicit human approval of an exact check
-    /// profile. The command never runs the check.
+    fn issue_media_token(
+        &self,
+        service: &std::sync::Arc<Service>,
+        project: ProjectSlug,
+        blob: BlobRef,
+        mime: &str,
+        now: UtcTime,
+    ) -> ApiResult<String> {
+        let token = guard::new_token();
+        let ttl = if blob.ext.is_video() {
+            VIDEO_TOKEN_TTL_S
+        } else {
+            MEDIA_TOKEN_TTL_S
+        };
+        let expires_at = now.add_millis(ttl * 1_000);
+        let mut inner = self.lock();
+        if !inner
+            .service
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, service))
+        {
+            return Err(not_configured(&inner));
+        }
+        inner.media_tokens.insert(
+            token.clone(),
+            MediaToken {
+                project,
+                blob,
+                mime: mime.to_owned(),
+                expires_at,
+            },
+        );
+        Ok(token)
+    }
+
     pub fn approve_check(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1722,8 +1873,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Run one approved check and publish `evidence.observed` only if the
-    /// delivery revision is still the one the human reviewed.
     pub fn run_check(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -1820,8 +1969,6 @@ impl Host {
         };
         let local = LocalPaths::new(&self.data_root).map_err(AppError::from)?;
         let run = check_runtime::run(&local, service.vault(), &approval).map_err(AppError::from)?;
-        // A failed/timeout check still records its bounded output; an empty
-        // stream gets an explicit marker instead of an invalid zero-byte blob.
         let output = if run.output.is_empty() {
             format!(
                 "check produced no output (timed_out={}:{})\n",
@@ -1898,9 +2045,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Resolve one opaque media token for the `agendar-media` protocol. Only an
-    /// exact token path is accepted; traversal, unknown/expired tokens and
-    /// non-media blobs are refused.
     pub fn media_response(&self, path: &str) -> ApiResult<(String, Vec<u8>)> {
         let Some(token) = path.strip_prefix('/') else {
             return Err(media_not_found());
@@ -1916,7 +2060,6 @@ impl Host {
             return Err(media_not_found());
         }
         let now = self.clock.now();
-        // Only the token lookup needs the Host lock; the Vault is read without it.
         let (binding, service) = {
             let mut inner = self.lock();
             inner
@@ -1929,11 +2072,12 @@ impl Host {
             (binding, service)
         };
         let fresh = service.refresh(now, false).map_err(|_| media_not_found())?;
+        let html = binding.blob.ext == BlobExt::Html;
         if !agendar_core::reduce::evidence::blob_referenced(
             &fresh.events,
             &binding.project,
             &binding.blob,
-            false,
+            html,
         ) {
             return Err(media_not_found());
         }
@@ -1942,31 +2086,62 @@ impl Host {
         if bytes.len() as u64 != binding.blob.bytes {
             return Err(media_not_found());
         }
+        if html {
+            return Ok((
+                "text/html; charset=utf-8".to_owned(),
+                report_open::sandboxed_html(&bytes),
+            ));
+        }
         Ok((binding.mime, bytes))
     }
 
-    // -----------------------------------------------------------------
-    // Notification dispatch
-    // -----------------------------------------------------------------
-
     fn reconcile_notifications(&self, inner: &mut Inner, state: &State, now: UtcTime) {
-        // Progress marks advance even while notifications are off, so turning
-        // them back on never replays what happened meanwhile.
-        // The menu bar glyph follows the same visible count: a snooze that
-        // runs out turns it amber again on the next tick.
         self.report_attention(inner, state);
         let progress = self.progress_notices(inner, state, now);
+        let mut choices = Vec::new();
+        for (slug, project) in &state.projects {
+            for point in project.points.values() {
+                let report = &point.report;
+                if !(report.user_visible || report.scope_change || report.costly)
+                    || !agendar_core::reduce::points::current(point, &project.features)
+                    || point.closed()
+                    || point.applied
+                {
+                    continue;
+                }
+                let item_id = format!("point:{}", point.id);
+                if !inner.notice_dedupe.insert(format!("{item_id}:new"))
+                    || inner.previous_state.is_none()
+                    || project.summary.archived
+                    || !inner.preferences.notifications
+                {
+                    continue;
+                }
+                choices.push((
+                    NoticeSpec {
+                        id: new_notice_id(),
+                        title: format!("{} · {}", project.summary.title, report.choice),
+                        body: format!("{} {}", report.consequence, report.next),
+                        choices: Vec::new(),
+                        project: slug.to_string(),
+                        item_id,
+                        sound: inner.preferences.notification_sound,
+                    },
+                    None,
+                ));
+            }
+        }
         self.withdraw_settled_notices(inner, state, &progress);
         if !inner.preferences.notifications {
             return;
         }
         let mut to_show: Vec<(NoticeSpec, Option<NoticeBinding>)> = progress;
+        to_show.extend(choices);
         for (slug, project) in &state.projects {
             for need in &project.needs_you {
                 if !notifications::notice_eligible(need) {
                     continue;
                 }
-                // Snoozed on any host (the state says so), or closed here.
                 if need.snoozed_until.is_some() || inner.preferences.dismissed.contains(&need.id) {
                     continue;
                 }
@@ -1979,7 +2154,14 @@ impl Host {
                 let id = new_notice_id();
                 let title = project.summary.title.clone();
                 let lang = crate::preferences::Lang::resolve(&inner.preferences.language);
-                let spec = notifications::notice_for(id.clone(), &title, need, decision, lang);
+                let spec = notifications::notice_for(
+                    id.clone(),
+                    &title,
+                    need,
+                    decision,
+                    lang,
+                    inner.preferences.notification_sound,
+                );
                 let choices: Vec<NoticeChoice> = decision
                     .map(|decision| {
                         notifications::choice_options(need, Some(decision))
@@ -2001,11 +2183,7 @@ impl Host {
                                         receipt: decision.effective_receipt.clone(),
                                         label: label.clone(),
                                         risk: Reversibility::Easy,
-                                        // Easy risk, but a low-confidence card is
-                                        // still classified Choose: keep the class.
                                         guard: guard::guard_for(&decision.card),
-                                        // A button named after its option is a
-                                        // deliberate choice, not a one-key default.
                                         explicit_choice: true,
                                         expires_at: now.add_millis(guard::TOKEN_TTL_S * 1_000),
                                         used: false,
@@ -2055,8 +2233,6 @@ impl Host {
                     }
                 }
                 Err(_) => {
-                    // Not displayed: drop the dedupe marker so a later tick can
-                    // retry once the capability recovers.
                     inner
                         .notice_dedupe
                         .retain(|key| !key.starts_with(&format!("{}:", spec.item_id)));
@@ -2065,9 +2241,6 @@ impl Host {
         }
     }
 
-    /// Take down notices that no longer ask anything: a question that was
-    /// answered or closed, and a project's progress notice a newer one replaces.
-    /// The platform keeps only a few live notices, so stale ones must go.
     fn withdraw_settled_notices(
         &self,
         inner: &mut Inner,
@@ -2088,7 +2261,16 @@ impl Host {
             .iter()
             .filter(|(_, binding)| !binding.withdrawn)
             .filter(|(_, binding)| {
-                if binding.item_id.starts_with("project:") {
+                if let Some(id) = binding.item_id.strip_prefix("point:") {
+                    !state.projects.get(&binding.project).is_some_and(|project| {
+                        project.points.values().any(|p| {
+                            p.id.as_str() == id
+                                && !p.closed()
+                                && !p.applied
+                                && agendar_core::reduce::points::current(p, &project.features)
+                        })
+                    })
+                } else if binding.item_id.starts_with("project:") {
                     replaced.contains(binding.item_id.as_str())
                 } else {
                     !current.contains(binding.item_id.as_str())
@@ -2104,8 +2286,6 @@ impl Host {
         }
     }
 
-    /// Milestone-finished and work-stopped notices (Open only), at most one per
-    /// project per tick. The first sight of a project only seeds its mark.
     fn progress_notices(
         &self,
         inner: &mut Inner,
@@ -2113,6 +2293,7 @@ impl Host {
         now: UtcTime,
     ) -> Vec<(NoticeSpec, Option<NoticeBinding>)> {
         let lang = crate::preferences::Lang::resolve(&inner.preferences.language);
+        let sound = inner.preferences.notification_sound;
         let marks = inner.progress_marks.get_or_insert_with(BTreeMap::new);
         marks.retain(|slug, _| state.projects.contains_key(slug));
         let mut notices = Vec::new();
@@ -2136,6 +2317,7 @@ impl Host {
                         choices: Vec::new(),
                         project: slug.as_str().to_owned(),
                         item_id: format!("project:{slug}"),
+                        sound,
                     },
                     None,
                 ));
@@ -2144,8 +2326,6 @@ impl Host {
         notices
     }
 
-    /// Record a human handoff/pause intent for one current rescue row. It only
-    /// writes a plan patch; no process is started, resumed or stopped.
     pub fn resolve_rescue(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -2267,8 +2447,6 @@ impl Host {
             return NoticeOutcome::Answered { duplicate: true };
         }
         let mut inner = self.lock();
-        // Any button of this notice that already answered makes the rest a
-        // duplicate: one question, one answer.
         if binding
             .choices
             .iter()
@@ -2352,16 +2530,10 @@ impl Host {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Local configuration and installation
-    // -----------------------------------------------------------------
-
     pub fn show_main(&self) {
         self.ui.show_main();
     }
 
-    /// Bring the main window forward on one Needs-you item (from the tray):
-    /// the same focus event a notification click sends, then the window.
     pub fn show_main_on(&self, project: &ProjectSlug, item_id: &str) {
         let binding = NoticeBinding {
             item_id: item_id.to_owned(),
@@ -2378,10 +2550,12 @@ impl Host {
         self.ui.hide_popover();
     }
 
-    /// Bring the main window forward on Settings › About (the tray's Update
-    /// button). Only known tabs reach the UI.
     pub fn show_about(&self) {
         self.ui.open_settings("about");
+    }
+
+    pub fn show_inbox(&self) {
+        self.ui.open_inbox();
     }
 
     pub fn set_preferences(&self, request: &Value) -> ApiResult<Value> {
@@ -2432,6 +2606,51 @@ impl Host {
         if let Some(update_check) = request.get("update_check").and_then(Value::as_bool) {
             next.update_check = update_check;
         }
+        if let Some(sound) = request.get("notification_sound").and_then(Value::as_bool) {
+            next.notification_sound = sound;
+        }
+        if let Some(skin) = request.get("skin") {
+            let skin = skin
+                .as_str()
+                .filter(|skin| crate::preferences::is_valid_skin(skin))
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "/skin",
+                        "skin must be calm, cozy-studio, warm-paper or pack:<slug>.",
+                    )
+                })?;
+            next.skin = skin.to_owned();
+        }
+        if let Some(mode) = request.get("studio_mode") {
+            let mode = mode
+                .as_str()
+                .filter(|mode| crate::preferences::is_valid_studio_mode(mode))
+                .ok_or_else(|| {
+                    AppError::validation("/studio_mode", "studio_mode must be off, strip or room.")
+                })?;
+            next.studio_mode = mode.to_owned();
+        }
+        if let Some(layout) = request.get("layout") {
+            let layout = layout
+                .as_str()
+                .filter(|layout| crate::preferences::is_valid_layout(layout))
+                .ok_or_else(|| {
+                    AppError::validation("/layout", "layout must be standard or studio.")
+                })?;
+            next.layout = layout.to_owned();
+        }
+        if let Some(pack) = request.get("studio_pack") {
+            let pack = pack
+                .as_str()
+                .filter(|pack| crate::preferences::is_valid_studio_pack(pack))
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "/studio_pack",
+                        "studio_pack must be auto, builtin:salon or pack:<slug>.",
+                    )
+                })?;
+            next.studio_pack = pack.to_owned();
+        }
         if request.get("mark_looked").and_then(Value::as_bool) == Some(true) {
             next.last_looked_at = Some(self.clock.now());
             if let Some(service) = inner.service.as_ref()
@@ -2466,12 +2685,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Snooze one Needs-you item on every host, or end its snooze with a
-    /// time already passed: the owner's `need.snoozed` event in the Vault.
-    /// The answer carries `snoozed_until`, the time the item really returns
-    /// (an item with a default time returns before its default).
-    /// Only an item that is waiting now can be snoozed, for at most seven
-    /// days. The tray may call it.
     pub fn snooze_need(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?;
         EventId::parse(request_id).map_err(AppError::from)?;
@@ -2501,8 +2714,6 @@ impl Host {
                 .snooze_need(&fresh, &item_id, until)
                 .map_err(AppError::from)?;
             self.appended();
-            // The menu bar recount runs on the publisher, never behind the
-            // index lock here.
             self.request_publish();
             json!({"event_id": snoozed.event, "snoozed_until": snoozed.until})
         };
@@ -2517,9 +2728,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Close one rescue row for good on this computer (the user's Dismiss).
-    /// The step is untouched: it stays on its project page, where the row can
-    /// still be opened. Only a rescue row waiting now can be closed; the remembered set keeps only items still waiting.
     pub fn dismiss_need(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?;
         EventId::parse(request_id).map_err(AppError::from)?;
@@ -2564,8 +2772,6 @@ impl Host {
         next.revision = next.revision.saturating_add(1);
         next.write(&self.data_root).map_err(AppError::from)?;
         inner.preferences = next.clone();
-        // The menu bar recount runs on the publisher, never behind the index
-        // lock here.
         self.request_publish();
         let data = json!({"preferences": next.view()});
         inner.requests.insert(
@@ -2579,8 +2785,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Link a repository to a project in this host's local config. This is a
-    /// local convenience for the setup/project view; it writes no Vault event.
     pub fn link_repo(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -2602,8 +2806,6 @@ impl Host {
             }
             return Err(request_conflict());
         }
-        // The request states the whole link the user asked for, so it needs no
-        // guard on the rest of the config, which agents rewrite on every start.
         Config::map_repo(&self.data_root, Path::new(&repo), &project).map_err(AppError::from)?;
         let config = Config::load_or_default(&self.data_root).map_err(AppError::from)?;
         let canonical = Path::new(&repo)
@@ -2627,8 +2829,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Remove a repository link from this computer's configuration. Only the
-    /// local mapping changes; no Vault event is written.
     pub fn unlink_repo(&self, request: &Value) -> ApiResult<Value> {
         let request_id = required_str(request, "request_id")?.to_owned();
         EventId::parse(&request_id).map_err(AppError::from)?;
@@ -2645,8 +2845,6 @@ impl Host {
             }
             return Err(request_conflict());
         }
-        // Guard only the link being removed: the rest of the config changes
-        // whenever an agent starts, and that must not refuse the click.
         let expected = optional_str(request, "expected_project")
             .map(ProjectSlug::parse)
             .transpose()
@@ -2686,7 +2884,6 @@ impl Host {
         Ok(data)
     }
 
-    /// Read-only local configuration for the Settings page. Never writes.
     pub fn get_local_config(&self) -> ApiResult<Value> {
         let config = Config::load_or_default(&self.data_root).map_err(AppError::from)?;
         Ok(json!({
@@ -2700,10 +2897,6 @@ impl Host {
         }))
     }
 
-    /// Settings › Storage: what each project holds and what a cleanup could
-    /// free, the numbers `agendar prune` prints (the same core function). The
-    /// per-file list stays with the CLI. Read-only, and off the Host lock:
-    /// it reads the Vault and lists its folders.
     pub fn get_storage_usage(&self) -> ApiResult<Value> {
         let service = {
             let inner = self.lock();
@@ -2728,7 +2921,49 @@ impl Host {
         Ok(data)
     }
 
-    /// Read-only suggested Vault locations for first-run Setup.
+    pub fn list_theme_packs(&self) -> ApiResult<Value> {
+        let scan = crate::themes::scan_theme_packs(&self.data_root);
+        let mut data = json!({ "packs": scan.packs, "warnings": scan.warnings });
+        if !scan.retired_digests.is_empty() {
+            data["retired_digests"] = json!(scan.retired_digests);
+        }
+        Ok(data)
+    }
+
+    pub fn list_standalone_plugins(&self) -> ApiResult<Value> {
+        Ok(self.standalone_plugins_value())
+    }
+
+    pub fn set_plugin_attachment(&self, request: &Value) -> ApiResult<Value> {
+        let theme = required_str(request, "theme")?;
+        let slot = required_str(request, "slot")?;
+        let plugin = optional_str(request, "plugin");
+        let mut attachments = crate::plugins::attachments::AttachmentStore::load(&self.data_root)
+            .map_err(AppError::io)?;
+        attachments
+            .set(theme, slot, plugin)
+            .map_err(|message| AppError::validation("/plugin", message))?;
+        attachments.save().map_err(AppError::io)?;
+        Ok(self.standalone_plugins_value())
+    }
+
+    pub fn remove_standalone_plugin(&self, request: &Value) -> ApiResult<Value> {
+        let slug = required_str(request, "slug")?;
+        crate::plugins::standalone::remove_standalone_pack(&self.data_root, slug)
+            .map_err(AppError::io)?;
+        Ok(self.standalone_plugins_value())
+    }
+
+    fn standalone_plugins_value(&self) -> Value {
+        let catalog = crate::plugins::standalone::scan_plugin_catalog(&self.data_root);
+        json!({
+            "packs": catalog.standalone.packs,
+            "warnings": catalog.standalone.warnings,
+            "retired_digests": catalog.standalone.retired_digests,
+            "attachments": catalog.attachments,
+        })
+    }
+
     pub fn get_setup_locations(&self) -> ApiResult<Value> {
         let locations = crate::setup_locations::current().ok_or_else(|| {
             AppError::new(
@@ -2790,6 +3025,7 @@ impl Host {
         let (mut service, _created) =
             Service::init(&path_buf, &self.data_root).map_err(AppError::from)?;
         apply_bundled_cli(&mut service);
+        recover_index(&service);
         Config::select(&self.data_root, Some(&path_buf), None).map_err(AppError::from)?;
         let config = Config::load_or_default(&self.data_root).map_err(AppError::from)?;
         let data = json!({
@@ -2798,7 +3034,7 @@ impl Host {
         });
         let vault_id = service.vault().id().as_str().to_owned();
         let host = service.host().as_str().to_owned();
-        inner.service = Some(std::sync::Arc::new(service));
+        self.set_service(&mut inner, std::sync::Arc::new(service));
         inner.config = config;
         inner.open_error = None;
         inner.notice_dedupe.clear();
@@ -2807,7 +3043,6 @@ impl Host {
         inner.tokens.clear();
         inner.media_tokens.clear();
         inner.navigation.focus = None;
-        // A different Vault is a different history: re-seed publication state.
         inner.seen_events.clear();
         inner.previous_state = None;
         inner.unblocked.clear();
@@ -2880,7 +3115,8 @@ impl Host {
                 }
             }
             "hooks" => {
-                let cli = bundled_cli_path()?;
+                let cli =
+                    agendar_core::runtime::install::stable_cli_path(&bundled_cli_path()?, &home);
                 if harness != Some("claude_code") {
                     return Err(AppError::new(
                         ErrorCode::Unsupported.as_str(),
@@ -2911,7 +3147,8 @@ impl Host {
                 }
             }
             "observe_hooks" => {
-                let cli = bundled_cli_path()?;
+                let cli =
+                    agendar_core::runtime::install::stable_cli_path(&bundled_cli_path()?, &home);
                 if harness != Some("claude_code") {
                     return Err(AppError::new(
                         ErrorCode::Unsupported.as_str(),
@@ -2967,21 +3204,13 @@ impl Host {
         Ok(data)
     }
 
-    // -----------------------------------------------------------------
-    // Watcher and steward hooks
-    // -----------------------------------------------------------------
-
     pub fn current_vault_root(&self) -> Option<PathBuf> {
-        let inner = self.lock();
-        inner
-            .service
-            .as_ref()
+        self.service_cloned()
             .map(|service| service.vault().root().to_path_buf())
     }
 
     pub fn start_watch(&self, root: &Path) -> Option<VaultWatch> {
-        let inner = self.lock();
-        let service = inner.service.as_ref()?;
+        let service = self.service_cloned()?;
         if service.vault().root() != root {
             return None;
         }
@@ -2999,18 +3228,15 @@ impl Host {
         self.tick(batch, None);
     }
 
-    /// The watcher saw the Vault change and says which paths it named.
     pub fn watch_changed(&self, changes: &agendar_core::runtime::Changes) {
         if self.is_shutdown() {
             return;
         }
+        self.signal_peer_dirty();
         self.uploads_signal(Some(changes));
         self.tick("sync", None);
     }
 
-    /// One refresh and publication. The index lock is awaited without holding
-    /// `inner`, so a command is never stuck behind another process's ingest.
-    /// Returns false when the refresh failed.
     fn tick(&self, batch: &str, deadline: Option<Instant>) -> bool {
         let _gate = self
             .tick_gate
@@ -3024,17 +3250,11 @@ impl Host {
         if let Some(hook) = hook {
             hook();
         }
-        // A publisher can pass its initial due check and then wait here while
-        // a watcher publishes that same write. Do not refresh/publish it twice.
         if batch == "local" && !*self.due() {
             return true;
         }
-        // Every write committed before this refresh starts is covered by it.
         let due = std::mem::take(&mut *self.due());
-        let (service, unconfigured) = {
-            let inner = self.lock();
-            (inner.service.clone(), inner.config.vault.is_none())
-        };
+        let service = self.service_cloned();
         let now = self.clock.now();
         let converged = service.as_ref().map(|service| {
             service
@@ -3050,8 +3270,7 @@ impl Host {
                 return false;
             }
             None => {
-                // Before setup there is no Vault and so no project: hollow glyph.
-                if unconfigured {
+                if self.lock().config.vault.is_none() {
                     self.ui.attention(0, 0, 0);
                 }
                 return true;
@@ -3063,22 +3282,18 @@ impl Host {
             _ => false,
         };
         if !same_vault {
-            // The Vault was switched while this refresh ran: drop it.
             if due {
                 *self.due() = true;
             }
             return false;
         }
         if !inner.hydrated {
-            // A tick may arrive before the first read: seed history instead of
-            // animating everything that already existed.
             self.hydrate(&mut inner, &state, &events);
             inner.hydrated = true;
             return true;
         }
         self.publish(&mut inner, &state, &events, generation, now, batch);
         if batch == "time" {
-            // Permission can change in System Settings while Agendar runs.
             self.sink.refresh();
         }
         self.reconcile_notifications(&mut inner, &state, now);
@@ -3089,19 +3304,25 @@ impl Host {
         if self.is_shutdown() {
             return;
         }
-        // Clone the shared service and release the UI lock before any transport:
-        // a Codex queue call may take its full bounded budget and must never
-        // block a read or a human action.
-        let service = self.lock().service.clone();
+        let service = self.service_cloned();
         if let Some(service) = service {
-            // A lost session or a queued delivery is a state change; the
-            // watcher's next change event publishes it. No fake progress is
-            // written.
             let _ = agendar_core::runtime::steward::steward_tick(&service);
+            let config = Config::load_or_default(&self.data_root).unwrap_or_default();
+            if let Ok(mut usage) = self.usage.try_lock() {
+                let _ = agendar_core::runtime::usage::publish_due(
+                    &service,
+                    &config,
+                    &mut usage,
+                    self.clock.now(),
+                );
+            }
         }
     }
 
-    /// Test/inspection helper: the complete operator events in the Vault.
+    pub fn service_snapshot(&self) -> Option<std::sync::Arc<agendar_core::service::Service>> {
+        self.service_cloned()
+    }
+
     pub fn event_lines(&self) -> Vec<String> {
         let inner = self.lock();
         let Some(service) = inner.service.as_ref() else {
@@ -3112,109 +3333,148 @@ impl Host {
         lines
     }
 
-    /// Token usage per project from the last log scan (scans once if never).
-    fn tokens_lookup(
-        &self,
-        config: &Config,
-        now: UtcTime,
-    ) -> impl Fn(&ProjectSlug) -> Option<agendar_core::runtime::usage::TokenUsage> + use<> {
-        let since = now.millis() - agendar_core::runtime::usage::WINDOW_MS;
-        let config = config.clone();
-        let usage = self.usage.lock().ok().map(|scanner| {
-            config
-                .repos
-                .values()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(|slug| {
-                    (
-                        slug.clone(),
-                        scanner.usage_for(&project_roots(&config, slug), since),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
-        });
-        move |slug: &ProjectSlug| {
-            usage
-                .as_ref()
-                .and_then(|map| map.get(slug).copied().flatten())
+    fn usage_snapshot(&self) -> LocalUsageSnapshot {
+        let mut snapshot = self
+            .usage_view
+            .lock()
+            .map(|view| view.clone())
+            .unwrap_or_default();
+        snapshot.prices = Some(self.pricer());
+        snapshot
+    }
+
+    pub fn pricer(&self) -> std::sync::Arc<agendar_core::pricing::Pricer> {
+        let Ok(mut slot) = self.prices.lock() else {
+            return std::sync::Arc::new(agendar_core::pricing::Pricer::bundled());
+        };
+        std::sync::Arc::clone(slot.get_or_insert_with(|| {
+            std::sync::Arc::new(agendar_core::pricing::refresh::load(&self.data_root))
+        }))
+    }
+
+    pub(crate) fn reload_prices(&self) {
+        if let Ok(mut slot) = self.prices.lock() {
+            *slot = None;
         }
     }
 
-    /// Agents seen through the observe-only hooks, minus the ones that already
-    /// report through the skill (same harness process). Each names the linked
-    /// project its folder belongs to, when one does. Never a question.
-    fn presence_rows(&self, inner: &Inner, now: UtcTime) -> Value {
+    fn presence_rows(
+        &self,
+        inner: &Inner,
+        state: &agendar_core::model::State,
+        now: UtcTime,
+    ) -> Value {
         use agendar_core::runtime::presence;
-        let file = presence::load(&self.data_root);
-        let skill_pids: BTreeSet<u32> = inner
-            .service
-            .as_ref()
-            .and_then(|service| service.runtime().ok())
-            .map(|runtime| {
-                runtime
-                    .sessions
-                    .values()
-                    .filter(|session| !session.lost && !session.sealed)
-                    .map(|session| session.pid)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let rows: Vec<Value> = file
-            .agents
-            .iter()
-            .filter(|(_, agent)| {
-                now.millis() - agent.updated_at.millis() <= presence::PRESENCE_TTL_MS
-            })
-            .filter(|(_, agent)| agent.pid.is_none_or(|pid| !skill_pids.contains(&pid)))
-            .map(|(key, agent)| {
-                // A folder inside a linked repository, or one level above it
-                // (never the filesystem root or a home folder).
-                // Linked repositories are stored canonical (macOS /var is
-                // /private/var), so compare the agent's folder the same way.
-                let cwd = std::fs::canonicalize(&agent.cwd).unwrap_or_else(|_| agent.cwd.clone());
-                let deep_enough = cwd.components().count() > 3;
-                let project = inner
-                    .config
-                    .repos
-                    .iter()
-                    .find(|(path, _)| {
-                        let root = Path::new(path.as_str());
-                        cwd.starts_with(root) || (deep_enough && root.starts_with(&cwd))
-                    })
-                    .map(|(_, slug)| slug.clone());
-                json!({
-                    "key": key,
+        let mut rows: Vec<Value> = Vec::new();
+        let mut in_vault: BTreeSet<&str> = BTreeSet::new();
+        for (slug, project) in &state.projects {
+            if project.summary.archived {
+                continue;
+            }
+            for agent in &project.observed_agents {
+                in_vault.insert(agent.observer_key.as_str());
+                rows.push(json!({
+                    "key": format!("{}:{}", agent.host.as_str(), agent.observer_key),
                     "harness": agent.harness,
                     "state": agent.state,
                     "since": agent.since,
-                    "folder": agent
-                        .cwd
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    "project": project,
-                })
-            })
-            .collect();
+                    "folder": agent.worktree.clone().unwrap_or_default(),
+                    "project": slug,
+                    "host": agent.host,
+                    "worktree": agent.worktree,
+                    "context": agent.context,
+                    "observer_key": agent.observer_key,
+                }));
+            }
+        }
+        let file = presence::load(&self.data_root);
+        let host = inner
+            .service
+            .as_ref()
+            .map(|service| service.host().as_str().to_owned());
+        for (key, agent) in presence::untracked(&file, &local_runtime(inner), now) {
+            let observer_key = presence::observer_key(key);
+            if in_vault.contains(observer_key.as_str()) {
+                continue;
+            }
+            let cwd = normalize_lexical_path(&agent.cwd);
+            let deep_enough = cwd.components().count() > 3;
+            let project = inner.config.project_for_path_lexical(&cwd).or_else(|| {
+                deep_enough
+                    .then(|| {
+                        inner.config.repos.iter().find(|(path, _)| {
+                            normalize_lexical_path(Path::new(path.as_str())).starts_with(&cwd)
+                        })
+                    })
+                    .flatten()
+                    .map(|(_, slug)| slug.clone())
+            });
+            let worktree = agent.worktree.clone().or_else(|| {
+                agent
+                    .cwd
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+            });
+            rows.push(json!({
+                "key": key,
+                "harness": agent.harness,
+                "state": agent.state,
+                "since": agent.since,
+                "folder": agent
+                    .cwd
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                "project": project,
+                "host": host,
+                "worktree": worktree,
+                "observer_key": observer_key,
+            }));
+        }
         json!(rows)
     }
 
-    /// Re-read the agents' local logs for token counts (outside the main lock;
-    /// only new bytes are read).
     pub fn refresh_usage(&self) {
+        use agendar_core::runtime::usage::{Attribution, Sources, WINDOW_MS};
         let Ok(home) = agendar_core::runtime::install::home_dir() else {
             return;
         };
         let now = self.clock.now().millis();
+        let config = Config::load_or_default(&self.data_root).unwrap_or_default();
+        let runtime = self
+            .service_cloned()
+            .and_then(|service| service.runtime().ok());
+        let presence = agendar_core::runtime::presence::load(&self.data_root);
+        let attribution = Attribution::new(&config, runtime.as_ref(), &presence, Some(&home));
         if let Ok(mut usage) = self.usage.lock() {
-            usage.refresh(&home, now);
+            usage.refresh(&Sources::for_home(&home), &attribution, now);
+            let hour = agendar_core::model::usage::USAGE_HOUR_MS;
+            let totals_24h = usage.usage_by_project(now - WINDOW_MS);
+            let hours_30d = usage.hourly_by_project(now - 30 * WINDOW_MS - hour, now + hour);
+            let session_hours_30d =
+                usage.session_hours_by_project(now - 30 * WINDOW_MS - hour, now + hour);
+            let unattributed = |days: i64| -> Vec<agendar_core::model::UsageBucketRow> {
+                usage
+                    .model_rows(now - days * WINDOW_MS)
+                    .into_iter()
+                    .filter(|(project, _)| project.is_empty())
+                    .map(|(_, row)| row)
+                    .collect()
+            };
+            let unattributed = [unattributed(1), unattributed(7), unattributed(30)];
+            if let Ok(mut slot) = self.usage_view.lock() {
+                *slot = LocalUsageSnapshot {
+                    totals_24h,
+                    hours_30d,
+                    session_hours_30d,
+                    unattributed,
+                    prices: None,
+                };
+            }
         }
     }
 
-    /// Open a report document in the person's own browser (or default viewer).
-    /// Only a blob a report, card or delivery in that project references, and
-    /// only after its digest is verified.
     pub fn open_report(&self, request: &Value) -> ApiResult<Value> {
         let project =
             ProjectSlug::parse(required_str(request, "project")?).map_err(AppError::from)?;
@@ -3241,8 +3501,27 @@ impl Host {
                 "That report is not part of this project.",
             ));
         }
-        let path = agendar_core::vault::blobs::verified_blob_path(service.vault(), &project, &blob)
-            .map_err(AppError::from)?;
+        let verified =
+            agendar_core::vault::blobs::verified_blob_path(service.vault(), &project, &blob)
+                .map_err(AppError::from)?;
+        let path = match blob.ext {
+            BlobExt::Html | BlobExt::Svg => report_open::write_sandboxed_copy(
+                &verified,
+                blob.ext,
+                &service
+                    .local()
+                    .tmp_dir(service.vault().id())
+                    .join("reports"),
+                blob.sha256.as_str(),
+            )
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::Io.as_str(),
+                    format!("Cannot prepare the report for viewing: {error}."),
+                )
+            })?,
+            _ => verified,
+        };
         open_with_system(&path).map_err(|error| {
             AppError::new(
                 ErrorCode::Io.as_str(),
@@ -3252,27 +3531,28 @@ impl Host {
         Ok(json!({"opened": true}))
     }
 
-    /// The local Motion preference (the menu bar glyph animates only with it).
     pub fn motion(&self) -> bool {
         self.lock().preferences.motion
     }
 
-    /// Test/inspection helper: the current number of notices displayed.
     pub fn live_notice_count(&self) -> usize {
         self.lock().notices.len()
     }
 }
 
 const MEDIA_TOKEN_TTL_S: i64 = 60;
+const VIDEO_TOKEN_TTL_S: i64 = 600;
 
 fn mime_for(ext: BlobExt) -> Option<&'static str> {
     match ext {
+        BlobExt::Bin => None,
         BlobExt::Txt => Some("text/plain"),
         BlobExt::Md => Some("text/markdown"),
         BlobExt::Html => Some("text/html"),
         BlobExt::Png => Some("image/png"),
         BlobExt::Jpg => Some("image/jpeg"),
         BlobExt::Webp => Some("image/webp"),
+        BlobExt::Gif => Some("image/gif"),
         BlobExt::Mp4 => Some("video/mp4"),
         BlobExt::Webm => Some("video/webm"),
         BlobExt::Svg => Some("image/svg+xml"),
@@ -3286,7 +3566,7 @@ fn is_text(ext: BlobExt) -> bool {
 fn is_media(ext: BlobExt) -> bool {
     matches!(
         ext,
-        BlobExt::Png | BlobExt::Jpg | BlobExt::Webp | BlobExt::Mp4 | BlobExt::Webm
+        BlobExt::Png | BlobExt::Jpg | BlobExt::Webp | BlobExt::Gif | BlobExt::Mp4 | BlobExt::Webm
     )
 }
 
@@ -3303,8 +3583,6 @@ fn media_not_found() -> AppError {
         .with_hint("The media link may have expired; reopen the report or delivery.")
 }
 
-/// The `expected_fields` map: exactly the patched field names and their SHA256
-/// revision tokens from the projection. Callers never send a raw event ID.
 fn parse_expected_fields(value: Option<&Value>) -> ApiResult<BTreeMap<String, Sha256>> {
     let Some(Value::Object(map)) = value else {
         return Err(AppError::validation(
@@ -3331,7 +3609,6 @@ fn parse_expected_fields(value: Option<&Value>) -> ApiResult<BTreeMap<String, Sh
     Ok(fields)
 }
 
-/// One standalone house rule as the UI sends it (`RuleSet` plus validation).
 fn parse_rule(value: Option<&Value>) -> ApiResult<RuleSet> {
     let value = value.ok_or_else(|| AppError::validation("/rule", "rule is required."))?;
     let rule_id = agendar_core::model::RuleId::parse(
@@ -3364,8 +3641,6 @@ fn parse_rule(value: Option<&Value>) -> ApiResult<RuleSet> {
     })
 }
 
-/// `save_rule` from `review_delivery` has no `enabled` field: saving a rule
-/// always enables it.
 fn parse_save_rule(value: Option<&Value>) -> ApiResult<Option<RuleSet>> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -3425,27 +3700,40 @@ fn collect_jsonl(directory: &std::path::Path, lines: &mut Vec<String>) {
     }
 }
 
-/// Items that need the human across every project (drives the tray glyph).
-/// Projects with at least one agent at work now (live session), archived ones
-/// excluded: the number beside the menu bar icon.
-/// Projects where a live agent has a step in progress. A connected agent idle
-/// at its prompt does not make a project "working".
-fn working_count(state: &State) -> usize {
-    state
-        .projects
-        .values()
-        .filter(|project| {
-            !project.summary.archived
-                && project.features.values().any(|feature| {
-                    feature.progress == agendar_core::model::Progress::Doing
-                        && feature.liveness == agendar_core::model::state::Liveness::Live
-                })
-        })
-        .count()
+fn local_runtime(inner: &Inner) -> agendar_core::runtime::RuntimeState {
+    inner
+        .service
+        .as_ref()
+        .and_then(|service| service.runtime().ok())
+        .unwrap_or_default()
 }
 
-/// Projects on the board, archived ones excluded: none leaves every step of
-/// the menu bar glyph hollow.
+fn working_count(state: &State) -> usize {
+    let mut total = 0usize;
+    for project in state.projects.values() {
+        if project.summary.archived {
+            continue;
+        }
+        let mut sessions = BTreeSet::new();
+        let mut moving_steps = 0usize;
+        for feature in project.features.values() {
+            if !feature.paused && agendar_core::reduce::motion::is_moving(feature) {
+                moving_steps += 1;
+                if let Some(session) = &feature.session {
+                    sessions.insert(session.clone());
+                }
+            }
+        }
+        let observed_working = project
+            .observed_agents
+            .iter()
+            .filter(|agent| agent.state == agendar_core::model::ObservedState::Working)
+            .count();
+        total += (sessions.len() + observed_working).max(moving_steps);
+    }
+    total
+}
+
 fn project_count(state: &State) -> usize {
     state
         .projects
@@ -3454,10 +3742,6 @@ fn project_count(state: &State) -> usize {
         .count()
 }
 
-/// Items that need the person now: snoozed (on any host) and dismissed ones
-/// are hidden from Needs you, so they never turn the menu bar glyph amber
-/// either. `state` is reduced at the current time, so a snooze that ran out
-/// is no longer on its row.
 fn needs_count(state: &State, preferences: &crate::preferences::Preferences) -> usize {
     state
         .projects
@@ -3486,8 +3770,6 @@ fn changed_event(
     new_events.sort_by(|left, right| {
         (left.ts.canonical(), left.id.as_str()).cmp(&(right.ts.canonical(), right.id.as_str()))
     });
-    // One entry per newly ingested pulse or progress report, carrying that
-    // event's own timestamp and host: never a fabricated "just now".
     let mut pulses: Vec<Value> = Vec::new();
     for event in &new_events {
         if !matches!(
@@ -3497,7 +3779,6 @@ fn changed_event(
             continue;
         }
         let Some(node) = &event.refs.node else {
-            // A node-less session pulse has nothing to blip on the graph.
             continue;
         };
         pulses.push(json!({
@@ -3508,8 +3789,6 @@ fn changed_event(
             "event_ts": event.ts,
         }));
     }
-    // `local` for this host's writes, `sync` when another host's events arrived.
-    // A quiet clock tick stays `time` so nothing animates.
     let batch = if new_events.is_empty() {
         if hint == "time" { "time" } else { hint }
     } else if host
@@ -3532,7 +3811,6 @@ fn changed_event(
     })
 }
 
-/// Record what this host has already published, without emitting anything.
 fn remember(inner: &mut Inner, state: &State, events: &[Event], seed_unblocks: bool) {
     for event in events {
         inner.seen_events.insert(event.id.clone());
@@ -3561,12 +3839,13 @@ fn remember(inner: &mut Inner, state: &State, events: &[Event], seed_unblocks: b
     inner.previous_state = Some(state.clone());
 }
 
-/// The `agendar://unblock` events a publication implies, each emitted once.
 fn unblock_events(inner: &mut Inner, state: &State) -> Vec<Value> {
     let mut events: Vec<Value> = Vec::new();
     let previous = inner.previous_state.clone();
     for (slug, project) in &state.projects {
         let empty = agendar_core::model::ProjectState {
+            resources: BTreeMap::new(),
+            points: BTreeMap::new(),
             summary: project.summary.clone(),
             features: BTreeMap::new(),
             decisions: BTreeMap::new(),
@@ -3577,6 +3856,12 @@ fn unblock_events(inner: &mut Inner, state: &State) -> Vec<Value> {
             sessions: BTreeMap::new(),
             needs_you: Vec::new(),
             reports: Vec::new(),
+            observed_agents: Vec::new(),
+            mail: BTreeMap::new(),
+            mail_deleted: Default::default(),
+            mail_tags: Vec::new(),
+            mail_tag_aliases: BTreeMap::new(),
+            wake: agendar_core::model::ProjectWakeState::default(),
         };
         let before = previous
             .as_ref()
@@ -3602,8 +3887,6 @@ fn unblock_events(inner: &mut Inner, state: &State) -> Vec<Value> {
                     ));
                 }
             }
-            // One `acked` phase per answered decision, whatever session or how
-            // many ack events follow it.
             if decision.ack_history.is_empty() {
                 continue;
             }
@@ -3644,9 +3927,6 @@ fn unblock_value(
     })
 }
 
-/// The state after `appended`, folded in memory into the event set read
-/// before the write. It needs no index and no lock; foreign events that landed
-/// in between show up with the next publication.
 fn fold_appended(before: &[Event], appended: &[Event], now: UtcTime) -> State {
     let mut events = Vec::with_capacity(before.len() + appended.len());
     events.extend_from_slice(before);
@@ -3659,9 +3939,6 @@ fn released_nodes(
     after: &agendar_core::model::ProjectState,
     node: &agendar_core::model::NodePath,
 ) -> Vec<String> {
-    // The answer releases the feature it gated and every feature downstream of
-    // it; a later release of the same answer cannot be recovered from a
-    // dependency test alone, so the gate transition is the fact that counts.
     let affected = affected_nodes(after, node);
     let mut released = Vec::new();
     for (path, feature) in &after.features {
@@ -3683,7 +3960,6 @@ fn released_nodes(
     released
 }
 
-/// `node` plus every feature reachable through accepted dependency edges.
 fn affected_nodes(
     project: &agendar_core::model::ProjectState,
     node: &agendar_core::model::NodePath,
@@ -3716,41 +3992,164 @@ pub fn config_revision(config: &Config) -> Sha256 {
     projection::revision(json!(["config", config.revision, config.vault]))
 }
 
-/// Point the shared service at the bundled CLI when it is available. The app
-/// itself never runs the CLI for an action; this only makes printed prefixes
-/// absolute. Tests and development fall back to the process default.
 fn apply_bundled_cli(service: &mut Service) {
     if let Ok(path) = bundled_cli_path() {
         service.set_cli_path(path);
     }
 }
 
-/// The non-canonical activity feed and header statistics of one project (UI
-/// only), from one read of its recent events. A failed index read yields an
-/// empty feed and statistics from the summary alone; the snapshot still loads.
+#[derive(Debug, Clone, Default)]
+struct LocalUsageSnapshot {
+    totals_24h: BTreeMap<ProjectSlug, agendar_core::runtime::usage::TokenUsage>,
+    hours_30d: BTreeMap<ProjectSlug, Vec<(i64, Vec<agendar_core::model::UsageBucketRow>)>>,
+    session_hours_30d:
+        BTreeMap<ProjectSlug, Vec<(i64, Vec<agendar_core::model::SessionBucketRow>)>>,
+    unattributed: [Vec<agendar_core::model::UsageBucketRow>; 3],
+    prices: Option<std::sync::Arc<agendar_core::pricing::Pricer>>,
+}
+
 fn project_extras(
     index: &Index,
     project: &ProjectState,
     now: UtcTime,
     waiting: &BTreeSet<EventId>,
-    tokens: Option<agendar_core::runtime::usage::TokenUsage>,
+    usage_snap: &LocalUsageSnapshot,
+    local_host: Option<&HostId>,
 ) -> projection::ProjectExtras {
     let events = recent_project_events(
         index,
         &project.summary.slug,
-        activity::ACTIVITY_EVENT_WINDOW,
+        project_stats::STATS_EVENT_WINDOW,
     )
     .unwrap_or_default();
     let mut stats = project_stats::build(project, &events, now);
-    stats.tokens = tokens;
+    let reports = agendar_core::index::query::usage_reported_events(
+        index,
+        &project.summary.slug,
+        now.add_millis(-agendar_core::reduce::usage_rollup::LOOKBACK_MS),
+    )
+    .unwrap_or_default();
+    let local_24h = usage_snap.totals_24h.get(&project.summary.slug).cloned();
+    let local_has_logs = local_24h.as_ref().is_some_and(|u| !u.is_empty());
+    stats.tokens = agendar_core::reduce::usage_rollup::project_tokens_24h(
+        local_host, local_24h, &reports, now,
+    );
+    if let Some(analytics) = stats.analytics.as_mut() {
+        let local_hours = usage_snap
+            .hours_30d
+            .get(&project.summary.slug)
+            .map(Vec::as_slice);
+        let token_analytics = agendar_core::reduce::usage_rollup::project_token_analytics(
+            local_host,
+            local_hours,
+            local_has_logs,
+            &reports,
+            now,
+            usage_snap.prices.as_deref(),
+        );
+        analytics.token_hours_24h = token_analytics.hours_24h;
+        analytics.token_models_24h = token_analytics.models_24h;
+        analytics.token_models_7d = token_analytics.models_7d;
+        analytics.token_models_30d = token_analytics.models_30d;
+        analytics.token_slots = token_analytics.slots;
+        analytics.token_hosts = token_analytics.hosts;
+        analytics.tokens_7d = token_analytics.tokens_7d;
+        analytics.tokens_30d = token_analytics.tokens_30d;
+        analytics.price_24h = token_analytics.price_24h;
+        analytics.price_7d = token_analytics.price_7d;
+        analytics.price_30d = token_analytics.price_30d;
+        analytics.price_table = token_analytics.price_table;
+        let [day, week, month] = &usage_snap.unattributed;
+        let pricer = usage_snap.prices.as_deref();
+        analytics.unattributed_24h = agendar_core::reduce::usage_rollup::priced_usage(day, pricer);
+        analytics.unattributed_7d = agendar_core::reduce::usage_rollup::priced_usage(week, pricer);
+        analytics.unattributed_30d =
+            agendar_core::reduce::usage_rollup::priced_usage(month, pricer);
+        let mut reports = reports;
+        reports.extend(
+            agendar_core::index::query::usage_by_session_events(
+                index,
+                &project.summary.slug,
+                now.add_millis(-agendar_core::reduce::usage_rollup::LOOKBACK_MS),
+            )
+            .unwrap_or_default(),
+        );
+        let sessions = agendar_core::reduce::usage_sessions::project_session_analytics(
+            local_host,
+            usage_snap
+                .session_hours_30d
+                .get(&project.summary.slug)
+                .map(Vec::as_slice),
+            &reports,
+            now,
+            usage_snap.prices.as_deref(),
+        );
+        analytics.token_sessions_24h = sessions.sessions_24h;
+        analytics.token_sessions_7d = sessions.sessions_7d;
+        analytics.token_sessions_30d = sessions.sessions_30d;
+    }
+    let activity_slice = &events[events.len().saturating_sub(activity::ACTIVITY_EVENT_WINDOW)..];
     projection::ProjectExtras {
-        activity: activity::build(project, &events),
+        activity: activity::build(project, activity_slice),
         stats,
         listening: agendar_core::reduce::attention::listening(project, waiting),
     }
 }
 
-/// Hand a file to the platform's default application (a browser for html).
+pub const MAX_EXTERNAL_URL_BYTES: usize = 2048;
+
+pub fn validate_external_url(raw: &str) -> ApiResult<String> {
+    if raw.is_empty()
+        || raw.len() > MAX_EXTERNAL_URL_BYTES
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(AppError::validation(
+            "/url",
+            "Only a well-formed https URL may be opened.",
+        ));
+    }
+    let parsed = tauri::Url::parse(raw)
+        .map_err(|_| AppError::validation("/url", "Only a well-formed https URL may be opened."))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err(AppError::validation(
+            "/url",
+            "Only https URLs without embedded credentials may be opened.",
+        ));
+    }
+    Ok(parsed.as_str().to_owned())
+}
+
+fn open_url_with_system(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg("--").arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 fn open_with_system(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
@@ -3771,23 +4170,13 @@ fn open_with_system(path: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// The linked repositories of `project` on this computer.
-fn project_roots(config: &Config, project: &ProjectSlug) -> Vec<PathBuf> {
-    config
-        .repos
-        .iter()
-        .filter(|(_, slug)| *slug == project)
-        .map(|(path, _)| PathBuf::from(path))
-        .collect()
-}
-
-/// Activity, statistics and listening state of every project, keyed by slug.
 fn project_extras_all(
     index: &Index,
     state: &State,
     now: UtcTime,
     waiting: &BTreeSet<EventId>,
-    tokens: &dyn Fn(&ProjectSlug) -> Option<agendar_core::runtime::usage::TokenUsage>,
+    usage_snap: &LocalUsageSnapshot,
+    local_host: Option<&HostId>,
 ) -> BTreeMap<String, projection::ProjectExtras> {
     state
         .projects
@@ -3795,7 +4184,7 @@ fn project_extras_all(
         .map(|(slug, project)| {
             (
                 slug.as_str().to_owned(),
-                project_extras(index, project, now, waiting, tokens(slug)),
+                project_extras(index, project, now, waiting, usage_snap, local_host),
             )
         })
         .collect()
@@ -3835,8 +4224,6 @@ fn not_configured(inner: &Inner) -> AppError {
     )
 }
 
-/// The shared answer check's denial as the error this app has always
-/// returned for it.
 fn answer_denied(denial: AnswerDenial) -> AppError {
     match denial {
         AnswerDenial::Refused {
@@ -3847,15 +4234,11 @@ fn answer_denied(denial: AnswerDenial) -> AppError {
             "This decision is no longer open.",
         )
         .with_hint("Refresh the current card."),
-        // The app surface answers every guard and own words, so the shared
-        // check never refuses the surface here.
         AnswerDenial::Refused {
             refusal: Refusal::SurfaceNotAllowed,
             ..
         } => AppError::forbidden("This surface may not answer this decision."),
         AnswerDenial::Refused { .. } | AnswerDenial::UnknownOption => stale_answer(),
-        // Own words are checked when the answer is prepared; a token never
-        // holds an empty or too long text.
         AnswerDenial::OwnAnswerMissing => {
             AppError::validation("/own_answer", "Write your answer first.")
         }
@@ -3886,8 +4269,6 @@ fn stale_answer() -> AppError {
     .with_hint("Review the refreshed card and prepare the answer again.")
 }
 
-/// The local config changed after Settings read it (another window or the
-/// CLI). Settings re-reads it and shows its own words for this code.
 fn stale_config_error() -> AgendarError {
     AgendarError::new(
         ErrorCode::StaleAnswer,
@@ -3939,9 +4320,15 @@ fn parse_eta_field(value: Option<&Value>) -> ApiResult<Option<agendar_core::mode
     }
 }
 
-/// Resolve the bundled CLI next to the running app executable. The staging
-/// path is never used at runtime; `AGENDAR_CLI_PATH`
-/// exists for development and tests.
+fn config_cli_path() -> ApiResult<(PathBuf, PathBuf)> {
+    let cli = bundled_cli_path()?;
+    let home = home_dir().map_err(AppError::from)?;
+    Ok((
+        agendar_core::runtime::install::stable_cli_path(&cli, &home),
+        home,
+    ))
+}
+
 pub fn bundled_cli_path() -> ApiResult<PathBuf> {
     if let Some(value) = std::env::var_os("AGENDAR_CLI_PATH") {
         let path = PathBuf::from(value);

@@ -72,6 +72,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+      - name: No comments
+        if: runner.os == 'Linux'
+        run: node scripts/check-comments.mjs
       - name: Frontend typecheck
         run: pnpm -C app typecheck
       - name: Frontend tests

@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><title>A5 opaque report fixture</title>
+<script>
+// Existing ReportFrame serves this compiled first-party HTML only in A5 debug runs.
+let attempts = 0;
+const timer = setInterval(() => {
+  attempts += 1;
+  for (let index = 0; index < parent.frames.length; index += 1) {
+    const target = parent.frames[index];
+    if (target === self) continue;
+    try {
+      const channel = new MessageChannel();
+      target.postMessage({ t: "mount", nonce: "00000000000000000000000000000000" }, "*", [channel.port2]);
+      channel.port1.close();
+    } catch { /* Opaque siblings remain isolated. */ }
+  }
+  if (attempts >= 10) clearInterval(timer);
+}, 50);
+</script>

@@ -1,5 +1,3 @@
-//! CLI grammar and context resolution.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,6 +15,7 @@ use agendar_core::runtime::Config;
 #[command(
     name = "agendar",
     version,
+    arg_required_else_help = true,
     about = "Project radar and one-question decision loop for coding agents."
 )]
 pub struct Cli {
@@ -47,16 +46,39 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize the Vault, index and local host identity.
+    /// Initialize the Vault, index and local host identity, and register
+    /// this agent's session. With a project (`--project <slug>` or a linked
+    /// repository) and no other flag, it registers a generic session for
+    /// the calling agent and prints `context_prefix`: prefix every later
+    /// command with it. The flags below register a harness session instead.
     Init {
+        /// The agent harness this session runs in (default: generic).
+        /// claude_code finds its own process; codex reads CODEX_THREAD_ID.
         #[arg(long, value_enum)]
         harness: Option<HarnessArg>,
+        /// The harness's own conversation/session id, so a resumed
+        /// conversation keeps its Agendar session (default: a new id).
         #[arg(long, value_name = "ID")]
         harness_session: Option<String>,
+        /// The running harness process the session lives as long as (not a
+        /// shell wrapper; default: the nearest agent harness or the caller).
         #[arg(long, value_name = "PID")]
         pid: Option<u32>,
+        /// The repository the session works in; with --project it is also
+        /// linked to that project (default for a plain init: the current
+        /// folder, not linked).
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
+        /// The Agendar session (same project) that started this one, so it
+        /// shows as that session's worker (default: AGENDAR_PARENT_SESSION).
+        #[arg(long, value_name = "ULID")]
+        parent: Option<String>,
+        /// The model this session runs on (default: AGENDAR_MODEL).
+        #[arg(long, value_name = "ID")]
+        model: Option<String>,
+        /// The reasoning effort it runs at (default: AGENDAR_EFFORT).
+        #[arg(long, value_name = "LEVEL")]
+        effort: Option<String>,
     },
     /// Project declarations.
     Project {
@@ -68,10 +90,27 @@ pub enum Command {
         #[command(subcommand)]
         action: FeatureCommand,
     },
+    /// List assigned resources, or submit a revisioned change via JSON or XML stdin.
+    Resource {
+        #[arg(long, conflicts_with = "xml")]
+        json: Option<String>,
+        #[arg(long)]
+        xml: bool,
+    },
     /// Work progress.
     Progress {
         #[command(subcommand)]
         action: ProgressCommand,
+    },
+    /// Report an authorized choice or confirm a decision command from inbox.
+    Point {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        attempt: String,
+        /// JSON file or - for stdin. kind is report or result.
+        #[arg(long)]
+        json: String,
     },
     /// One progress pulse (non-boundary pulses are rate limited).
     Pulse {
@@ -85,6 +124,24 @@ pub enum Command {
         boundary: bool,
         #[arg(long, value_name = "MIN..MAX")]
         eta: Option<String>,
+        /// Evidence: a check result, `label:pass|fail[:summary]` (repeatable).
+        #[arg(long = "evidence-check", value_name = "LABEL:PASS|FAIL[:SUMMARY]")]
+        evidence_checks: Vec<String>,
+        /// Evidence: a reference, `kind:value[:label]` with kind commit,
+        /// deploy, pr, url or artifact (repeatable).
+        #[arg(long = "evidence-ref", value_name = "KIND:VALUE[:LABEL]")]
+        evidence_refs: Vec<String>,
+        /// Evidence: a short text snippet, at most 12 lines (repeatable).
+        #[arg(long = "evidence-snippet", value_name = "TEXT")]
+        evidence_snippets: Vec<String>,
+        /// Evidence: a png, jpg or webp file, published to the Vault
+        /// (repeatable).
+        #[arg(long = "evidence-image", value_name = "FILE")]
+        evidence_images: Vec<String>,
+        /// Evidence: a JSON array of items (`-` reads stdin). At most three
+        /// items in all.
+        #[arg(long = "evidence-json", value_name = "FILE|-")]
+        evidence_json: Option<String>,
     },
     /// Ask a decision question and return immediately.
     Ask {
@@ -94,16 +151,16 @@ pub enum Command {
         /// A full card (see `agendar schema card`); or use the quick flags.
         #[arg(long, value_name = "FILE|-", conflicts_with = "question")]
         json: Option<String>,
-        /// Quick form: the question (≤80), with two to four --option.
+        /// Quick form: the question, with two to four --option.
         #[arg(long, value_name = "TEXT")]
         question: Option<String>,
-        /// Quick form: "Label: what happens if chosen" (label ≤40, rest ≤90).
+        /// Quick form: "Label: what happens if chosen".
         #[arg(long = "option", value_name = "TEXT")]
         options: Vec<String>,
         /// Quick form: the option you recommend (its number, from 1).
         #[arg(long, value_name = "N")]
         recommend: Option<usize>,
-        /// Quick form: why it is needed now (≤100).
+        /// Quick form: why it is needed now.
         #[arg(long, value_name = "TEXT")]
         why: Option<String>,
         /// Ask the owner to let you continue a step another agent holds
@@ -111,6 +168,11 @@ pub enum Command {
         /// then goes to `progress started --applies`.
         #[arg(long, value_name = "TEXT", conflicts_with_all = ["json", "question", "options"])]
         takeover: Option<String>,
+        /// Attach an image, GIF (recommended <=3 MiB / <=10s, max 10 MiB) or
+        /// short MP4 recording (recommended <=8 MiB / <=15s, max 25 MiB) to the
+        /// decision card (repeatable, at most 4).
+        #[arg(long = "media", value_name = "FILE")]
+        media: Vec<String>,
         /// `ask` reaches the human; `assume`/`auto` let their policy answer
         /// easy, local questions without them.
         #[arg(long, value_enum, default_value_t = ModeArg::Ask)]
@@ -144,6 +206,13 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         reason: String,
     },
+    /// The project mailbox: threads between the human and the project's
+    /// agents, opened by either side. `inbox` lists the ones waiting for an
+    /// agent; read one, ack it (👍), reply; `mail open` starts your own.
+    Mail {
+        #[command(subcommand)]
+        action: Box<MailCommand>,
+    },
     /// Publish a report: a short summary in the app, the full document (html,
     /// md or txt) in the Vault, opened in the human's browser.
     Report {
@@ -157,13 +226,20 @@ pub enum Command {
         /// The step it is about, when there is one.
         #[arg(long, value_name = "PATH")]
         node: Option<String>,
-        /// proposal: read before a choice (link it from the questions);
-        /// finding: an experiment, audit or investigation to know about.
-        #[arg(long, value_enum)]
+        /// Required. proposal: read before a choice (link it from the
+        /// questions); finding: an experiment, audit or investigation to
+        /// know about.
+        #[arg(long, value_enum, required = true)]
         kind: Option<ReportKindArg>,
         /// What it is about: arch, code or ux.
         #[arg(long, value_enum)]
         domain: Option<DomainArg>,
+        /// Media asset (png, jpg, webp, gif <=10 MiB, or mp4 <=25 MiB) bundled
+        /// with the report (repeatable, at most 12). Pass `FILE` or
+        /// `NAME=FILE`, then reference inline in Markdown via
+        /// `![caption](asset:<name>)`.
+        #[arg(long = "asset", value_name = "[NAME=]FILE")]
+        assets: Vec<String>,
     },
     /// Publish an attachment blob or deliver a feature's completed work.
     Blob {
@@ -234,7 +310,7 @@ pub enum Command {
     },
     /// Exact JSON shapes, enums, text limits and icon names for agent inputs.
     Schema {
-        #[arg(value_parser = ["card", "feature", "project", "eta"])]
+        #[arg(value_parser = ["card", "feature", "project", "eta", "delivery", "point", "resource"])]
         kind: Option<String>,
     },
     /// Embedded agent skill.
@@ -242,10 +318,28 @@ pub enum Command {
         #[command(subcommand)]
         action: SkillCommand,
     },
+    /// Cold wake: start an agent on this computer for a project with none
+    /// live. Opt-in per computer through the local `wake.json`; the Vault
+    /// only carries profile names, requests and outcomes.
+    Wake {
+        #[command(subcommand)]
+        action: WakeCommand,
+    },
+    /// Token usage read from this computer's agent logs: numbers only,
+    /// per linked project and unattributed.
+    Usage {
+        #[command(subcommand)]
+        action: UsageCommand,
+    },
     /// Run one host-local steward tick.
     Steward {
         #[arg(long)]
         once: bool,
+    },
+    /// Opt-in LAN/Tailscale mTLS fast-sync peer management (disabled by default).
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
     },
     /// Internal Claude Code hook protocol (stdin JSON, stdout JSON).
     Hook {
@@ -262,12 +356,26 @@ pub enum Command {
         #[arg(long, value_enum, default_value = "generic")]
         harness: HarnessArg,
     },
-    /// Connect the agent harness you run in to Agendar (hooks for Claude Code
-    /// and Codex, the MCP server for the others). Detects the harness when
-    /// --harness is omitted.
+    /// Plan or connect the agent harness you run in to Agendar (hooks for
+    /// Claude Code and Codex, the MCP server for the others): a dry-run plan
+    /// of the global config it would change unless --yes. Detects the
+    /// harness when --harness is omitted.
     Bind {
         #[arg(long, value_enum)]
         harness: Option<HarnessArg>,
+        /// Bind every harness found on this computer that is not bound yet.
+        #[arg(long, conflicts_with = "harness")]
+        all: bool,
+        /// Write the harness config (with consent); the default is a plan.
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Print the plan and write nothing (the default; kept for
+        /// compatibility).
+        #[arg(long)]
+        dry_run: bool,
+        /// With --all: also switch harnesses bound to another Agendar (backed up).
+        #[arg(long, requires = "all")]
+        replace: bool,
     },
     /// Remove Agendar's hooks or MCP entry from one harness.
     Unbind {
@@ -277,8 +385,10 @@ pub enum Command {
     /// How each agent harness on this machine is bound. Read-only.
     Bindings,
     /// Plan or add the `agendar` MCP server to a harness's MCP config
-    /// (pi, opencode, cursor, agy, gemini); dry-run unless --yes.
+    /// (pi, opencode, cursor, agy); dry-run unless --yes.
     InstallMcp {
+        /// pi, opencode, cursor or agy. claude_code and codex connect through
+        /// hooks (`install-hooks` or `bind`); dsh is configured by hand.
         #[arg(long, value_enum)]
         harness: HarnessArg,
         /// Write the config file; the default is a dry-run plan.
@@ -304,11 +414,25 @@ pub enum Command {
 impl Command {
     /// Whether `--cached` is meaningful for this command. Mutations always
     /// ingest and never claim cached freshness.
-    pub const fn is_read(&self) -> bool {
+    pub fn is_read(&self) -> bool {
+        if let Self::Mail { action } = self {
+            return matches!(
+                **action,
+                MailCommand::List { .. }
+                    | MailCommand::Read { .. }
+                    | MailCommand::Tags
+                    | MailCommand::Handoff {
+                        action: HandoffCommand::List { .. }
+                    }
+            );
+        }
         matches!(
             self,
             Self::Inbox { .. }
                 | Self::Wait { .. }
+                | Self::Wake {
+                    action: WakeCommand::Status | WakeCommand::Inspect
+                }
                 | Self::Rules
                 | Self::Board { .. }
                 | Self::Settle
@@ -320,11 +444,378 @@ impl Command {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum MailCommand {
+    /// Open threads, most recently active first (`--all`: resolved too).
+    /// Read-only, also for another project (`--from-project`) or every
+    /// project (`--all-projects`).
+    List {
+        #[arg(long)]
+        all: bool,
+        /// Only threads carrying this tag (repeatable: every one of them).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Only threads never tagged.
+        #[arg(long)]
+        untagged: bool,
+        /// Read another project's threads (read-only).
+        #[arg(
+            long = "from-project",
+            value_name = "SLUG",
+            conflicts_with = "all_projects"
+        )]
+        from_project: Option<String>,
+        /// Every unarchived project's threads, each naming its project
+        /// (read-only).
+        #[arg(long = "all-projects")]
+        all_projects: bool,
+    },
+    /// One thread in full, with the local file of every image and the
+    /// threads it links to. Read-only, also for another project's thread
+    /// (`--from-project`; reading it there marks nothing read).
+    Read {
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+        /// The thread's project when it is not yours (read-only).
+        #[arg(long = "from-project", value_name = "SLUG")]
+        from_project: Option<String>,
+    },
+    /// Hand work from one of your threads to a thread of another project
+    /// (or this one), acknowledge or complete a handoff sent to you, or list
+    /// handoffs. A handoff you start waits for the human's approval.
+    Handoff {
+        #[command(subcommand)]
+        action: HandoffCommand,
+    },
+    /// Tell the human you picked the thread up: a reaction on their latest
+    /// message (or --message).
+    Ack {
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+        #[arg(long, value_name = "ULID")]
+        message: Option<String>,
+        #[arg(long, value_name = "EMOJI", default_value = "👍")]
+        emoji: String,
+        #[command(flatten)]
+        tagging: TagFlags,
+    },
+    /// Open a thread of your own for non-blocking, async discussion with the
+    /// human: a plan or RFC draft, a research brief, a side finding, a
+    /// milestone walkthrough. It waits unread in Threads only: no `ask`, no
+    /// `ack`, no `settle` debt, never Needs you. A choice the human must make
+    /// goes on an `ask` card instead.
+    Open {
+        /// The thread's title (one line, at most 120 characters).
+        #[arg(long, value_name = "TEXT")]
+        subject: String,
+        /// The opening message (may be empty when a report, diff, image or
+        /// evidence carries it).
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        message: String,
+        /// The step this thread is about.
+        #[arg(long, value_name = "PATH")]
+        node: Option<String>,
+        #[command(flatten)]
+        content: MailContentFlags,
+        /// Tag the thread (repeatable, at least 1), intent first: 1 built-in
+        /// triage tag (feature, bug, question, polish, plan), plus optionally
+        /// 1-2 scope tags reusing the project's tags (`mail tags`).
+        #[arg(long = "tag", value_name = "TAG", required = true)]
+        tags: Vec<String>,
+        /// Allow a scope tag this project does not have yet (the triage tags
+        /// are built in).
+        #[arg(long)]
+        new_tag: bool,
+        /// Open it although the message reads like a choice without `--ask`,
+        /// although 3 agent-opened threads already wait unread, or with a
+        /// near-duplicate tag or one past the vocabulary cap.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reply in a thread; --resolve also resolves it.
+    Reply {
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        message: String,
+        #[command(flatten)]
+        content: MailContentFlags,
+        /// The message whose report annotations this reply answers (may be
+        /// omitted when the thread has one batch waiting).
+        #[arg(long = "annotation-to", value_name = "MSG_ID")]
+        annotation_to: Option<String>,
+        /// Annotation N is addressed, with an optional note (`1`, `1,3` or
+        /// `1=Split the tiers`; repeatable).
+        #[arg(long = "addressed", value_name = "N[=TEXT]")]
+        addressed: Vec<String>,
+        /// Annotation N is declined, with the reason (repeatable).
+        #[arg(long = "declined", value_name = "N=TEXT")]
+        declined: Vec<String>,
+        /// A question back about annotation N (repeatable).
+        #[arg(long = "question", value_name = "N=TEXT")]
+        questions: Vec<String>,
+        /// Annotation answers as JSON: `[{"n": 1, "state": "addressed",
+        /// "text": "…"}]` or `{"to": "MSG_ID", "items": [...]}` (`-` reads
+        /// stdin).
+        #[arg(long = "annotation-replies-json", value_name = "FILE|-")]
+        annotation_replies_json: Option<String>,
+        #[arg(long)]
+        resolve: bool,
+        /// Send even if the reply looks like a proposal or question without
+        /// `--ask` (proposals and choices belong on a decision card).
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        tagging: TagFlags,
+    },
+    /// Set one thread's tags (`--thread` with `--tag` or `--clear`), or many
+    /// from a JSON plan (`--batch`).
+    Tag {
+        #[arg(
+            long,
+            value_name = "ULID",
+            conflicts_with = "batch",
+            required_unless_present = "batch"
+        )]
+        thread: Option<String>,
+        /// A tag of the thread (repeatable, 1-4; the whole set replaces the
+        /// old one).
+        #[arg(long = "tag", value_name = "TAG", conflicts_with_all = ["clear", "batch"])]
+        tags: Vec<String>,
+        /// Remove every tag from the thread.
+        #[arg(long, conflicts_with = "batch")]
+        clear: bool,
+        /// A JSON array `[{"thread_id": "…", "tags": ["ui"]}, …]` (`-` reads
+        /// stdin).
+        #[arg(long, value_name = "FILE|-")]
+        batch: Option<String>,
+        /// Allow tags this project does not have yet.
+        #[arg(long)]
+        new: bool,
+        /// Keep a near-duplicate tag, or one past the vocabulary cap.
+        #[arg(long)]
+        force: bool,
+        /// Print what would be written, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// The project's tags by use, their aliases and how many open threads
+    /// are untagged. Read-only.
+    Tags,
+    /// Merge tags: every `--from` tag reads as `--to` from now on.
+    /// `--from X --to X` undoes X's own alias.
+    TagMerge {
+        /// A tag to fold in (repeatable, 1-8).
+        #[arg(long = "from", value_name = "TAG", required = true)]
+        from: Vec<String>,
+        #[arg(long, value_name = "TAG")]
+        to: String,
+    },
+    /// Resolve a thread.
+    Resolve {
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Reopen a resolved thread.
+    Reopen {
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+    },
+    /// Wait until a new unacknowledged human message arrives in Threads (on
+    /// `--thread` when named, else any open thread waiting for this session).
+    Wait {
+        #[arg(long, value_name = "ULID")]
+        thread: Option<String>,
+        #[arg(long, value_name = "DURATION", default_value = "30m")]
+        timeout: String,
+    },
+}
+
+/// What a thread message carries besides its text (`mail open`, `mail
+/// reply`): images and structured artifacts.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct MailContentFlags {
+    /// A png, jpg, webp or gif file (GIF recommended <=3 MiB / <=10s, max 10
+    /// MiB), published to the Vault (repeatable, at most 6).
+    #[arg(long = "image", value_name = "FILE")]
+    pub images: Vec<String>,
+    /// A short .mp4 screen recording (H.264/AAC; recommended <=8 MiB / <=15s,
+    /// max 25 MiB), published to the Vault (repeatable, at most 2).
+    #[arg(long = "video", value_name = "FILE")]
+    pub videos: Vec<String>,
+    /// Optional static poster image (.png/.jpg/.webp) for each `--video`,
+    /// matched by position (repeatable).
+    #[arg(long = "video-poster", value_name = "FILE")]
+    pub video_posters: Vec<String>,
+    /// Attach a published report by ULID, or a local .md/.html/.txt file
+    /// (repeatable; total artifacts at most 6).
+    #[arg(long = "report", value_name = "ID|FILE")]
+    pub reports: Vec<String>,
+    /// Attach any local file; preview supported documents inline (repeatable).
+    #[arg(long = "file", value_name = "FILE")]
+    pub files: Vec<String>,
+    /// Attach a one-click Needs-you decision card link by ask ULID
+    /// (repeatable; total artifacts at most 6).
+    #[arg(long = "ask", value_name = "ASK_ID")]
+    pub asks: Vec<String>,
+    /// Attach a unified diff from a file or `-` for stdin (repeatable).
+    #[arg(long = "diff", value_name = "FILE|-")]
+    pub diffs: Vec<String>,
+    /// Optional title for each `--diff`, matched by position (repeatable).
+    #[arg(long = "diff-title", value_name = "TEXT")]
+    pub diff_titles: Vec<String>,
+    /// Evidence: a check result, `label:pass|fail[:summary]` (repeatable).
+    #[arg(long = "evidence-check", value_name = "LABEL:PASS|FAIL[:SUMMARY]")]
+    pub evidence_checks: Vec<String>,
+    /// Evidence: a reference, `kind:value[:label]` with kind commit,
+    /// deploy, pr, url or artifact (repeatable).
+    #[arg(long = "evidence-ref", value_name = "KIND:VALUE[:LABEL]")]
+    pub evidence_refs: Vec<String>,
+    /// Evidence: a short text snippet, at most 12 lines (repeatable).
+    #[arg(long = "evidence-snippet", value_name = "TEXT")]
+    pub evidence_snippets: Vec<String>,
+    /// Evidence: a png, jpg or webp file, published to the Vault
+    /// (repeatable).
+    #[arg(long = "evidence-image", value_name = "FILE")]
+    pub evidence_images: Vec<String>,
+    /// Evidence: a JSON array of items (`-` reads stdin).
+    #[arg(long = "evidence-json", value_name = "FILE|-")]
+    pub evidence_json: Option<String>,
+    /// Link another thread, of this project or another one
+    /// (`<project>/<thread>` or `<thread>`; repeatable).
+    #[arg(long = "ref-thread", value_name = "PROJECT/THREAD|THREAD")]
+    pub ref_threads: Vec<String>,
+}
+
+impl MailContentFlags {
+    /// Whether a flag reads stdin (`--diff -` or `--evidence-json -`).
+    pub fn reads_stdin(&self) -> bool {
+        self.diffs.iter().any(|diff| diff == "-") || self.evidence_json.as_deref() == Some("-")
+    }
+}
+
+/// `agendar mail handoff`: controlled handoffs between threads.
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum HandoffCommand {
+    /// Hand work from your thread `--thread` to thread `--to-thread` of
+    /// `--to-project`: a message in your thread, read by the other
+    /// project's agents. Starting a chain waits for the human's approval;
+    /// answering a handoff (`--in-reply-to`, target defaults to its sender)
+    /// continues an approved chain within its hop budget.
+    Send {
+        /// Your thread the handoff is sent from.
+        #[arg(long, value_name = "ULID")]
+        thread: String,
+        #[arg(long = "to-project", value_name = "SLUG")]
+        to_project: Option<String>,
+        #[arg(long = "to-thread", value_name = "ULID")]
+        to_thread: Option<String>,
+        /// What you ask of the other thread.
+        #[arg(long, value_name = "TEXT")]
+        message: String,
+        /// The handoff sent to `--thread` that this one answers.
+        #[arg(long = "in-reply-to", value_name = "HANDOFF_ID")]
+        in_reply_to: Option<String>,
+        /// The chain's hop budget, 1-8 (default 4; a chain's first handoff
+        /// only).
+        #[arg(long = "max-hops", value_name = "N")]
+        max_hops: Option<u8>,
+        /// A session of the target project it is meant for.
+        #[arg(long = "target-session", value_name = "SESSION")]
+        target_session: Option<String>,
+        #[command(flatten)]
+        content: MailContentFlags,
+    },
+    /// Acknowledge a handoff sent to your project: it stops waking agents.
+    Ack {
+        #[arg(long, value_name = "HANDOFF_ID")]
+        handoff: String,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Mark a handoff sent to your project done without handing back.
+    Complete {
+        #[arg(long, value_name = "HANDOFF_ID")]
+        handoff: String,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// The project's handoffs, sent here (`incoming`) and from here
+    /// (`outgoing`); of one thread with `--thread`. Read-only.
+    List {
+        #[arg(long, value_name = "ULID")]
+        thread: Option<String>,
+    },
+}
+
+/// Tags set on a thread in the same command (`mail ack`, `mail reply`).
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct TagFlags {
+    /// Tag the thread (repeatable), intent first: 1 built-in triage tag
+    /// (feature, bug, question, polish, plan), plus optionally 1-2 scope tags
+    /// reusing the project's tags from `mail read` / `mail tags`.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Allow a scope tag this project does not have yet (the triage tags
+    /// are built in).
+    #[arg(long, requires = "tags")]
+    pub new_tag: bool,
+    /// Keep a near-duplicate tag, or one past the vocabulary cap.
+    #[arg(long, requires = "tags")]
+    pub force_tag: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WakeCommand {
+    /// This computer's wake configuration, armed projects and running
+    /// children, and the project's armed computers and wakes. Read-only.
+    Status,
+    /// Run the wake runner once: advertise readiness, answer requests, wake
+    /// opted-in projects whose Threads wait.
+    Tick,
+    /// Keep running the wake runner on Vault changes and every --interval,
+    /// until interrupted (for a headless computer's login job).
+    Watch {
+        #[arg(long, value_name = "DURATION", default_value = "5s")]
+        interval: String,
+    },
+    /// What waits for an agent of the project (Threads, answers, send-backs)
+    /// and this computer's sessions that could take it, with how to reach or
+    /// resume each: the map a wake dispatcher reads. Read-only.
+    Inspect,
+    /// Ask an armed computer to start an agent for the project.
+    Request {
+        /// The Thread the agent should pick up.
+        #[arg(long, value_name = "ULID")]
+        thread: Option<String>,
+        /// The computer (host id) that should start it; default: the
+        /// project's primary armed computer.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// The wake profile id to start.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+    },
+    /// Print a safe, disabled sample `wake.json`; --yes writes it when none
+    /// exists.
+    InitSample {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ProjectCommand {
-    /// Declare or patch the project.
+    /// Declare or patch the project: `--json`, direct flags, or both (flags
+    /// override matching keys of the JSON).
     Declare {
         #[arg(long, value_name = "FILE|-")]
-        json: String,
+        json: Option<String>,
+        #[command(flatten)]
+        fields: ProjectFields,
     },
     /// Link a repository to a project in this host's local config.
     Link {
@@ -333,43 +824,160 @@ pub enum ProjectCommand {
     },
 }
 
+/// Direct flags of `project declare`, merged over its `--json` input.
+#[derive(Debug, Default, clap::Args)]
+pub struct ProjectFields {
+    /// Project title (first declaration only).
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+    /// One-line brief.
+    #[arg(long, value_name = "TEXT")]
+    pub brief: Option<String>,
+    /// The goal the project serves.
+    #[arg(long, value_name = "TEXT")]
+    pub goal: Option<String>,
+    /// Project glyph (see `agendar schema project`).
+    #[arg(long, value_name = "NAME")]
+    pub glyph: Option<String>,
+    /// Square project icon: a png, jpg, webp or svg file.
+    #[arg(long, value_name = "FILE")]
+    pub icon: Option<String>,
+    /// Archive (true) or unarchive (false) the project.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub archived: Option<bool>,
+}
+
+impl ProjectFields {
+    /// The flags given, as JSON keys of a project declaration.
+    pub fn to_patch(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut patch = serde_json::Map::new();
+        for (key, value) in [
+            ("title", &self.title),
+            ("brief", &self.brief),
+            ("goal", &self.goal),
+            ("glyph", &self.glyph),
+            ("icon", &self.icon),
+        ] {
+            if let Some(value) = value {
+                patch.insert(key.to_owned(), serde_json::Value::from(value.as_str()));
+            }
+        }
+        if let Some(archived) = self.archived {
+            patch.insert("archived".to_owned(), serde_json::Value::Bool(archived));
+        }
+        patch
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum FeatureCommand {
-    /// Declare or patch a feature.
+    /// Declare or patch a feature: `--json`, direct flags, or both (flags
+    /// override matching keys of the JSON).
     Declare {
         #[arg(long, value_name = "PATH")]
         node: String,
         #[arg(long, value_name = "FILE|-")]
-        json: String,
+        json: Option<String>,
+        #[command(flatten)]
+        fields: FeatureFields,
     },
+}
+
+/// Direct flags of `feature declare`, merged over its `--json` input.
+#[derive(Debug, Default, clap::Args)]
+pub struct FeatureFields {
+    /// Feature title.
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+    /// Declare this step as a long-running standing `watch` task (no finish ETA).
+    #[arg(long)]
+    pub watch: bool,
+    /// One-line trigger condition a standing `watch` task waits for.
+    #[arg(long = "watch-for", value_name = "TEXT")]
+    pub watch_for: Option<String>,
+    /// Optional check-in cadence for a standing `watch` task (e.g. `30m`, `2h`);
+    /// silence past `2x` this interval alerts.
+    #[arg(long, value_name = "DURATION")]
+    pub heartbeat: Option<String>,
+    /// Milestone name.
+    #[arg(long, value_name = "TEXT")]
+    pub milestone: Option<String>,
+    /// Slice name.
+    #[arg(long, value_name = "TEXT")]
+    pub slice: Option<String>,
+    /// Demo kind (`screenshot`, `cli_transcript`, `preview_url`, `recording`, `diff`).
+    #[arg(long = "demo-kind", value_name = "KIND")]
+    pub demo_kind: Option<String>,
+}
+
+impl FeatureFields {
+    /// The flags given, as JSON keys of a feature declaration.
+    pub fn to_patch(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let mut patch = serde_json::Map::new();
+        for (key, value) in [
+            ("title", &self.title),
+            ("watch_for", &self.watch_for),
+            ("milestone", &self.milestone),
+            ("slice", &self.slice),
+            ("demo_kind", &self.demo_kind),
+        ] {
+            if let Some(value) = value {
+                patch.insert(key.to_owned(), serde_json::Value::from(value.as_str()));
+            }
+        }
+        if self.watch {
+            patch.insert("kind".to_owned(), serde_json::Value::from("watch"));
+        }
+        if let Some(heartbeat) = &self.heartbeat {
+            let duration = parse_duration(heartbeat).map_err(|_| {
+                AgendarError::validation_at(
+                    "/heartbeat",
+                    "invalid_duration",
+                    format!("`{heartbeat}` is not a valid heartbeat duration (e.g. 30m, 2h)."),
+                )
+            })?;
+            let secs = u32::try_from(duration.as_secs()).map_err(|_| {
+                AgendarError::validation_at(
+                    "/heartbeat",
+                    "heartbeat_range",
+                    "heartbeat duration is out of range.",
+                )
+            })?;
+            patch.insert("heartbeat_s".to_owned(), serde_json::Value::from(secs));
+        }
+        Ok(patch)
+    }
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ProgressCommand {
-    /// Start an attempt with an ETA: a planned step, your own, or a free
-    /// (abandoned) one. A step another agent still holds needs the owner's
-    /// answer first: `ask --node <step> --takeover`, then `--applies`.
+    /// Start an attempt (with an ETA for bounded tasks; omit `--eta` for
+    /// standing `watch` tasks): a planned step, your own, or a free (abandoned)
+    /// one. A step another agent still holds needs the owner's answer first:
+    /// `ask --node <step> --takeover`, then `--applies`.
     Started {
         #[arg(long, value_name = "PATH")]
         node: String,
         #[arg(long, value_name = "MIN..MAX")]
-        eta: String,
+        eta: Option<String>,
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
         /// An answer this work applies (repeatable); no ack needed first.
         #[arg(long, value_name = "ANSWER_ID")]
         applies: Vec<String>,
     },
-    /// Mark the current attempt done.
+    /// Mark the current attempt done, or reconcile an abandoned (free) step
+    /// whose work is already merged (omit --attempt and pass --note with proof).
     Done {
         #[arg(long, value_name = "PATH")]
         node: String,
         #[arg(long, value_name = "ULID")]
-        attempt: String,
+        attempt: Option<String>,
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
     },
-    /// Drop the current attempt, or a step nobody started (omit --attempt).
+    /// Drop the current attempt, an unstarted step, or an abandoned (free)
+    /// step that was superseded (omit --attempt and pass --note).
     Dropped {
         #[arg(long, value_name = "PATH")]
         node: String,
@@ -407,6 +1015,16 @@ pub enum IndexCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum UsageCommand {
+    /// Read the logs now and print the host total, every project, the
+    /// unattributed rest and whether they add up (JSON, numbers only).
+    Audit {
+        #[arg(long, default_value = "24h", value_parser = ["24h", "7d", "30d"])]
+        window: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum StateCommand {
     /// Emit canonical State at one evaluation time (raw JSON, no envelope).
     Export {
@@ -416,11 +1034,81 @@ pub enum StateCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum PeerCommand {
+    /// Start a 60s one-time pairing invitation and wait for one peer to join.
+    Invite {
+        /// Human label advertised to the joining peer.
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional host/IP override embedded in the pairing URI.
+        #[arg(long)]
+        addr: Option<String>,
+        /// Invitation TTL in seconds (default 60).
+        #[arg(long, default_value_t = 60)]
+        ttl: u64,
+    },
+    /// Join an active pairing invitation (`agendar-pair://v1/...`).
+    Join {
+        /// Pairing URI emitted by `agendar peer invite`.
+        uri: String,
+        /// Human label advertised to the inviting peer.
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional static/Tailscale address (`host:port`) for direct reconnection.
+        #[arg(long = "static-addr")]
+        static_addr: Option<String>,
+    },
+    /// List pinned peers from `<data_dir>/peers.json`.
+    List,
+    /// Remove a pinned peer by `peer_id` or `label`.
+    Remove {
+        /// Peer ID or label to remove.
+        peer: String,
+    },
+    /// Enable opt-in peer fast-sync (creates `<data_dir>/peer-cache/<vault_id>`).
+    Enable {
+        /// Optional fixed TCP listen port (default 0 = ephemeral; set only for static/Tailscale peering).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Disable peer fast-sync (zero listening sockets, zero mDNS).
+    Disable,
+    /// Show peer fast-sync configuration, local peer ID, and paired peers count.
+    Status,
+    /// Run the peer fast-sync daemon in the foreground until interrupted.
+    Serve {
+        /// Override TCP listen port (default from config; 0 = ephemeral).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable LAN mDNS discovery (use static addresses / inbound only).
+        #[arg(long)]
+        no_mdns: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum SkillCommand {
     /// Print the exact embedded skill bytes.
     Print,
     /// Report the embedded skill version and digest.
     Info,
+    /// Write the skill to the local data directory and link it into each
+    /// agent's skills directory (a plan unless --yes).
+    Install {
+        /// Write and link; the default is a plan.
+        #[arg(long)]
+        yes: bool,
+        /// Move another `agendar` skill install aside (backed up) and link ours.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// The local copy against the embedded skill, and each agent's link.
+    Status,
+    /// Remove our links; --all also removes the local copy.
+    Uninstall {
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -434,7 +1122,47 @@ pub enum HookCommand {
     /// question open, wait for its answer and wake the session with it.
     Rewake,
     /// Observe-only: record whether this agent works or waits; prints nothing.
-    Observe,
+    /// Reads a Claude-style hook event (`hook_event_name`, `session_id`,
+    /// `cwd`) on stdin unless `--state` names the state.
+    Observe {
+        /// The harness that runs the window (overrides `hook --harness`).
+        #[arg(long, value_enum)]
+        harness: Option<HarnessArg>,
+        /// Report this state instead of reading a hook event on stdin.
+        #[arg(long, value_enum)]
+        state: Option<ObservedStateArg>,
+        /// The window's own id (default: the hook input's `session_id`, else
+        /// `HC_TERMINAL_ID`, else the parent process).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// The window's folder (default: the hook input's `cwd`, else the
+        /// current folder).
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<PathBuf>,
+        /// A short tag shown with the window (default: `HC_TERMINAL_ID`).
+        #[arg(long, value_name = "TAG")]
+        context: Option<String>,
+        /// The process that observes the window for its lifetime (the MCP
+        /// server).
+        #[arg(long, value_name = "PID", hide = true)]
+        owner_pid: Option<u32>,
+        /// With `--state ended` and `--session`: also end that session, unless
+        /// another running window serves it (the MCP server closing).
+        #[arg(long, hide = true)]
+        end_session: bool,
+    },
+    /// Observe-only OSC 7501 program status (`ESC ] 7501 ; state=... ST`):
+    /// one report (`--payload`, `--state`) or terminal output on stdin
+    /// (`--stream`).
+    Osc7501(crate::osc7501::Osc7501Args),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ObservedStateArg {
+    Working,
+    Waiting,
+    Permission,
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -519,6 +1247,83 @@ impl From<DomainArg> for Domain {
     }
 }
 
+/// The command grammar with every text limit in `--help` taken from the
+/// validator's own constants (`agendar schema` and the MCP tool schemas
+/// print the same numbers), so the three never disagree.
+pub fn command() -> clap::Command {
+    use agendar_core::model::validate::{grace, limits};
+    let aim = |soft: usize| format!("aim for ≤{soft} characters; up to {} accepted", grace(soft));
+    let help = |text: &str, soft: usize| format!("{text} ({}).", aim(soft));
+    let note = |command: clap::Command| {
+        command.mut_arg("note", |arg| arg.help(help("A short note", limits::NOTE)))
+    };
+    <Cli as clap::CommandFactory>::command()
+        .mut_subcommand("ask", |ask| {
+            ask.mut_arg("question", |arg| {
+                arg.help(help(
+                    "Quick form: the question, with two to four --option",
+                    limits::CARD_QUESTION,
+                ))
+            })
+            .mut_arg("options", |arg| {
+                arg.help(format!(
+                    "Quick form: \"Label: what happens if chosen\" (label ≤{}, the rest ≤{}).",
+                    limits::OPTION_LABEL,
+                    limits::OPTION_CONSEQUENCE
+                ))
+            })
+            .mut_arg("why", |arg| {
+                arg.help(help(
+                    "Quick form: why it is needed now",
+                    limits::CARD_WHY_NOW,
+                ))
+            })
+        })
+        .mut_subcommand("pulse", |pulse| {
+            pulse.mut_arg("message", |arg| {
+                arg.help(help("What changed", limits::PULSE_MESSAGE))
+            })
+        })
+        .mut_subcommand("report", |report| {
+            report
+                .mut_arg("title", |arg| {
+                    arg.help(help("The report's title", limits::REPORT_TITLE))
+                })
+                .mut_arg("summary", |arg| {
+                    arg.help(help("The summary the app shows", limits::REPORT_SUMMARY))
+                })
+        })
+        .mut_subcommand("project", |project| {
+            project.mut_subcommand("declare", |declare| {
+                declare
+                    .mut_arg("title", |arg| {
+                        arg.help(help(
+                            "Project title (first declaration only)",
+                            limits::PROJECT_TITLE,
+                        ))
+                    })
+                    .mut_arg("brief", |arg| {
+                        arg.help(help("One-line brief", limits::PROJECT_BRIEF))
+                    })
+                    .mut_arg("goal", |arg| {
+                        arg.help(help("The goal the project serves", limits::PROJECT_GOAL))
+                    })
+            })
+        })
+        .mut_subcommand("progress", |progress| {
+            progress
+                .mut_subcommand("started", note)
+                .mut_subcommand("done", note)
+                .mut_subcommand("dropped", note)
+        })
+}
+
+/// Parse the process arguments with [`command`].
+pub fn parse() -> std::result::Result<Cli, clap::Error> {
+    let matches = command().try_get_matches()?;
+    <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+}
+
 /// Resolved invocation context.
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -600,10 +1405,6 @@ pub fn resolve(cli: &Cli) -> Result<Context> {
                 agendar_core::service::cli_token()
             ))
     })?;
-    // Resolution order: explicit flag, environment override, then the longest
-    // linked repository prefix containing the session's working directory. A
-    // selected project is never inferred from a global config value: the repo
-    // link is the durable mapping a hook and a terminal share.
     let (project, project_explicit) = match &cli.project {
         Some(value) => (Some(ProjectSlug::parse(value)?), true),
         None => match std::env::var("AGENDAR_PROJECT") {

@@ -6,7 +6,6 @@ interface FactsProps {
   facts: Fact[];
 }
 
-/** "Already checked": quiet inline facts; Seen is an eye, Agent says is a message. */
 export function Facts({ facts }: FactsProps) {
   if (!facts.length) return null;
   return (

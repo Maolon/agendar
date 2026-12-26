@@ -12,10 +12,13 @@
     "build": "pnpm typecheck && vite build",
     "tauri": "tauri",
     "bundle:cli": "node scripts/bundle-cli.mjs",
-    "check:tauri": "node scripts/check-build.mjs"
+    "check:tauri": "node scripts/check-build.mjs",
+    "plugin:gate": "node plugin-kit/ship-gate.mjs",
+    "plugin:check": "node plugin-kit/run.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",
+    "beautiful-mermaid": "1.1.3",
     "lucide-react": "1.68.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"

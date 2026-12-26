@@ -1,150 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
+import { MOTION_DURATIONS, MOTION_EASING, runCompositorAnimation, useMotionEnabled } from "../motion";
+import type { Viewport } from "../hooks/useViewport";
 import { regionFrom } from "../state/comments";
-import {
-  actualView,
-  clampPan,
-  fitView,
-  focusArea,
-  isFit,
-  panBy,
-  revealArea,
-  toggleZoomAt,
-  wheelFactor,
-  zoomAt,
-  zoomStep,
-  ZOOM_STEP,
-  type Area,
-  type Point,
-  type Size,
-  type View,
-} from "../state/viewport";
+import { wheelFactor, type Point } from "../state/viewport";
+import type { SwipeNav } from "../state/swipeNav";
 import { areaStyle, type Region } from "./MarkStage";
 
+export type ImageFrame = { id: number; src: string; percent: number | null };
 export type Tool = "mark" | "hand";
+export { useViewport, type Viewport } from "../hooks/useViewport";
 
-/** Zoom and pan state of the viewer's image, and the commands that change it. */
-export interface Viewport {
-  /** Callback ref for the stage element. */
-  stageRef: (element: HTMLDivElement | null) => void;
-  stage: () => HTMLDivElement | null;
-  /** Null until both the image and the stage have a size. */
-  view: View | null;
-  /** The image's own size, once loaded. */
-  size: Size | null;
-  /** The view changes by a discrete step: animate it. */
-  animate: boolean;
-  /** Zoom in percent, or null before the image is measured. */
-  percent: number | null;
-  fitted: boolean;
-  onImageLoad: (image: HTMLImageElement) => void;
-  zoomIn: () => void;
-  zoomOut: () => void;
-  actual: () => void;
-  fit: () => void;
-  /** Zoom by a factor keeping the stage point fixed (pinch, Ctrl/⌘ + wheel). */
-  zoomBy: (factor: number, point: Point) => void;
-  /** Double-click: 2× at the point, or back to Fit. */
-  toggleAt: (point: Point) => void;
-  panBy: (dx: number, dy: number) => void;
-  reveal: (area: Area) => void;
-  /** Open on an area: centred and zoomed in on it. */
-  focus: (area: Area) => void;
-  /** A new image: forget the size and go back to Fit. */
-  reset: () => void;
+export function ZoomPercent({ viewport, fallback }: { viewport: Viewport; fallback: number | null }) {
+  const percent = useSyncExternalStore(viewport.subscribe, viewport.livePercent) ?? fallback;
+  return <>{percent === null ? "–" : `${percent}%`}</>;
 }
 
-export function useViewport(): Viewport {
-  const element = useRef<HTMLDivElement | null>(null);
-  const observer = useRef<ResizeObserver | null>(null);
-  const [image, setImage] = useState<Size | null>(null);
-  const [stage, setStage] = useState<Size | null>(null);
-  // Null means Fit, recomputed when the window changes size.
-  const [manual, setManual] = useState<View | null>(null);
-  const [animate, setAnimate] = useState(false);
-
-  const measure = useCallback(() => {
-    const box = element.current?.getBoundingClientRect();
-    if (!box) return;
-    setStage((last) => (last && last.w === box.width && last.h === box.height ? last : { w: box.width, h: box.height }));
-  }, []);
-
-  const stageRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      observer.current?.disconnect();
-      observer.current = null;
-      element.current = node;
-      if (!node) return;
-      measure();
-      if (typeof ResizeObserver !== "undefined") {
-        observer.current = new ResizeObserver(measure);
-        observer.current.observe(node);
-      }
-    },
-    [measure],
-  );
-
-  useEffect(() => {
-    window.addEventListener("resize", measure);
-    return () => {
-      window.removeEventListener("resize", measure);
-      observer.current?.disconnect();
-    };
-  }, [measure]);
-
-  const ready = image && stage && image.w > 0 && image.h > 0 && stage.w > 0 && stage.h > 0 ? { image, stage } : null;
-  const view = ready ? (manual ? clampPan(manual, ready.image, ready.stage) : fitView(ready.image, ready.stage)) : null;
-
-  // Latest values for the commands, which stay stable for listeners.
-  const latest = useRef({ ready, view });
-  latest.current = { ready, view };
-
-  const change = useCallback((next: (view: View, image: Size, stage: Size) => View, smooth: boolean) => {
-    const { ready: now, view: current } = latest.current;
-    if (!now || !current) return;
-    const result = next(current, now.image, now.stage);
-    latest.current = { ready: now, view: result };
-    setAnimate(smooth);
-    // At the fit scale the view is the fit view: keep following the window.
-    setManual(isFit(result, now.image, now.stage) ? null : result);
-  }, []);
-
-  return {
-    stageRef,
-    stage: () => element.current,
-    view,
-    size: ready ? ready.image : null,
-    animate,
-    percent: view ? Math.round(view.scale * 100) : null,
-    fitted: ready && view ? manual === null || isFit(view, ready.image, ready.stage) : true,
-    onImageLoad: (img) => {
-      setImage({ w: img.naturalWidth, h: img.naturalHeight });
-      measure();
-    },
-    zoomIn: () => change((v, i, s) => zoomStep(v, ZOOM_STEP, i, s), true),
-    zoomOut: () => change((v, i, s) => zoomStep(v, 1 / ZOOM_STEP, i, s), true),
-    actual: () => change((v, i, s) => actualView(v, i, s), true),
-    fit: () => {
-      setAnimate(true);
-      setManual(null);
-    },
-    zoomBy: (factor, point) => change((v, i, s) => zoomAt(v, v.scale * factor, point, i, s), false),
-    toggleAt: (point) => change((v, i, s) => toggleZoomAt(v, point, i, s), true),
-    panBy: (dx, dy) => change((v, i, s) => panBy(v, dx, dy, i, s), false),
-    reveal: (area) => change((v, i, s) => revealArea(v, area, i, s), true),
-    focus: (area) => change((_, i, s) => focusArea(area, i, s), false),
-    reset: () => {
-      setImage(null);
-      setManual(null);
-      setAnimate(false);
-    },
-  };
-}
-
-/** A drag shorter than this many pixels is a click. */
 const DRAG_PX = 4;
 const LINE_PX = 16;
 
-/** A pointer position as fractions (0..1) of the element's box. */
 function fraction(event: { clientX: number; clientY: number }, element: HTMLElement): Point {
   const box = element.getBoundingClientRect();
   return {
@@ -166,17 +39,13 @@ interface Gesture {
   pan: boolean;
 }
 
-/** Safari's trackpad pinch (not in the DOM typings). */
 type PinchEvent = Event & { scale: number; clientX: number; clientY: number };
 
-/**
- * The viewer's image on a stage that zooms and pans: Hand (or Space, or the
- * middle button) drags to pan, Mark drags a region, a double-click zooms at
- * the point, pinch and Ctrl/⌘ + wheel zoom at the pointer, a plain wheel pans.
- * Regions are fractions of the rendered image box, so any zoom gives the same
- * per-mille anchor.
- */
 export function ImageViewport({
+  frame,
+  previous,
+  clearPrevious,
+  failed,
   src,
   title,
   note,
@@ -184,33 +53,50 @@ export function ImageViewport({
   tool,
   onDraw,
   onTap,
+  onLoad,
+  onError,
   swallowClick,
+  onSwipe,
+  swipeNav,
   children,
 }: {
+  frame: number;
+  previous: ImageFrame | null;
+  clearPrevious: (value: null) => void;
+  failed: boolean;
   src: string;
   title: string;
-  /** Shown instead of the image while it loads or when it cannot be read. */
   note?: ReactNode;
   viewport: Viewport;
   tool: Tool;
-  /** A region drawn with Mark. */
   onDraw?: (region: Region) => void;
-  /** A click that did not drag, as fractions of the image. */
   onTap?: (point: Point) => void;
-  /** Set after a drag so the click that ends it does not dismiss. */
+  onLoad?: () => void;
+  onError?: () => void;
   swallowClick: MutableRefObject<boolean>;
-  /** Pins, boxes and popovers laid over the image. */
+  onSwipe?: ((step: 1 | -1) => void) | undefined;
+  swipeNav?: SwipeNav | undefined;
   children?: ReactNode;
 }) {
   const image = useRef<HTMLImageElement | null>(null);
+  const outgoing = useRef<HTMLImageElement | null>(null);
+  const motion = useMotionEnabled();
   const gesture = useRef<Gesture | null>(null);
   const [drawing, setDrawing] = useState<Region | null>(null);
   const [panning, setPanning] = useState(false);
   const pinch = useRef<number | null>(null);
   const live = useRef(viewport);
   live.current = viewport;
+  const swipe = useRef({ onSwipe, swipeNav });
+  swipe.current = { onSwipe, swipeNav };
 
-  // Wheel and pinch need non-passive listeners to keep the page from zooming.
+  useLayoutEffect(() => {
+    gesture.current = null;
+    pinch.current = null;
+    setDrawing(null);
+    setPanning(false);
+  }, [frame]);
+
   useEffect(() => {
     const stage = live.current.stage();
     if (!stage) return;
@@ -218,10 +104,15 @@ export function ImageViewport({
       event.preventDefault();
       const unit = event.deltaMode === 1 ? LINE_PX : event.deltaMode === 2 ? stage.clientHeight : 1;
       if (event.ctrlKey || event.metaKey) {
-        // Safari pinches through gesture events; ignore its wheel echo.
         if (pinch.current !== null) return;
         live.current.zoomBy(wheelFactor(event.deltaY * unit), stagePoint(event, stage));
         return;
+      }
+      const { onSwipe: step, swipeNav: nav } = swipe.current;
+      if (step && nav && live.current.isFitted() && !gesture.current) {
+        const result = nav.feed(event);
+        if (result.step) step(result.step);
+        if (result.consumed) return;
       }
       let dx = event.deltaX * unit;
       let dy = event.deltaY * unit;
@@ -304,17 +195,39 @@ export function ImageViewport({
     onDraw?.(regionFrom(current.start, fraction(event, image.current)));
   }
 
-  const view = viewport.view;
-  const canvas: CSSProperties | undefined =
-    view && viewport.size
-      ? {
-          width: `${viewport.size.w * view.scale}px`,
-          height: `${viewport.size.h * view.scale}px`,
-          // Offsets, not a transform: a docked comment box stays fixed to the window.
-          left: `${view.x}px`,
-          top: `${view.y}px`,
-        }
-      : undefined;
+  const ready = viewport.view !== null && viewport.size !== null;
+  const canvas = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    viewport.parts({ canvas: canvas.current, image: image.current });
+    viewport.paint();
+  });
+  useLayoutEffect(() => {
+    if (!previous) return;
+    if (failed) {
+      clearPrevious(null);
+      return;
+    }
+    if (!ready || !image.current || !outgoing.current) return;
+    if (!motion) {
+      clearPrevious(null);
+      return;
+    }
+    const timing = { duration: MOTION_DURATIONS.control };
+    const enter = runCompositorAnimation(image.current, [{ opacity: 0 }, { opacity: 1 }],
+      { ...timing, easing: MOTION_EASING.out });
+    const exit = runCompositorAnimation(outgoing.current, [{ opacity: 1 }, { opacity: 0 }],
+      { ...timing, easing: MOTION_EASING.in, fill: "both" });
+    let live = true;
+    void Promise.all([enter.finished, exit.finished]).then(() => {
+      if (live) clearPrevious(null);
+    });
+    return () => {
+      live = false;
+      enter.cancel();
+      exit.cancel();
+    };
+  }, [frame, previous, ready, failed, motion, clearPrevious]);
+
   return (
     <div
       className="mv-stage mv-port"
@@ -322,7 +235,6 @@ export function ImageViewport({
       tabIndex={0}
       aria-label={title}
       data-tool={panning ? "panning" : tool}
-      data-fit={viewport.fitted ? "true" : "false"}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -336,24 +248,41 @@ export function ImageViewport({
         if (stage) viewport.toggleAt(stagePoint(event, stage));
       }}
     >
-      {note ?? (
-      <div
-        className="mv-canvas"
-        data-ready={canvas ? "true" : "false"}
-        data-animate={viewport.animate ? "true" : "false"}
-        style={canvas}
-      >
+      {previous && !failed ? (
         <img
+          key={previous.id}
+          ref={outgoing}
+          className="mv-image mv-outgoing"
+          src={previous.src}
+          alt=""
+          aria-hidden="true"
+          data-ready="true"
+          draggable={false}
+        />
+      ) : null}
+      {note && (!previous || failed) ? note : null}
+      {!note ? (
+        <img
+          key={frame}
           ref={image}
+          className="mv-image"
           src={src}
           alt={title}
           draggable={false}
-          onLoad={(event) => viewport.onImageLoad(event.currentTarget)}
+          data-ready={ready ? "true" : "false"}
+          onLoad={(event) => {
+            viewport.onImageLoad(event.currentTarget);
+            onLoad?.();
+          }}
+          onError={onError}
         />
-        {children}
-        {drawing ? <span className="cm-area drawing" style={areaStyle(drawing)} /> : null}
-      </div>
-      )}
+      ) : null}
+      {!note ? (
+        <div key={`marks-${frame}`} className="mv-canvas" ref={canvas} data-ready={ready ? "true" : "false"}>
+          {children}
+          {drawing ? <span className="cm-area drawing" style={areaStyle(drawing)} /> : null}
+        </div>
+      ) : null}
     </div>
   );
 }

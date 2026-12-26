@@ -1,12 +1,3 @@
-//! One command, one append to the writer file.
-//!
-//! A command that writes several events hands them to the writer as one
-//! buffer of whole lines, so the segment grows once. The tests count the write
-//! calls (not the lines), compare the bytes with what one append per event
-//! writes, and cut a batch in the middle to show what a reader and the next
-//! append make of it. The reader of the last test is another OS process: this
-//! same test binary in reader mode (see `reader_process`).
-
 mod support;
 
 use std::fs;
@@ -109,11 +100,11 @@ fn pulse(message: &str, cites: Option<&EventId>) -> EventDraft {
             message: message.to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     }
 }
 
-/// An event line of about 11 KiB.
 fn big(index: usize) -> EventDraft {
     let depends_on: Vec<String> = (0..64)
         .map(|n| {
@@ -143,7 +134,6 @@ fn big(index: usize) -> EventDraft {
     }
 }
 
-/// The three events of one imagined command: the second cites the first.
 fn append_batch(scratch: &Scratch, ids: &mut FixedIds) -> agendar_core::Result<Vec<AppendResult>> {
     append_events_reserved(
         &scratch.vault,
@@ -195,14 +185,12 @@ fn events_of(bytes: &[u8]) -> Vec<Event> {
         .collect()
 }
 
-/// The write calls `run` makes on this thread.
 fn writes<T>(run: impl FnOnce() -> T) -> (T, u64) {
     let before = segment_write_calls();
     let value = run();
     (value, segment_write_calls() - before)
 }
 
-/// What one append per event writes: the bytes the batch must equal.
 fn old_path_bytes() -> Vec<u8> {
     let scratch = scratch();
     let mut ids = FixedIds(100);
@@ -250,7 +238,6 @@ fn a_batch_is_one_write_call_and_the_bytes_of_one_append_per_event() {
         assert_eq!(result.byte_end, end, "each event ends at its own line");
     }
 
-    // The next append continues the stream in the same file.
     let (next, calls) = writes(|| append_one(&scratch, &mut FixedIds(200), pulse("after", None)));
     assert_eq!(calls, 1);
     assert_eq!(next.event.seq, 4);
@@ -261,8 +248,6 @@ fn a_batch_is_one_write_call_and_the_bytes_of_one_append_per_event() {
     );
 }
 
-/// The state a process leaves when it dies inside the batch's write call: the
-/// pending record and its bytes are durable, the segment holds `cut` bytes.
 fn torn_batch(batch: &[u8], cut: usize) -> Scratch {
     let scratch = scratch();
     scratch
@@ -294,7 +279,6 @@ fn torn_batch(batch: &[u8], cut: usize) -> Scratch {
     scratch
 }
 
-/// A cut inside the second line: one whole line, then half a line.
 fn middle_of_second_line(batch: &[u8]) -> (usize, usize) {
     let first = batch.iter().position(|byte| *byte == b'\n').expect("LF") + 1;
     (first, first + 40)
@@ -448,7 +432,6 @@ fn a_pending_record_never_exceeds_one_line_so_a_larger_batch_takes_more_writes()
     });
     let bytes = fs::read(segment(&scratch, 1)).expect("segment");
     assert!(bytes.len() > MAX_LINE_BYTES);
-    // Greedy: a write takes whole lines while they fit one line's limit.
     let (mut expected, mut filled) = (1_u64, 0_usize);
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         if filled > 0 && filled + line.len() > MAX_LINE_BYTES {
@@ -467,8 +450,6 @@ fn a_pending_record_never_exceeds_one_line_so_a_larger_batch_takes_more_writes()
     }
 }
 
-// --- the commands that write more than one event ---------------------------
-
 struct Board {
     _root: tempfile::TempDir,
     service: Service,
@@ -484,7 +465,6 @@ fn card() -> DecisionCard {
     serde_json::from_value(support::card()).expect("decision card")
 }
 
-/// A project with the steps `x`, `y` and `z` and one registered agent.
 fn board() -> Board {
     let root = tempfile::tempdir().expect("temporary root");
     let vault = root.path().join("vault");
@@ -501,6 +481,7 @@ fn board() -> Board {
             pid,
             process_start: process_identity(pid).expect("process identity"),
             repo_root: repo,
+            terminal_id: None,
         },
     )
     .expect("register");
@@ -533,7 +514,6 @@ fn board() -> Board {
 }
 
 impl Board {
-    /// The events of one writer file of this host, in file order.
     fn file(&self, name: &str) -> Vec<Event> {
         let relative = format!(
             "projects/{PROJECT}/{}/{name}.jsonl",
@@ -719,7 +699,6 @@ fn the_delivered_records_of_one_inbox_read_are_one_append() {
         .expect("inbox");
     assert_eq!(packets.len(), 2, "two answers wait in the inbox");
     let before = board.file("steward").len();
-    // A packet listed twice is still recorded once.
     let listed = [packets.clone(), vec![packets[0].clone()]].concat();
     let (recorded, calls) = writes(|| {
         board
@@ -743,7 +722,6 @@ fn the_delivered_records_of_one_inbox_read_are_one_append() {
         assert_eq!(delivered.packet_id, packet.id, "in packet order");
     }
 
-    // A second read of the same packets records nothing again.
     let (again, calls) = writes(|| {
         board
             .service
@@ -758,13 +736,8 @@ fn the_delivered_records_of_one_inbox_read_are_one_append() {
     assert_eq!((again.len(), calls), (0, 0));
 }
 
-// --- a reader in another process --------------------------------------------
-
 const READER_ENV: &str = "AGENDAR_ONE_APPEND_READER";
 
-/// Reader mode: until the stop file appears, read the segment from the start
-/// and require that everything taken as events is whole lines of consecutive
-/// events, and that the offset never passes an unfinished line.
 #[test]
 fn reader_process() {
     let Ok(raw) = std::env::var(READER_ENV) else {
@@ -824,7 +797,6 @@ fn a_reader_in_another_process_only_ever_sees_whole_events_of_a_batch() {
         .spawn()
         .expect("reader process");
 
-    // Large lines make a batch many pages long, so a read can land inside it.
     let mut ids = FixedIds(100);
     let mut written = 0_usize;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -866,7 +838,6 @@ fn a_reader_in_another_process_only_ever_sees_whole_events_of_a_batch() {
     );
 }
 
-/// The commands that write one event were one append already: nothing to batch.
 #[test]
 fn a_start_a_delivery_and_a_report_are_one_event_and_one_append_each() {
     let board = board();
@@ -925,6 +896,7 @@ fn a_start_a_delivery_and_a_report_are_one_event_and_one_append_each() {
         report: serde_json::from_value(support::blob()).expect("blob"),
         kind: None,
         domain: None,
+        assets: Vec::new(),
     };
     let (_, calls) = writes(|| {
         board
@@ -936,8 +908,6 @@ fn a_start_a_delivery_and_a_report_are_one_event_and_one_append_each() {
     assert_eq!(board.agent_file().len(), before + 3);
 }
 
-// --- a retried command never writes its follower twice ----------------------
-
 impl Board {
     fn writer_key(&self, role: WriterRole) -> WriterKey {
         WriterKey {
@@ -946,9 +916,6 @@ impl Board {
         }
     }
 
-    /// Put the last `lines` lines of a writer file back into its pending
-    /// record: the state of a process that died after the write reached the
-    /// segment and before the pending record was cleared.
     fn pending_not_cleared(&self, key: &WriterKey, lines: usize) {
         let relative = writer_relative_path(&key.project, &key.writer, 1).expect("path");
         let bytes = fs::read(self.vault.join(&relative)).expect("segment");
@@ -972,8 +939,6 @@ impl Board {
         fs::write(path.with_extension("pending"), batch).expect("pending bytes");
     }
 
-    /// Take a finished request back to reserved: the state of a process that
-    /// died after its append and before it marked the operation committed.
     fn not_committed(&self, request: &str) {
         use agendar_core::runtime::sessions::{OperationEntry, OperationStatus, update_runtime};
         let key = format!("{}/{request}", self.session);
@@ -1006,11 +971,6 @@ impl Board {
     }
 }
 
-/// An assumed or auto ask on a step in progress, retried with its request id
-/// after a crash. The retry reads the choice already in the file, so the
-/// evaluation it rebuilds differs from the one written (one more speculative
-/// feature, a longer demo gap): the original events must come back and nothing
-/// may be written.
 fn a_retried_ask_writes_nothing(mode: Mode, pending_cleared: bool) {
     let board = board();
     board.start("x");
@@ -1043,8 +1003,6 @@ fn a_retried_ask_writes_nothing(mode: Mode, pending_cleared: bool) {
             2,
         );
     }
-    // The demo clock of the step in progress counts whole seconds: an auto
-    // choice is not speculative, so only the gap makes its retry differ.
     std::thread::sleep(Duration::from_millis(1_100));
     let (again, calls) = writes(ask);
     assert_eq!(calls, 0, "the retry writes nothing");
@@ -1081,9 +1039,6 @@ fn a_retried_auto_ask_that_was_not_marked_committed_writes_nothing() {
     a_retried_ask_writes_nothing(Mode::Auto, true);
 }
 
-/// A review has no request id, so only the pending record can tell a retry
-/// from a new review: while it is not cleared, the same review and rule come
-/// back as the original events.
 #[test]
 fn a_retried_send_back_with_a_rule_whose_pending_record_was_not_cleared_writes_nothing() {
     let board = board();
@@ -1116,8 +1071,6 @@ fn a_retried_send_back_with_a_rule_whose_pending_record_was_not_cleared_writes_n
     assert_eq!(board.file("operator"), written);
 }
 
-/// The record of a one-event command keeps the shape every version reads; only
-/// a command with followers names them, each with its reserved ID.
 #[test]
 fn an_operation_record_names_its_followers_only_when_it_has_any() {
     use agendar_core::runtime::sessions::{OperationEntry, update_runtime};

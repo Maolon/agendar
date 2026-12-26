@@ -1,6 +1,5 @@
 import { tx } from "../i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { formatAgo } from "../api/format";
 import type { DeliveryState, Demo, SentBackNote } from "../api/types";
 import { pastComments } from "../state/comments";
@@ -11,15 +10,12 @@ import {
   sinceRows,
   type Redelivery,
 } from "../state/redelivery";
-import { DemoView } from "./Demo";
+import { DemoView, useScreenshotGallery } from "./Demo";
 import { DisclosureView } from "./Disclosure";
 import { Icon } from "./Icon";
 import { useReturnFocus } from "./MediaViewer";
+import { OverlayPortal } from "../motion";
 
-/**
- * Top of a redelivery's page: the send-back it answers, each comment beside
- * the agent's reply. A comment opens the previous version at its spot.
- */
 export function SinceSendBack({
   delivery,
   redelivery,
@@ -29,7 +25,6 @@ export function SinceSendBack({
   delivery: DeliveryState;
   redelivery: Redelivery;
   anchor: string;
-  /** With a comment's number, the previous version opens at that comment. */
   onOpenPrevious: (comment?: number) => void;
 }) {
   const { previous, note } = redelivery;
@@ -87,7 +82,6 @@ export function SinceSendBack({
   );
 }
 
-/** An unchanged demo: one line that opens in place. */
 export function SameDemo({ demo, children }: { demo: Demo; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
@@ -107,15 +101,10 @@ export function SameDemo({ demo, children }: { demo: Demo; children: ReactNode }
   );
 }
 
-/** The "New" tag on a demo or a disclosure line. */
 export function NewTag() {
   return <span className="rd-new">{tx("rd.new")}</span>;
 }
 
-/**
- * The replaced delivery, read-only, over the whole window: its demos carry
- * the comments it was sent back with. `open` is the comment it opens on.
- */
 export function PreviousVersion({
   project,
   previous,
@@ -132,13 +121,15 @@ export function PreviousVersion({
   const closeRef = useRef<HTMLButtonElement | null>(null);
   useReturnFocus();
   useEffect(() => {
-    // A comment opened on (its line, or the image viewer) keeps the focus it took.
     if (document.activeElement?.closest("[role='dialog']")) return;
     closeRef.current?.focus();
   }, []);
   const comments = note.comments ?? [];
   const title = tx("rd.prev_title", { x: previous.name });
-  return createPortal(
+  const commentsFor = (index: number) => (comments.length ? pastComments(comments, index, open) : undefined);
+  const shots = useScreenshotGallery(project, previous.demos, commentsFor);
+  return (
+    <OverlayPortal>
     <div
       className="rd-backdrop"
       onClick={(event) => {
@@ -146,7 +137,6 @@ export function PreviousVersion({
       }}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
-          // Keep the window policy from also clearing the selected need.
           event.stopPropagation();
           event.preventDefault();
           onClose();
@@ -157,8 +147,9 @@ export function PreviousVersion({
         }
       }}
     >
+      <div className="overlay-drag" data-tauri-drag-region="deep" aria-hidden="true" />
       <section className="rd-prev" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
-        <div className="report-h">
+        <div className="report-h" data-tauri-drag-region="deep">
           <h3>{title}</h3>
           <button
             type="button"
@@ -177,13 +168,15 @@ export function PreviousVersion({
               key={`${previous.id}-demo-${index}`}
               project={project}
               demo={demo}
-              comments={comments.length ? pastComments(comments, index, open) : undefined}
+              comments={commentsFor(index)}
+              onOpenScreenshot={shots.open(index)}
             />
           ))}
           <DisclosureView disclosure={previous.disclosure} />
         </div>
       </section>
-    </div>,
-    document.body,
+      {shots.viewer}
+    </div>
+    </OverlayPortal>
   );
 }

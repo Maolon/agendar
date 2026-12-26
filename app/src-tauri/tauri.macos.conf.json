@@ -1,6 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: agendar-media: http://agendar-media.localhost; media-src agendar-media: http://agendar-media.localhost; font-src 'self'; connect-src ipc: http://ipc.localhost; frame-src agendar-media: http://agendar-media.localhost agendar-plugin:; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'none'; script-src 'self' http://localhost:1420; style-src 'self' 'unsafe-inline'; img-src 'self' data: agendar-media: http://agendar-media.localhost; media-src agendar-media: http://agendar-media.localhost; font-src 'self'; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; frame-src agendar-media: http://agendar-media.localhost agendar-plugin:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    },
     "windows": [
       {
         "label": "main",
@@ -24,10 +28,11 @@
       {
         "label": "popover",
         "title": "Agendar",
-        "width": 380,
-        "height": 560,
+        "width": 404,
+        "height": 444,
         "resizable": false,
         "decorations": false,
+        "shadow": false,
         "visible": false,
         "skipTaskbar": true,
         "url": "index.html?surface=popover",

@@ -22,7 +22,7 @@ async function setup(options: SnapshotOptions & { card?: DecisionCard } = {}) {
   const client = new FakeClient(snapshot);
   const store = new SnapshotStore(client);
   render(<App client={client} store={store} surface="main" />);
-  await screen.findByRole("heading", { name: /Since you last looked/ });
+  await screen.findByRole("heading", { name: "Now" });
   return { client, store };
 }
 
@@ -53,7 +53,7 @@ describe("keyboard and action guards", () => {
     await user.keyboard("{ArrowDown}");
     expect(screen.getByRole("heading", { name: "How should answers reach idle agents?" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    expect(screen.getByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Now" })).toBeInTheDocument();
   });
 
   it("focuses search with ⌘/Ctrl-K; typing never moves the sidebar or submits an answer", async () => {
@@ -65,7 +65,7 @@ describe("keyboard and action guards", () => {
 
     await user.keyboard("alpha{ArrowDown}");
     expect(search).toHaveValue("alpha");
-    expect(screen.getByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Now" })).toBeInTheDocument();
     expect(client.order).not.toContain("answer_decision");
 
     await user.keyboard("{Escape}");
@@ -152,12 +152,10 @@ describe("keyboard and action guards", () => {
     await waitFor(() => expect(client.order).toContain("prepare_answer"));
     expect(client.order).not.toContain("answer_decision");
 
-    // Repeated plain Enter must stay inert once the backend guard is stricter.
     await user.keyboard("{Enter}{Enter}");
     expect(client.order).not.toContain("answer_decision");
     expect(client.calls.filter((call) => call.command === "prepare_answer")).toHaveLength(1);
 
-    // A different selection is a new action; Cmd-Enter then commits explicitly.
     await user.keyboard("2");
     await user.keyboard("{Control>}{Enter}{/Control}");
     await waitFor(() => expect(client.order).toContain("answer_decision"));
@@ -165,7 +163,6 @@ describe("keyboard and action guards", () => {
       .filter((call) => call.command === "answer_decision")
       .map((call) => call.request as { request_id: string; echo_label: string; token: string });
     expect(requests.at(-1)?.echo_label).toBe("Use inbox on next start");
-    // A deliberate new choice prepares again and commits the newer token.
     const prepares = client.calls
       .filter((call) => call.command === "prepare_answer")
       .map((call) => call.request as { option_id: string });
@@ -178,15 +175,11 @@ describe("keyboard and action guards", () => {
     const { client } = await setup();
     client.guardOverride = "choose";
 
-    // Explicitly select the recommendation, then press plain Enter. The card is
-    // easy when the source is accepted; only `prepare_answer` reveals the stricter
-    // effective guard, so Enter must be re-validated after preparation.
     await user.keyboard("{ArrowDown}1{Enter}");
     await waitFor(() => expect(client.order).toContain("prepare_answer"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/deliberate submit/);
     expect(client.order).not.toContain("answer_decision");
 
-    // A deliberate Cmd/Ctrl-Enter commits the same prepared transaction.
     await user.keyboard("{Control>}{Enter}{/Control}");
     await waitFor(() => expect(client.order).toContain("answer_decision"));
     expect(client.calls.filter((call) => call.command === "prepare_answer")).toHaveLength(1);
@@ -202,17 +195,14 @@ describe("keyboard and action guards", () => {
     expect(client.order).not.toContain("answer_decision");
     await screen.findByRole("alert");
 
-    // Plain Enter never commits the escalated card, not even twice.
     await user.keyboard("{Enter}{Enter}");
     expect(client.order).not.toContain("answer_decision");
 
-    // Number selection, then Cmd-Enter arms the echoed confirmation only.
     await user.keyboard("1");
     await user.keyboard("{Control>}{Enter}{/Control}");
     await screen.findByRole("button", { name: "Confirm: Use harness adapters" });
     expect(client.order).not.toContain("answer_decision");
 
-    // Plain Enter stays inert throughout the confirmation.
     await user.keyboard("{Enter}{Enter}");
     expect(client.order).not.toContain("answer_decision");
 
@@ -247,7 +237,6 @@ describe("keyboard and action guards", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: /Confirm:/ })).toBeNull());
     expect(client.order).not.toContain("answer_decision");
 
-    // The retained stricter guard still keeps plain Enter inert.
     await user.keyboard("{Enter}{Enter}");
     expect(client.order).not.toContain("answer_decision");
   });
@@ -266,7 +255,6 @@ describe("keyboard and action guards", () => {
     await user.click(screen.getByRole("button", { name: "Save criteria" }));
     expect(screen.getByText("Criterion belonging only to ask A")).toBeInTheDocument();
 
-    // Navigate straight to the other question: no draft may follow it.
     await user.keyboard("{ArrowDown}");
     expect(
       screen.getByRole("heading", { name: "How long should pane history be kept?" }),
@@ -281,7 +269,6 @@ describe("keyboard and action guards", () => {
     };
     expect(answer.done_when).toBeUndefined();
 
-    // Answering follows to the next ranked need, never to the edited one.
     await waitFor(() =>
       expect(screen.getByRole("heading", { name: "Agent stopped mid-task" })).toBeInTheDocument(),
     );
@@ -319,7 +306,7 @@ describe("keyboard and action guards", () => {
     const client = new FakeClient(snapshot);
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    expect(await screen.findByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Now" })).toBeInTheDocument();
     expect(screen.queryByText("All quiet")).toBeNull();
   });
 
@@ -336,7 +323,7 @@ describe("keyboard and action guards", () => {
     render(<App client={client} store={store} surface="main" />);
     expect(await screen.findByText("Cannot reach the Agendar service")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Try again/ }));
-    expect(await screen.findByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Now" })).toBeInTheDocument();
   });
 });
 
@@ -382,7 +369,7 @@ describe("listening state", () => {
     const client = new FakeClient(snapshot);
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await user.keyboard("{ArrowUp}");
     expect(await screen.findByText("sees your answer at its next check-in")).toBeInTheDocument();
   });

@@ -77,7 +77,6 @@ describe("option images", () => {
     await waitFor(() =>
       expect(within(tiles[0]!).getByRole("img", { name: "Use harness adapters" })).toBeInTheDocument(),
     );
-    // The option without an image keeps an empty slot so the cards line up.
     expect(document.querySelectorAll(".opt-pic.none")).toHaveLength(1);
     expect(
       client.calls.filter((call) => call.command === "read_report").length,
@@ -98,7 +97,6 @@ describe("option images", () => {
     expect(frames[1]?.getAttribute("data-current")).toBe("true");
     expect(frames[0]?.getAttribute("data-current")).toBe("false");
 
-    // Option 3 has no image, so its number does not move the viewer.
     fireEvent.keyDown(dialog, { key: "3" });
     expect(within(dialog).getByText("2 / 2")).toBeInTheDocument();
     fireEvent.keyDown(dialog, { key: "1" });
@@ -107,9 +105,42 @@ describe("option images", () => {
     fireEvent.keyDown(dialog, { key: "Enter" });
     expect(onSelect).toHaveBeenCalledWith("one");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    // None of the viewer's keys reached the window-level shortcuts.
     expect(windowKeys).not.toHaveBeenCalled();
     window.removeEventListener("keydown", windowKeys);
+  });
+
+  it("flips with a two-finger trackpad swipe, once per flick, stopping at the ends", async () => {
+    const client = withImages(new FakeClient());
+    renderCard(client);
+    await userEvent.click(await screen.findByRole("button", { name: "View Use harness adapters full size" }));
+    const dialog = await screen.findByRole("dialog", { name: "Compare option images" });
+    const stage = dialog.querySelector<HTMLElement>(".compare-stage")!;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_000_000);
+    const flick = (sign: 1 | -1) => {
+      const events = [20, 30, 40, 30, 20, 12, 8, 5, 3, 2, 1].map((dx) => {
+        const event = new WheelEvent("wheel", { deltaX: sign * dx, bubbles: true, cancelable: true });
+        stage.dispatchEvent(event);
+        vi.setSystemTime(Date.now() + 16);
+        return event;
+      });
+      vi.setSystemTime(Date.now() + 400);
+      return events;
+    };
+
+    const events = flick(1);
+    expect(events.every((event) => event.defaultPrevented)).toBe(true);
+    await waitFor(() => expect(within(dialog).getByText("2 / 2")).toBeInTheDocument());
+    expect(within(dialog).getByRole("heading", { name: "Use inbox on next start" })).toBeInTheDocument();
+    flick(1);
+    expect(within(dialog).getByText("2 / 2")).toBeInTheDocument();
+    flick(-1);
+    await waitFor(() => expect(within(dialog).getByText("1 / 2")).toBeInTheDocument());
+    flick(-1);
+    expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+    const vertical = new WheelEvent("wheel", { deltaY: 80, bubbles: true, cancelable: true });
+    stage.dispatchEvent(vertical);
+    expect(vertical.defaultPrevented).toBe(false);
   });
 
   it("closes on Escape without leaving the decision", async () => {

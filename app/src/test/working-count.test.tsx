@@ -20,10 +20,8 @@ function step(node: string, overrides: Partial<FeatureState>): FeatureState {
   return { ...base, node, title: node, depends_on: [], unblocks: [], gate: "open", progress: "doing", ...overrides };
 }
 
-/** A sent-back step whose live agent let its claim go: nobody is on it. */
 const sentBack = (session: string) =>
   step("back", { phase: "sent_back", liveness: "live", session, claim: SILENT });
-/** In progress, live, no word since its ETA passed. */
 const silent = (session: string) => step("late", { liveness: "live", session, claim: SILENT });
 const atWork = (session: string, node = "work") => step(node, { liveness: "live", session, claim: HELD });
 
@@ -43,7 +41,6 @@ function snapshotOf(value: ProjectState): Snapshot {
   return snapshot;
 }
 
-/** What the tray header and the sidebar footer say about the agents. */
 function surfaces(value: ProjectState) {
   const snapshot = snapshotOf(value);
   const tray = render(
@@ -54,10 +51,11 @@ function surfaces(value: ProjectState) {
   const side = render(
     <Sidebar snapshot={snapshot} selection={null} quietOpen={false} onSelect={vi.fn()} onToggleQuiet={vi.fn()} />,
   );
+  const status = tray.container.querySelector(".pop-status")!;
   const result = {
-    tray: tray.container.querySelector(".pop-status")!.textContent!.split(" · ").slice(0, -1).join(" · "),
+    tray: status.getAttribute("title") ?? status.textContent,
     trayLive: tray.container.querySelector(".pop-mark")!.classList.contains("live"),
-    rows: [...tray.container.querySelectorAll(".tray-proj-line")].map((row) => row.textContent),
+    rows: [...tray.container.querySelectorAll(".tray-card-step-t, .tray-quiet-line")].map((row) => row.textContent),
     sidebar: side.container.querySelector(".foot-agents .foot-text")!.textContent,
     board: nowBoard(snapshot),
   };
@@ -76,7 +74,6 @@ describe("the working count agrees with Now's lists", () => {
     expect(seen.tray).toBe("1 agent stalled");
     expect(seen.sidebar).toBe("1 agent stalled");
     expect(seen.trayLive).toBe(false);
-    // Still on the tray, after the projects at work; not called idle.
     expect(seen.rows).toEqual(["back · Stalled"]);
   });
 
@@ -122,15 +119,12 @@ describe("the working count agrees with Now's lists", () => {
     expect(agentCounts(value)).toEqual({ working: 0, stalled: 0, waiting: 1, idle: 0 });
     expect(seen.tray).toBe("1 agent waiting on you");
     expect(seen.sidebar).toBe("1 agent waiting on you");
-    // A second connected agent holding nothing is the only idle one.
     expect(agentCounts(project([asking(ONE)], 2))).toEqual({ working: 0, stalled: 0, waiting: 1, idle: 1 });
-    // Asking on one step and at work on another: working.
     expect(agentCounts(project([asking(ONE), atWork(ONE)], 1))).toEqual({ working: 1, stalled: 0, waiting: 0, idle: 0 });
-    // Asking on one step with another stalled: stalled, once.
     expect(agentCounts(project([asking(ONE), silent(ONE)], 1))).toEqual({ working: 0, stalled: 1, waiting: 0, idle: 0 });
   });
 
-  it("orders the tray by working agents and lists a stalled-only project after them", () => {
+  it("lists the working project and a stalled-only project under Not moving, never as quiet", () => {
     const stuck = project([silent(ONE)], 1);
     stuck.summary = { ...stuck.summary, slug: "aaa", title: "aaa" };
     const busy = project([atWork(TWO)], 1);
@@ -142,8 +136,15 @@ describe("the working count agrees with Now's lists", () => {
         <TrayPopover snapshot={snapshot} canMutate onOpen={vi.fn()} onAnswered={vi.fn()} onRefresh={vi.fn()} />
       </ClientContext.Provider>,
     );
-    expect([...container.querySelectorAll(".tray-proj-name")].map((row) => row.textContent)).toEqual(["zzz", "aaa"]);
-    expect(container.querySelector(".pop-status")!.textContent).toMatch(/^1 agent working · 1 agent stalled · /);
+    expect([...container.querySelectorAll(".tray-card .tray-card-name")].map((row) => row.textContent)).toEqual(["zzz"]);
+    expect(container.querySelector(".tray-quiet-toggle")).toBeNull();
+    const still = container.querySelector("[data-testid='tray-still']")!;
+    expect([...still.querySelectorAll(".tray-card-name")].map((row) => row.textContent)).toEqual(["aaa"]);
+    expect(still.querySelector(".tray-quiet-line")!.textContent).toBe("late · Stalled");
+    expect(container.querySelector("[data-testid='tray-summary']")!.textContent).toContain("1 step moving");
+    expect(container.querySelector("[data-testid='tray-summary']")!.textContent).toContain("1 stalled");
+    expect(container.querySelector(".pop-status")!.getAttribute("title")).toBe("1 agent working · 1 agent stalled");
+    expect(container.querySelector(".pop-status")!.textContent).toBe("1 agent working");
   });
 
   it("never names more agents than are connected", () => {
@@ -153,10 +154,8 @@ describe("the working count agrees with Now's lists", () => {
       [[sentBack(ONE), atWork(ONE)], 1],
       [[atWork(ONE), silent(TWO)], 2],
       [[atWork(ONE), silent(TWO)], 5],
-      // The summary counts fewer connected agents than hold a stalled step.
       [[silent(ONE), sentBack(TWO)], 1],
       [[silent(ONE)], 0],
-      // A stalled step whose agent is gone is on Now, but is no connected agent.
       [[step("gone", { liveness: "quiet", session: ONE, claim: SILENT })], 0],
       [[], 2],
     ];

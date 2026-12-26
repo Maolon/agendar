@@ -1,9 +1,3 @@
-//! Read-only, allowlisted Setup location suggestions.
-//!
-//! Detection checks only known sync-provider roots and the user's ordinary
-//! Documents/home folders. It never creates the suggested Agendar folder or
-//! scans unrelated directories.
-
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
@@ -41,8 +35,6 @@ fn location(id: String, kind: SetupLocationKind, label: &str, root: &Path) -> Se
     }
 }
 
-/// Detect suggestions from explicit candidates. All filesystem checks are
-/// read-only directory probes; the suggested child is deliberately not created.
 pub fn detect(
     home: &Path,
     onedrive_roots: Vec<(String, PathBuf)>,
@@ -98,7 +90,6 @@ pub fn detect(
     locations
 }
 
-/// Detect current-user suggestions without accepting paths from JavaScript.
 pub fn current() -> Option<Vec<SetupLocation>> {
     let base = BaseDirs::new()?;
     let onedrive = if cfg!(target_os = "windows") {

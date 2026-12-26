@@ -1,32 +1,36 @@
+import { TrayPoints } from "./DecisionPoints";
+import { pointLive } from "../state/points";
 import { needQuestion } from "../i18n/msg";
 import { shortcut } from "../state/shortcut";
-import { tx } from "../i18n";
+import { tx, type MessageKey } from "../i18n";
 import { useRef, useState } from "react";
 import { errorCode, isApiError } from "../api/client";
-import { formatAgo, isEasyRecommendation, newRequestId, optionById } from "../api/format";
+import { formatAgo, formatClockTime, isEasyRecommendation, newRequestId, optionById } from "../api/format";
 import { useClient } from "../api/store";
 import type {
   AnswerDecisionData,
   AnswerDecisionRequest,
   DecisionState,
+  FeatureState,
   NeedsYouItem,
   ProjectState,
+  Reversibility,
   Snapshot,
   WindowChrome,
 } from "../api/types";
 import { useKeyboard } from "../hooks/useKeyboard";
 import { POPOVER_GLASS, useGlassRegions, useWindowActive } from "../hooks/useWindowChrome";
-import { agentCounts, agentsLine, etaText, totalAgents, workingAgents } from "../state/project";
-import { isMoving as stepMoving, isStalled as stepStalled } from "../state/moving";
-import { Icon, type IconName } from "./Icon";
+import { agentCounts, agentsLine, etaText, isActive, isStale, watchingCount, workingAgents } from "../state/project";
+import { isStalled as stepStalled, isWatch } from "../state/moving";
+import { boardCounts, liveProjects, movingStepsOf, needsOwner, projectGroup, shownNeeds } from "../state/counts";
+import { DisclosureMotion } from "../motion";
+import { Icon, isIconName, type IconName } from "./Icon";
 import { NeedDismiss, NeedSnooze } from "./NeedSnooze";
 import { AppLogo } from "./BrandMark";
 import { updateAvailable } from "./FootStatus";
 import { useEnvironment } from "../state/motion";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { PresenceRows } from "./PresenceRows";
-import { ProjectTrack } from "./Sidebar";
-import { isActiveNeed } from "../state/claim";
 
 const KIND_ICON: Record<NeedsYouItem["kind"], IconName> = {
   decide: "git-branch",
@@ -35,14 +39,19 @@ const KIND_ICON: Record<NeedsYouItem["kind"], IconName> = {
   rescue: "alert-triangle",
 };
 
+const RISK: Record<Reversibility, { icon: IconName; label: MessageKey }> = {
+  easy: { icon: "undo-2", label: "opt.easy" },
+  costly: { icon: "hourglass", label: "opt.costly" },
+  irreversible: { icon: "lock", label: "opt.irreversible" },
+};
+
 interface TrayPopoverProps {
   snapshot: Snapshot;
-  /** Glass on macOS 26+: the panel is native Liquid Glass. */
   chrome?: WindowChrome;
   canMutate: boolean;
-  /** Open the main window on a need, or just open it when null. */
   onOpen: (need: NeedsYouItem | null) => void;
-  /** The backend escalated an answer beyond one key: say why and offer the main window. */
+  onOpenPoint?: (project: string, id: string) => void;
+  onOpenProject?: (slug: string) => void;
   onNeedsMain?: (need: NeedsYouItem, label: string, guard: "confirm" | "choose") => void;
   onAnswered: (data: AnswerDecisionData) => void;
   onRefresh: () => void;
@@ -64,19 +73,6 @@ function localClock(ts: string): string {
     : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
-const PROGRESS_ROWS = 4;
-
-/** The project needs the owner: a question for you, or an agent waiting on your answer. */
-function needsOwner(project: ProjectState): boolean {
-  return project.summary.needs_count > 0 || agentCounts(project).waiting > 0;
-}
-
-/** Something happens in this project now: it needs you, or an agent is on a moving step. */
-function isMoving(project: ProjectState): boolean {
-  return needsOwner(project) || workingAgents(project) > 0;
-}
-
-/** Connected agents that move nothing and ask nothing: stalled on their step, or idle. */
 function restingAgents(project: ProjectState): number {
   const counts = agentCounts(project);
   return counts.stalled + counts.idle;
@@ -86,109 +82,358 @@ function projectTitle(snapshot: Snapshot, slug: string): string {
   return snapshot.state.projects[slug]?.summary.title ?? slug;
 }
 
-/**
- * Progress first: the projects where something happens now (a question for
- * you, an agent at work, a step in progress), one line each with what moves.
- */
-function TrayProgress({
-  snapshot,
-  onOpen,
-  rows = PROGRESS_ROWS,
-}: {
-  snapshot: Snapshot;
-  onOpen: () => void;
-  rows?: number;
-}) {
-  const projects = Object.values(snapshot.state.projects).filter((project) => !project.summary.archived);
-  // The step the row names is one Now lists under Moving now.
-  const doing = (project: ProjectState) => Object.values(project.features).filter(stepMoving);
-  const moving = projects
-    .filter(isMoving)
+export function shortProjectTitle(title: string): string {
+  const cut = title.indexOf(": ");
+  if (cut <= 0 || title.length <= 24) return title;
+  return title.slice(0, cut);
+}
+
+function byTitle(a: ProjectState, b: ProjectState): number {
+  return a.summary.title.localeCompare(b.summary.title) || a.summary.slug.localeCompare(b.summary.slug);
+}
+
+export function trayOrder(projects: readonly ProjectState[]): ProjectState[] {
+  const asking = projects.filter((project) => project.summary.needs_count > 0).sort(byTitle);
+  const rest = projects.filter((project) => project.summary.needs_count === 0).sort(byTitle);
+  return [...asking, ...rest];
+}
+
+export function movingSteps(project: ProjectState): FeatureState[] {
+  return movingStepsOf(project)
     .sort(
-      (a, b) =>
-        b.summary.needs_count - a.summary.needs_count ||
-        Number(needsOwner(b)) - Number(needsOwner(a)) ||
-        workingAgents(b) - workingAgents(a) ||
-        a.summary.title.localeCompare(b.summary.title),
+      (a, b) => (b.eta?.anchor ?? "").localeCompare(a.eta?.anchor ?? "") || a.node.localeCompare(b.node),
     );
-  // Then projects whose agent is connected but moving no step (idle, or its
-  // step stalled): their open steps are waiting for someone, which is worth
-  // seeing next to the progress.
-  const idle = projects
-    .filter((project) => !isMoving(project) && restingAgents(project) > 0)
-    .sort((a, b) => a.summary.title.localeCompare(b.summary.title));
-  const shown = [...moving, ...idle].slice(0, rows);
-  const more = projects.length - shown.length;
-  if (!projects.length) return null;
+}
+
+function latestPulse(project: ProjectState, feature: FeatureState): { text: string; ts: string } | undefined {
+  const since = Date.parse(feature.eta?.anchor ?? "");
+  for (const item of project.activity ?? []) {
+    if (item.node !== feature.node || item.msg?.key !== "act.pulse") continue;
+    if (!Number.isNaN(since) && Date.parse(item.ts) < since) return undefined;
+    const message = item.msg.args?.message;
+    return message?.t === "text" && message.v.trim() ? { text: message.v.trim(), ts: item.ts } : undefined;
+  }
+  return undefined;
+}
+
+function compactEta(feature: FeatureState, now: string): { text: string; late: boolean } {
+  const eta = feature.eta;
+  if (feature.paused || !eta || eta.paused || eta.late_by_s > 0) {
+    return { text: etaText(feature, now), late: (eta?.late_by_s ?? 0) > 0 && !feature.paused && !eta?.paused };
+  }
+  const latest = formatClockTime((eta.likely_finish ?? eta.agent_finish).latest);
+  return { text: latest ? `~${latest}` : "", late: false };
+}
+
+interface Progress {
+  total: number;
+  finished: number;
+  active: number;
+  stale: number;
+  watching: number;
+}
+
+function progressOf(project: ProjectState): Progress {
+  const features = Object.values(project.features).filter(
+    (feature) => feature.progress !== "dropped" && !isWatch(feature),
+  );
+  return {
+    total: features.length,
+    finished: features.filter((feature) => feature.progress === "done" || feature.progress === "verified").length,
+    active: features.filter(isActive).length,
+    stale: features.filter(isStale).length,
+    watching: watchingCount(project),
+  };
+}
+
+function TrayBar({ progress }: { progress: Progress }) {
+  const { total, finished, active, stale, watching } = progress;
+  const width = (n: number) => `${total ? (n / total) * 100 : 0}%`;
   return (
-    <div className="tray-progress">
-      {shown.map((project) => {
-        const features = Object.values(project.features).filter((feature) => feature.progress !== "dropped");
-        const finished = features.filter(
-          (feature) => feature.progress === "done" || feature.progress === "verified",
-        ).length;
-        const current = doing(project)[0];
-        const open = features.length - finished;
-        // A connected agent whose step stalled is not idle: the row names the step.
-        const counts = agentCounts(project);
-        const stuck =
-          !current && counts.stalled > 0
-            ? features.find((feature) => stepStalled(feature) && feature.liveness === "live")
-            : undefined;
-        const line = current
-          ? [current.title, etaText(current)].filter(Boolean).join(" · ")
-          : project.summary.needs_count
-            ? tx("tray.waiting", { n: project.summary.needs_count })
-            : counts.waiting > 0
-              ? (agentsLine({ working: 0, stalled: 0, waiting: counts.waiting, idle: 0 }) ?? "")
-              : stuck
-                ? `${stuck.title} · ${tx("dash.sec.stalled")}`
-                : open === 1
-                  ? tx("tray.idle.one")
-                  : tx("tray.idle.other", { n: open });
-        return (
-          <button
-            key={project.summary.slug}
-            type="button"
-            className="tray-proj"
-            aria-label={tx("tray.open_x", { x: project.summary.title })}
-            onClick={onOpen}
-          >
-            <ProjectAvatar glyph={project.summary.glyph} size="sm" project={project.summary} />
-            <span className="tray-proj-main">
-              <span className="tray-proj-top">
-                <span className="tray-proj-name">{project.summary.title}</span>
-                <ProjectTrack features={project.features} />
-                <span className="tray-proj-count">
-                  {finished}/{features.length}
-                </span>
+    <span className="tray-bar-row">
+      <span className="tray-bar" aria-hidden="true">
+        {finished ? <i className="done" style={{ width: width(finished) }} /> : null}
+        {active ? <i className="active" style={{ width: width(active) }} /> : null}
+        {stale ? <i className="stale-seg" style={{ width: width(stale) }} /> : null}
+      </span>
+      <span className="tray-card-count">
+        {finished}/{total}
+      </span>
+      {watching ? <span className="tray-watching">{tx("plan.lane_watching", { n: watching })}</span> : null}
+      {stale ? <span className="tray-stale">{tx("tray.stale_n", { n: stale })}</span> : null}
+    </span>
+  );
+}
+
+function quietLine(project: ProjectState): string {
+  const counts = agentCounts(project);
+  const features = Object.values(project.features).filter((feature) => feature.progress !== "dropped");
+  const stuck =
+    counts.stalled > 0
+      ? features.find((feature) => stepStalled(feature) && feature.liveness === "live")
+      : undefined;
+  if (stuck) return `${stuck.title} · ${tx("dash.sec.stalled")}`;
+  const open = features.filter(
+    (feature) => !isWatch(feature) && feature.progress !== "done" && feature.progress !== "verified",
+  ).length;
+  if (!open) {
+    const watching = watchingCount(project);
+    return watching ? tx("plan.lane_watching", { n: watching }) : "";
+  }
+  return open === 1 ? tx("tray.idle.one") : tx("tray.idle.other", { n: open });
+}
+
+function TrayCard({
+  project,
+  anchor,
+  roomy,
+  animate,
+  onOpen,
+}: {
+  project: ProjectState;
+  anchor: string;
+  roomy: boolean;
+  animate: boolean;
+  onOpen: () => void;
+}) {
+  const steps = movingSteps(project);
+  const current = steps[0];
+  const counts = agentCounts(project);
+  const needs = project.summary.needs_count;
+  const eta = current ? compactEta(current, anchor) : undefined;
+  const pulse = current && roomy ? latestPulse(project, current) : undefined;
+  const line = current
+    ? current.title
+    : needs
+      ? tx("tray.waiting", { n: needs })
+      : counts.waiting > 0
+        ? (agentsLine({ working: 0, stalled: 0, waiting: counts.waiting, idle: 0 }) ?? "")
+        : "";
+  return (
+    <button
+      type="button"
+      className="tray-card"
+      aria-label={tx("tray.open_x", { x: project.summary.title })}
+      onClick={onOpen}
+    >
+      <span className="tray-card-top">
+        <ProjectAvatar glyph={project.summary.glyph} size="sm" project={project.summary} />
+        <span className="tray-card-name" title={project.summary.title}>
+          {shortProjectTitle(project.summary.title)}
+        </span>
+        {needs > 0 ? (
+          <span className="tray-need-pill">{needs}</span>
+        ) : current ? (
+          <span className="tray-live" title={agentsLine(counts) ?? undefined}>
+            <span className={animate ? "dash-dot live breathe" : "dash-dot live"} aria-hidden="true" />
+            <span className="tray-live-n">{counts.working || steps.length}</span>
+            {eta?.text ? (
+              <span className={eta.late ? "tray-eta late" : "tray-eta"} title={etaText(current, anchor)}>
+                {eta.text}
               </span>
-              <span className={`tray-proj-line${current && current.eta && current.eta.late_by_s > 0 ? " late" : ""}`}>
-                {line}
-              </span>
-            </span>
-          </button>
-        );
-      })}
-      {more > 0 ? (
-        <p className="pop-more">
-          {more} more project{more === 1 ? "" : "s"}
-        </p>
+            ) : null}
+          </span>
+        ) : null}
+      </span>
+      <TrayBar progress={progressOf(project)} />
+      {line ? (
+        <span className="tray-card-step">
+          <span className="tray-card-step-t" title={line}>
+            {line}
+          </span>
+          {steps.length > 1 ? <span className="tray-more-pill">+{steps.length - 1}</span> : null}
+        </span>
       ) : null}
+      {pulse ? (
+        <span className="tray-card-note" title={pulse.text}>
+          <span className="tray-card-note-t">{pulse.text}</span>
+          <span className="tray-card-note-age">{formatAgo(pulse.ts, anchor)}</span>
+        </span>
+      ) : current && roomy && current.eta?.anchor ? (
+        <span className="tray-card-note started">
+          <span className="tray-card-note-t">{tx("tray.started_ago", { ago: formatAgo(current.eta.anchor, anchor) })}</span>
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
+function restLine(project: ProjectState): string {
+  const needs = project.summary.needs_count;
+  if (needs > 0) return tx("tray.waiting", { n: needs });
+  const waiting = agentCounts(project).waiting;
+  if (waiting > 0) return agentsLine({ working: 0, stalled: 0, waiting, idle: 0 }) ?? "";
+  return quietLine(project);
+}
+
+function TrayRestRow({ project, onOpen }: { project: ProjectState; onOpen: () => void }) {
+  const line = restLine(project);
+  const { finished, total } = progressOf(project);
+  const needs = project.summary.needs_count;
+  return (
+    <button
+      type="button"
+      className="tray-quiet-row"
+      data-tray-project={project.summary.slug}
+      aria-label={tx("tray.open_x", { x: project.summary.title })}
+      onClick={onOpen}
+    >
+      <ProjectAvatar glyph={project.summary.glyph} size="sm" project={project.summary} />
+      <span className="tray-quiet-main">
+        <span className="tray-card-name" title={project.summary.title}>
+          {shortProjectTitle(project.summary.title)}
+        </span>
+        {line ? <span className="tray-quiet-line">{line}</span> : null}
+      </span>
+      <span className="tray-rest-end">
+        {needs > 0 ? <span className="tray-need-pill">{needs}</span> : null}
+        <span className="tray-card-count">
+          {finished}/{total}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+function TrayWorking({
+  moving,
+  still,
+  quiet,
+  anchor,
+  roomy,
+  animate,
+  onOpenProject,
+}: {
+  moving: readonly ProjectState[];
+  still: readonly ProjectState[];
+  quiet: readonly ProjectState[];
+  anchor: string;
+  roomy: boolean;
+  animate: boolean;
+  onOpenProject: (slug: string) => void;
+}) {
+  const [quietOpen, setQuietOpen] = useState<boolean | null>(null);
+  const open = quietOpen ?? (moving.length === 0 && still.length === 0);
+  return (
+    <section className="pop-sec" id="tray-projects" aria-label={tx("side.projects")}>
+      {moving.length ? (
+        <>
+          <h2 className="pop-h">{tx("tray.working")}</h2>
+          <div className="tray-progress">
+            {moving.map((project) => (
+              <TrayCard
+                key={project.summary.slug}
+                project={project}
+                anchor={anchor}
+                roomy={roomy}
+                animate={animate}
+                onOpen={() => onOpenProject(project.summary.slug)}
+              />
+            ))}
+          </div>
+        </>
+      ) : null}
+      {still.length ? (
+        <>
+          <h2 className="pop-h">{tx("tray.not_moving")}</h2>
+          <div className="tray-rest" data-testid="tray-still">
+            {still.map((project) => (
+              <TrayRestRow
+                key={project.summary.slug}
+                project={project}
+                onOpen={() => onOpenProject(project.summary.slug)}
+              />
+            ))}
+          </div>
+        </>
+      ) : null}
+      {quiet.length ? (
+        <div className="tray-quiet">
+          <button
+            type="button"
+            className="tray-quiet-toggle"
+            aria-expanded={open}
+            onClick={() => setQuietOpen(!open)}
+          >
+            {quiet.length === 1 ? tx("tray.quiet_projects.one") : tx("tray.quiet_projects.other", { n: quiet.length })}
+            <Icon name="chevron-right" className={open ? "tray-chev open" : "tray-chev"} />
+          </button>
+          <DisclosureMotion open={open} mode="unmount" className="tray-quiet-list m-disclosure">
+            {quiet.map((project) => (
+              <TrayRestRow
+                key={project.summary.slug}
+                project={project}
+                onOpen={() => onOpenProject(project.summary.slug)}
+              />
+            ))}
+          </DisclosureMotion>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function TraySummary({
+  moving,
+  stalled,
+  quiet,
+  animate,
+  open,
+  onToggle,
+}: {
+  moving: number;
+  stalled: number;
+  quiet: number;
+  animate: boolean;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="tray-sum" data-testid="tray-summary">
+      <span className="tray-sum-items" role="group" aria-label={tx("tray.sum.label")}>
+        {moving ? (
+          <span className="tray-sum-i live" data-sum="moving">
+            <span className={animate ? "dash-dot live breathe" : "dash-dot live"} aria-hidden="true" />
+            {moving === 1 ? tx("tray.sum.moving.one") : tx("tray.sum.moving.other", { n: moving })}
+          </span>
+        ) : (
+          <span className="tray-sum-i" data-sum="moving">
+            {tx("tray.sum.none")}
+          </span>
+        )}
+        {stalled ? (
+          <span className="tray-sum-i" data-sum="stalled">
+            {tx("tray.sum.stalled", { n: stalled })}
+          </span>
+        ) : null}
+        {quiet ? (
+          <span className="tray-sum-i" data-sum="quiet">
+            {quiet === 1 ? tx("tray.quiet_projects.one") : tx("tray.quiet_projects.other", { n: quiet })}
+          </span>
+        ) : null}
+      </span>
+      <button
+        type="button"
+        className="tray-sum-toggle"
+        aria-expanded={open}
+        aria-controls="tray-projects"
+        aria-label={open ? tx("tray.projects_hide") : tx("tray.projects_show")}
+        title={open ? tx("tray.projects_hide") : tx("tray.projects_show")}
+        onClick={onToggle}
+      >
+        <Icon name="chevron-right" className={open ? "tray-chev open" : "tray-chev"} />
+      </button>
     </div>
   );
 }
 
-/**
- * Tray popover: the total Needs you count, one expanded eligible easy
- * recommendation, every other item compact. Only easy, medium/high-confidence
- * open decisions get a one-key approve; costly and irreversible items never do.
- */
 export function TrayPopover({
+  onOpenPoint,
   snapshot,
   chrome,
   canMutate,
   onOpen,
+  onOpenProject,
   onAnswered,
   onRefresh,
   onNeedsMain,
@@ -200,16 +445,24 @@ export function TrayPopover({
   useGlassRegions(client, rootRef, glass, "popover", POPOVER_GLASS, "--win");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{ message: string; hint?: string } | null>(null);
-  // The complete commit request is retained before the call, so a retry after
-  // an uncertain outcome re-sends the identical payload under the same ID.
   const reservedRef = useRef<AnswerDecisionRequest | null>(null);
-  // Decisions approved here leave the list at once, before the refreshed
-  // snapshot drops them, so the next question moves up for its own approve.
   const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
   const anchor = snapshot.state.evaluated_at;
   const latest = updateAvailable(snapshot) ? snapshot.update!.latest! : null;
   const { reduced } = useEnvironment();
   const animate = !reduced && snapshot.preferences.motion !== false;
+  function openInbox(): void {
+    void client
+      .showMain({ view: "inbox" })
+      .catch(() => undefined)
+      .finally(() => {
+        void client.hidePopover().catch(() => undefined);
+      });
+  }
+  const mailUnread = Object.values(snapshot.state.projects).reduce(
+    (sum, project) => sum + (project.summary.archived ? 0 : (project.summary.mail_unread_replies ?? 0)),
+    0,
+  );
   function openAbout(): void {
     void client
       .showMain({ view: "about" })
@@ -218,13 +471,7 @@ export function TrayPopover({
         void client.hidePopover().catch(() => undefined);
       });
   }
-  const active = snapshot.needs.filter((need) => {
-    if (!isActiveNeed(need)) return false;
-    if (approved.has(need.source)) return false;
-    if (snapshot.preferences.dismissed?.includes(need.id)) return false;
-    const until = need.snoozed_until;
-    return !until || Date.parse(until) <= Date.parse(anchor);
-  });
+  const active = shownNeeds(snapshot).filter((need) => !approved.has(need.source));
   const eligible = active.filter((need) => {
     const decision = decisionFor(snapshot, need);
     if (!decision) return false;
@@ -236,7 +483,10 @@ export function TrayPopover({
   const topOption = topDecision
     ? topDecision.card.options.find((option) => option.id === topDecision.card.recommended.option)
     : undefined;
-  const others = active.filter((need) => need.id !== top?.id);
+  const topOptionIcon: IconName =
+    topOption && isIconName(topOption.icon) ? topOption.icon : "arrow-right";
+  const lead = top ? undefined : active[0];
+  const more = active.length - (top || lead ? 1 : 0);
 
   async function approve(need: NeedsYouItem): Promise<void> {
     const decision = decisionFor(snapshot, need);
@@ -258,9 +508,6 @@ export function TrayPopover({
           ...(decision.effective_receipt ? { expected_receipt: decision.effective_receipt } : {}),
         });
         if (prepared.guard !== "easy") {
-          // The backend escalated the risk; never one-key approve that. The
-          // tray answers easy questions only, so the confirm happens in the
-          // main window: an amber toast says why and opens it on this item.
           setPending(false);
           if (onNeedsMain) {
             onNeedsMain(need, prepared.label, prepared.guard === "confirm" ? "confirm" : "choose");
@@ -282,11 +529,8 @@ export function TrayPopover({
       reservedRef.current = null;
       setApproved((previous) => new Set(previous).add(decision.id));
       setPending(false);
-      // The popover stays open: the toast confirms, and the next question can
-      // be approved right away. Escape or a click elsewhere closes it.
       onAnswered(data);
     } catch (cause) {
-      // Only an uncertain outcome keeps the reservation; a rejected request is new work.
       if (!isApiError(cause) || !cause.retryable) reservedRef.current = null;
       setPending(false);
       setError({
@@ -297,9 +541,6 @@ export function TrayPopover({
     }
   }
 
-  // The popover uses the same window keyboard policy as the main window, with
-  // its own handlers: IME composition, repeats, editable targets and
-  // already-handled events are all rejected before Enter can approve anything.
   useKeyboard({
     rows: [],
     selection: null,
@@ -320,18 +561,24 @@ export function TrayPopover({
     scrollRowIntoView: () => undefined,
   });
 
-  const projects = Object.values(snapshot.state.projects).filter((project) => !project.summary.archived);
-  const agents = totalAgents(projects);
+  const projects = liveProjects(snapshot);
+  const counts = boardCounts(snapshot);
+  const agents = counts.agents;
   const working = agents.working;
-  const status = [
-    agentsLine(agents) ?? tx("agents.none"),
-    active.length
-      ? active.length === 1
-        ? tx("tray.needs.one")
-        : tx("tray.needs.other", { n: active.length })
-      : tx("tray.nothing"),
-  ].join(" · ");
-  const hasProgress = projects.some((project) => isMoving(project) || restingAgents(project) > 0);
+  const moving = trayOrder(projects.filter((project) => projectGroup(project) === "moving"));
+  const still = trayOrder(projects.filter((project) => projectGroup(project) === "still"));
+  const quiet = projects.filter((project) => projectGroup(project) === "quiet").sort(byTitle);
+  const hasProgress = projects.some(
+    (project) => needsOwner(project) || workingAgents(project) > 0 || restingAgents(project) > 0 ||
+      Object.values(project.points ?? {}).some((point) => pointLive(project, point)),
+  );
+  const [listOpen, setListOpen] = useState<boolean | null>(null);
+  const projectsOpen = listOpen ?? active.length === 0;
+  const workingText = working === 1 ? tx("agents.working.one") : tx("agents.working.other", { n: working });
+  const waitingPresence = (snapshot.presence ?? []).filter((row) => row.state !== "working");
+  const showNeeds = active.length > 0 || waitingPresence.length > 0;
+  const agentsText = agentsLine(agents) ?? tx("agents.none");
+  const openProject = (slug: string) => (onOpenProject ? onOpenProject(slug) : onOpen(null));
 
   return (
     <div
@@ -342,12 +589,24 @@ export function TrayPopover({
     >
       <header className="pop-head">
         <span className={`pop-mark${working ? " live" : ""}`} aria-hidden="true">
-          <AppLogo size={22} />
+          <AppLogo size={20} />
         </span>
-        <span className="pop-title">
-          <span className="pop-name">Agendar</span>
-          <span className="pop-status">{status}</span>
-        </span>
+        <span className="pop-name">Agendar</span>
+        {active.length ? (
+          <span className="pop-status" title={agentsText}>
+            <span className="pop-pill need">{tx("tray.head.waiting", { n: active.length })}</span>
+            {working ? <span className="pop-pill-sub">{workingText}</span> : null}
+          </span>
+        ) : working ? (
+          <span className="pop-status" title={agentsText}>
+            <span className="pop-pill live">
+              <span className={animate ? "dash-dot live breathe" : "dash-dot live"} aria-hidden="true" />
+              {workingText}
+            </span>
+          </span>
+        ) : (
+          <span className="pop-status quiet">{agentsText}</span>
+        )}
       </header>
       <div className="pop-body">
         {error ? (
@@ -359,7 +618,7 @@ export function TrayPopover({
             </span>
           </div>
         ) : null}
-        {!hasProgress && !active.length ? (
+        {!hasProgress && !showNeeds ? (
           <div className="pop-quiet">
             <AppLogo size={44} />
             <span className="pop-quiet-t">{tx("tray.quiet")}</span>
@@ -367,51 +626,65 @@ export function TrayPopover({
           </div>
         ) : (
           <>
-            {hasProgress ? (
-              <section className="pop-sec" aria-label={tx("side.projects")}>
-                <h2 className="pop-h">{tx("side.projects")}</h2>
-                {/* With questions waiting, keep them on the first screen. */}
-                <TrayProgress snapshot={snapshot} onOpen={() => onOpen(null)} rows={active.length ? 3 : 4} />
-              </section>
-            ) : null}
+            {showNeeds ? (
             <section className="pop-sec" aria-label={tx("side.needs")}>
               <h2 className="pop-h">
-                {tx("side.needs")}
-                {active.length ? <span className="pop-badge">{active.length}</span> : null}
+                {tx("side.needs")}{" "}
+                <span className={active.length ? "n on" : "n"}>{active.length}</span>
               </h2>
-              <PresenceRows
-                rows={(snapshot.presence ?? []).filter((row) => row.state !== "working")}
-                snapshot={snapshot}
-                anchor={snapshot.state.evaluated_at}
-              />
-              {!active.length && !(snapshot.presence ?? []).some((row) => row.state !== "working") ? (
-                <p className="pop-clear">
-                  <Icon name="check" />
-                  {tx("tray.nothing_now")}
-                </p>
-              ) : null}
+              <PresenceRows rows={waitingPresence} snapshot={snapshot} anchor={snapshot.state.evaluated_at} />
               {top && topDecision && topOption ? (
                 <div className="pop-ask">
-                  <span className="pop-meta">
-                    <Icon name={KIND_ICON[top.kind]} />
-                    {projectTitle(snapshot, top.project)} · {formatAgo(top.since, anchor)}
-                    <NeedSnooze id={top.id} />
-                  </span>
-                  <span className="pop-q">{topDecision.card.question}</span>
-                  <span className="pop-rec">
-                    <Icon name="star" />
-                    <span>
-                      <b>{topOption.label}</b>
-                      <span className="pop-rec-why">{topOption.consequence}</span>
+                  <div className="pop-meta">
+                    <span className="pop-meta-lead">
+                      <ProjectAvatar
+                        glyph={snapshot.state.projects[top.project]?.summary.glyph}
+                        size="sm"
+                        project={snapshot.state.projects[top.project]?.summary}
+                      />
+                      <span className="pop-meta-title" title={projectTitle(snapshot, top.project)}>
+                        {projectTitle(snapshot, top.project)}
+                      </span>
+                      <span className="pop-meta-age">
+                        {"· "}
+                        {formatAgo(top.since, anchor)}
+                      </span>
                     </span>
-                  </span>
+                    <NeedSnooze id={top.id} compact />
+                  </div>
+                  <button
+                    type="button"
+                    className="pop-q"
+                    onClick={() => onOpen(top)}
+                    title={topDecision.card.question}
+                  >
+                    {topDecision.card.question}
+                  </button>
+                  <button type="button" className="pop-rec" onClick={() => onOpen(top)}>
+                    <Icon name={topOptionIcon} />
+                    <span className="pop-rec-body">
+                      <span className="pop-rec-lab">{topOption.label}</span>
+                      {topOption.consequence ? <span className="pop-rec-why">{topOption.consequence}</span> : null}
+                      <span className="pop-rec-foot">
+                        <span>
+                          <Icon name={RISK[topOption.reversibility].icon} />
+                          {tx(RISK[topOption.reversibility].label)}
+                        </span>
+                        <span>
+                          <Icon name="star" />
+                          {tx("opt.recommended")}
+                        </span>
+                      </span>
+                    </span>
+                  </button>
                   <div className="pop-acts">
-                    <button type="button" className="btn" onClick={() => onOpen(top)}>
-                      {tx("tray.open")}
+                    <button type="button" className="pop-opts-link" onClick={() => onOpen(top)}>
+                      {tx("tray.options", { n: topDecision.card.options.length })}
+                      <Icon name="chevron-right" />
                     </button>
                     <button
                       type="button"
-                      className="btn primary"
+                      className="btn sm primary"
                       onClick={() => void approve(top)}
                       disabled={!canMutate || pending}
                     >
@@ -420,43 +693,78 @@ export function TrayPopover({
                     </button>
                   </div>
                 </div>
-              ) : active.length ? (
-                <p className="pop-note">
-                  {tx("tray.no_one_key")}
-                </p>
+              ) : lead ? (
+                <>
+                  <p className="pop-note">{tx("tray.no_one_key")}</p>
+                  <div className="pop-row-wrap">
+                    <button
+                      type="button"
+                      className="pop-row"
+                      aria-label={tx("tray.open_in", { q: needQuestion(lead), p: lead.project })}
+                      onClick={() => onOpen(lead)}
+                    >
+                      <Icon
+                        name={KIND_ICON[lead.kind]}
+                        className={lead.kind === "rescue" && isStopped(snapshot, lead) ? "cred" : "c2"}
+                      />
+                      <span className="pop-row-main">
+                        <span className="pop-row-q">{needQuestion(lead)}</span>
+                        <span className="pop-meta">
+                          <span className="pop-meta-title" title={projectTitle(snapshot, lead.project)}>
+                            {projectTitle(snapshot, lead.project)}
+                          </span>
+                          <span className="pop-meta-age">
+                            {"· "}
+                            {formatAgo(lead.since, anchor)}
+                          </span>
+                        </span>
+                      </span>
+                      <Icon name="chevron-right" className="c3" />
+                    </button>
+                    <NeedSnooze id={lead.id} compact />
+                    {lead.kind === "rescue" ? <NeedDismiss id={lead.id} compact /> : null}
+                  </div>
+                </>
               ) : null}
-              {others.map((need) => (
-                <div key={need.id} className="pop-row-wrap">
-                <button
-                  type="button"
-                  className="pop-row"
-                  aria-label={tx("tray.open_in", { q: needQuestion(need), p: need.project })}
-                  onClick={() => onOpen(need)}
-                >
-                  <Icon
-                    name={KIND_ICON[need.kind]}
-                    className={need.kind === "rescue" && isStopped(snapshot, need) ? "cred" : "c2"}
-                  />
-                  <span className="pop-row-main">
-                    <span className="pop-row-q">{needQuestion(need)}</span>
-                    <span className="pop-meta">
-                      {projectTitle(snapshot, need.project)} · {formatAgo(need.since, anchor)}
-                    </span>
-                  </span>
-                  <Icon name="chevron-right" className="c3" />
+              {more > 0 ? (
+                <button type="button" className="pop-more-needs" data-testid="tray-more-needs" onClick={() => onOpen(null)}>
+                  {more === 1 ? tx("tray.more_needs.one") : tx("tray.more_needs.other", { n: more })}
+                  <Icon name="chevron-right" />
                 </button>
-                <NeedSnooze id={need.id} compact />
-                {need.kind === "rescue" ? <NeedDismiss id={need.id} compact /> : null}
-                </div>
-              ))}
+              ) : null}
             </section>
+            ) : null}
+            {Object.values(snapshot.state.projects).map((project) => (
+              <TrayPoints key={project.summary.slug} project={project} onOpen={onOpenPoint} />
+            ))}
+            {hasProgress ? (
+              <>
+                <TraySummary
+                  moving={counts.movingSteps}
+                  stalled={counts.stalledSteps}
+                  quiet={counts.quietProjects}
+                  animate={animate}
+                  open={projectsOpen}
+                  onToggle={() => setListOpen(!projectsOpen)}
+                />
+                <DisclosureMotion open={projectsOpen} mode="unmount" className="tray-projects m-disclosure">
+                  <TrayWorking
+                    moving={moving}
+                    still={still}
+                    quiet={quiet}
+                    anchor={anchor}
+                    roomy={!active.length}
+                    animate={animate}
+                    onOpenProject={openProject}
+                  />
+                </DisclosureMotion>
+              </>
+            ) : null}
           </>
         )}
       </div>
       <footer className="pop-foot">
         {latest && !pending ? (
-          // A newer release replaces the "Updated" time, as in the sidebar;
-          // it opens Settings › About in the main window.
           <button
             type="button"
             className={animate ? "foot-face foot-pill pop-update foot-in" : "foot-face foot-pill pop-update"}
@@ -467,13 +775,27 @@ export function TrayPopover({
             <span className="foot-text">{tx("update.tag", { version: latest })}</span>
           </button>
         ) : (
-          <span className="faint" title={tx("tray.as_of", { ts: anchor })}>
-            {pending ? tx("tray.saving") : tx("tray.updated", { t: localClock(anchor) })}
+          <span className="pop-foot-left">
+            <span className="faint" title={tx("tray.as_of", { ts: anchor })}>
+              {pending ? tx("tray.saving") : tx("tray.updated", { t: localClock(anchor) })}
+            </span>
           </span>
         )}
-        <button type="button" className="btn" onClick={() => onOpen(null)}>
-          {tx("tray.open_app")}
-        </button>
+        <span className="pop-foot-acts">
+          <button
+            type="button"
+            className="icon-btn pop-inbox"
+            aria-label={mailUnread ? `${tx("side.inbox")} · ${tx("mb.unread_n", { n: mailUnread })}` : tx("side.inbox")}
+            title={tx("side.inbox")}
+            onClick={openInbox}
+          >
+            <Icon name="message-square" />
+            {mailUnread ? <i className="inbox-dot" aria-hidden="true" /> : null}
+          </button>
+          <button type="button" className="btn" onClick={() => onOpen(null)}>
+            {tx("tray.open_app")}
+          </button>
+        </span>
       </footer>
     </div>
   );

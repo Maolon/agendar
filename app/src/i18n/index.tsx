@@ -1,13 +1,3 @@
-/**
- * UI language: English, Simplified Chinese and Traditional Chinese.
- *
- * The person picks a language in Settings › General, or `auto` follows the
- * system's preferred languages: the first Chinese or English tag wins, and
- * anything else (or nothing readable) falls back to English. Script and region
- * decide the Chinese variant: Hant, TW, HK and MO are Traditional; Hans, CN, SG
- * and MY are Simplified (Singapore officially writes Simplified Chinese).
- */
-
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { MESSAGES, type MessageKey } from "./messages";
 
@@ -16,14 +6,12 @@ export type LanguagePreference = "auto" | Language;
 
 export const LANGUAGE_OPTIONS: LanguagePreference[] = ["auto", "en", "zh-Hans", "zh-Hant"];
 
-/** The name of each language in that language (the conventional menu form). */
 export const LANGUAGE_NAMES: Record<Language, string> = {
   en: "English",
   "zh-Hans": "简体中文",
   "zh-Hant": "繁體中文",
 };
 
-/** Map one BCP 47 tag to a supported language, or `null`. */
 export function languageOfTag(tag: string): Language | null {
   const lower = tag.trim().toLowerCase().replace(/_/g, "-");
   if (lower === "en" || lower.startsWith("en-")) return "en";
@@ -35,7 +23,6 @@ export function languageOfTag(tag: string): Language | null {
   return "zh-Hans";
 }
 
-/** The first supported language among the system's preferences, else English. */
 export function detectLanguage(languages: readonly string[] | undefined): Language {
   for (const tag of languages ?? []) {
     const language = languageOfTag(tag);
@@ -70,15 +57,12 @@ export function translator(language: Language): Translate {
   };
 }
 
-/** The language the UI shows now, for plain helpers outside React. */
 let activeLanguage: Language = "en";
 
-/** The language the UI shows now. */
 export function currentLanguage(): Language {
   return activeLanguage;
 }
 
-/** Translate in the active language (helpers such as time formatting). */
 export function tx(key: MessageKey, vars?: Record<string, string | number>): string {
   return translator(activeLanguage)(key, vars);
 }

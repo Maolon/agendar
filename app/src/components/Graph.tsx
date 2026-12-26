@@ -1,13 +1,3 @@
-/**
- * Dependency graph: the prototype's layered plan with the
- * frontend-owned geometry, node state, ancestry highlight and event-driven
- * motion (blips, packets, the unblock moment).
- *
- * Nothing here mutates the DTO; positions live in `graph/layout.ts`, ancestry in
- * `graph/traversal.ts`, and every animation is one committed pulse or one
- * persisted answer. Without motion the same information is rendered statically.
- */
-
 import { tx } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Graph as GraphDto, ProjectState } from "../api/types";
@@ -37,18 +27,14 @@ interface GraphProps {
   project: ProjectState;
   selected: string | null;
   onSelect: (node: string | null) => void;
-  /** Pending decisions/reviews open their card through this explicit action. */
   onOpenNeed: (needId: string) => void;
   motion: boolean;
   pulses: MotionPulse[];
   pulseToken: number;
   play: GraphPlay | null;
   onPlayed: (answerId: string) => void;
-  /** Precomputed geometry (a plan-map lane); defaults to the classic layout. */
   layout?: GraphLayout;
-  /** Full plan used for tracing, so a lane highlights across lanes. */
   traceGraph?: GraphDto;
-  /** Node id -> what it waits on in other lanes ("after …"). */
   after?: ReadonlyMap<string, string>;
 }
 
@@ -60,12 +46,6 @@ interface Bubble {
   to?: string;
 }
 
-/**
- * One travelling packet. SMIL `begin="0s"` means SVG document time zero, so a
- * packet inserted into a graph that has been on screen for a while would sit
- * frozen at its destination. `begin="indefinite"` plus `beginElement()` in the
- * mount effect starts every packet at its own insertion time.
- */
 function Packet({ bubble }: { bubble: Bubble }) {
   const animation = useRef<SVGElement | null>(null);
 
@@ -77,7 +57,6 @@ function Packet({ bubble }: { bubble: Bubble }) {
     try {
       element.beginElement();
     } catch {
-      // Without SMIL support the packet stays on its static path.
     }
   }, [bubble.path]);
 
@@ -97,16 +76,10 @@ function Packet({ bubble }: { bubble: Bubble }) {
   );
 }
 
-/** DOM id for one node, for the In-flight list to scroll into view. */
 export function graphNodeElementId(id: string): string {
   return `gnode-${id.replace(/[^A-Za-z0-9_-]/g, "_")}`;
 }
 
-/**
- * One graph. Selecting a node traces ancestors + descendants; pending
- * decision/review nodes additionally open their card through a labelled
- * secondary control (single click keeps tracing possible).
- */
 export function Graph({
   graph,
   project,
@@ -135,7 +108,6 @@ export function Graph({
   const timers = useRef<number[]>([]);
   const lastToken = useRef(pulseToken);
 
-  // Clear every scheduled animation on unmount or when motion is switched off.
   useEffect(() => {
     if (motion) return;
     for (const timer of timers.current) window.clearTimeout(timer);
@@ -169,7 +141,6 @@ export function Graph({
     );
   }
 
-  /** One blip per new pulse on an eligible node, plus a packet per outgoing edge. */
   useEffect(() => {
     if (!motion) return;
     if (pulseToken === lastToken.current) return;
@@ -193,12 +164,10 @@ export function Graph({
     }
   }, [index, layout, motion, project.summary.slug, pulseToken, pulses]);
 
-  /** The unblock moment: packet at 350 ms, released blips at 1050 ms. */
   useEffect(() => {
     if (!play || play.played) return;
     onPlayed(play.answerId);
     if (!motion) return;
-    // `released` carries feature node paths; the drawn edges use graph node ids.
     const releasedIds = play.released.map((node) =>
       node.startsWith("feature:") ? node : `feature:${node}`,
     );
@@ -223,8 +192,6 @@ export function Graph({
     return <div className="muted-note">{tx("plan.none")}</div>;
   }
 
-  // Never scaled down: a plan wider than the column scrolls horizontally, so
-  // titles stay readable at any size.
   return (
     <div className="gwrap">
       {layout.diagnostic ? (
@@ -264,7 +231,6 @@ export function Graph({
                 <path d="M0 1 L9 5 L0 9 z" className="mk-hl" />
               </marker>
             </defs>
-            {/* Lit edges last, so a traced path is never under a shared bus. */}
             {[...layout.edges]
               .filter((edge) => !edge.marker)
               .sort((a, b) => Number(isHighlighted(highlight, a)) - Number(isHighlighted(highlight, b)))
@@ -304,6 +270,7 @@ export function Graph({
                 className={[
                   "gnode",
                   display.you ? "you" : "",
+                  display.dot === "watching" ? "watching" : "",
                   assumed ? "assumed" : "",
                   feature?.basis === "tainted" ? "tainted" : "",
                   selected === id ? "selected" : "",
@@ -329,7 +296,7 @@ export function Graph({
                   }}
                 >
                   <span
-                    className={`gd ${display.dot}${eligible && motion ? " live" : ""}`}
+                    className={`gd ${display.dot}${(eligible || display.dot === "watching") && motion ? " live" : ""}`}
                     aria-hidden="true"
                   >
                     {display.icon ? <Icon name={display.icon} /> : null}

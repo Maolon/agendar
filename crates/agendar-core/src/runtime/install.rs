@@ -1,11 +1,3 @@
-//! Local installation plans: the Claude Code hook installer and the bundled CLI
-//! PATH link.
-//!
-//! These are local, consented side effects outside the Vault. Every write is planned first, the plan carries a digest, and the write
-//! re-reads the destination and refuses a changed plan. Unrelated settings,
-//! hook entries and matchers are preserved; a target that is a symlink (or has a
-//! symlinked ancestor) is refused instead of followed.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,26 +9,17 @@ use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::{Harness, Sha256, canonical_json};
 use crate::service::shell_quote;
 
-/// Maximum settings file we will read before refusing to touch it.
 pub const MAX_SETTINGS_BYTES: u64 = 1_048_576;
 
-/// One installed hook command in a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookChange {
     pub event: String,
     pub command: String,
     pub timeout_s: u32,
-    /// Claude Code `asyncRewake`: runs in the background and wakes an idle
-    /// session when it exits 2.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub async_rewake: bool,
 }
 
-/// What an installation would do (or did).
-///
-/// This is the shared `InstallPlan` shape plus the fields the
-/// setup screen needs: the exact PATH command and the plan digest that a
-/// non-dry-run call must echo back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,7 +39,6 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
-    /// Recompute the digest from the plan's stable content.
     fn seal(mut self) -> Result<Self> {
         let mut value = serde_json::to_value(&self).map_err(|error| {
             AgendarError::new(
@@ -73,21 +55,14 @@ impl InstallPlan {
     }
 }
 
-/// Which hooks an installation writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookSet {
-    /// The skill protocol's hooks: context and Stop waits.
     Skill,
-    /// Observe-only hooks for agents without the skill: they record working or
-    /// waiting locally and never print anything the model reads.
     Observe,
-    /// The skill protocol's hooks for Codex (`~/.codex/hooks.json`): the same
-    /// reminders and hold-once Stop; Codex has no rewake, its queue wakes it.
     Codex,
 }
 
 impl HookSet {
-    /// The harness whose hook file this set is written to.
     pub fn harness(self) -> Harness {
         match self {
             Self::Codex => Harness::Codex,
@@ -131,7 +106,6 @@ fn commands_for(set: HookSet, cli: &Path) -> Result<Vec<HookChange>> {
     }
 }
 
-/// The exact hook configuration
 fn hook_commands(cli: &Path) -> Result<Vec<HookChange>> {
     let quoted = shell_quote(&cli.to_string_lossy());
     Ok(vec![
@@ -159,7 +133,6 @@ fn hook_commands(cli: &Path) -> Result<Vec<HookChange>> {
             timeout_s: 60,
             async_rewake: false,
         },
-        // An answer that arrives after the turn ended wakes the idle session.
         HookChange {
             event: "Stop".to_owned(),
             command: format!("{quoted} hook rewake"),
@@ -169,15 +142,10 @@ fn hook_commands(cli: &Path) -> Result<Vec<HookChange>> {
     ])
 }
 
-/// The user's home from the environment: `HOME`, else `USERPROFILE` (Windows
-/// rarely sets HOME), or a typed context error. Never an OS-resolved real-user
-/// home, so a redirected HOME in a test never touches the operator's settings.
 pub fn home_dir() -> Result<PathBuf> {
     home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
 }
 
-/// [`home_dir`] over explicit values (testable without touching the process
-/// environment).
 pub fn home_from(
     home: Option<std::ffi::OsString>,
     userprofile: Option<std::ffi::OsString>,
@@ -195,13 +163,10 @@ pub fn home_from(
         })
 }
 
-/// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR` when set, else
-/// `<home>/.claude` (the same on macOS, Linux and Windows).
 pub fn claude_dir(home: &Path) -> PathBuf {
     env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"))
 }
 
-/// Codex's home: `CODEX_HOME` when set, else `<home>/.codex`.
 pub fn codex_dir(home: &Path) -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
 }
@@ -212,7 +177,6 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolve the settings file for this install, honouring an explicit override.
 pub fn claude_settings_path(home: &Path, settings: Option<&Path>) -> PathBuf {
     match settings {
         Some(path) => path.to_path_buf(),
@@ -220,8 +184,6 @@ pub fn claude_settings_path(home: &Path, settings: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The file a hook set is written to: Claude Code's settings, or Codex's
-/// user-level `hooks.json` (same `{"hooks": {...}}` shape).
 pub fn hook_file_path(set: HookSet, home: &Path, settings: Option<&Path>) -> PathBuf {
     match (set, settings) {
         (_, Some(path)) => path.to_path_buf(),
@@ -230,14 +192,6 @@ pub fn hook_file_path(set: HookSet, home: &Path, settings: Option<&Path>) -> Pat
     }
 }
 
-/// Refuse a target that is a symlink, or a symlinked component below the
-/// user's home directory.
-///
-/// The walk is anchored at `$HOME`, not at the filesystem root: platform
-/// aliases such as macOS `/var` are ordinary system symlinks and refusing them
-/// would make every temporary path unusable without protecting the user's own
-/// files. An explicit settings path outside HOME only refuses itself and its
-/// immediate parent.
 fn refuse_symlinked_target(path: &Path) -> Result<()> {
     if fs::symlink_metadata(path)
         .map(|metadata| metadata.file_type().is_symlink())
@@ -284,13 +238,39 @@ fn symlink_refusal(path: &Path) -> AgendarError {
     .with_hint("Point the installer at a real settings path.")
 }
 
+fn tilde_path(path: &Path) -> String {
+    if let Ok(home) = home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        if rest.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+        return Path::new("~").join(rest).display().to_string();
+    }
+    path.display().to_string()
+}
+
+pub(crate) fn io_write_error(path: &Path, error: std::io::Error) -> AgendarError {
+    io_path_error("write", path, error)
+}
+
+fn io_read_error(path: &Path, error: std::io::Error) -> AgendarError {
+    io_path_error("read", path, error)
+}
+
+fn io_path_error(verb: &str, path: &Path, error: std::io::Error) -> AgendarError {
+    let display = tilde_path(path);
+    AgendarError::new(ErrorCode::Io, format!("Cannot {verb} {display}: {error}"))
+        .with_detail("config_write")
+}
+
 fn read_settings(path: &Path) -> Result<Value> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(json!({}));
         }
-        Err(error) => return Err(Into::into(error)),
+        Err(error) => return Err(io_read_error(path, error)),
     };
     if metadata.file_type().is_symlink() {
         return Err(AgendarError::new(
@@ -313,8 +293,7 @@ fn read_settings(path: &Path) -> Result<Value> {
             "The agent config file is larger than 1 MiB.",
         ));
     }
-    let bytes = fs::read(path)?;
-    // An empty file (some agents create their config empty) holds no settings.
+    let bytes = fs::read(path).map_err(|error| io_read_error(path, error))?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
@@ -413,12 +392,10 @@ fn planned_value(current: &Value, changes: &[HookChange]) -> Result<(Value, Vec<
     Ok((value, missing))
 }
 
-/// Plan the Claude Code hook installation for one CLI executable.
 pub fn plan_claude_hooks(cli: &Path, settings: Option<&Path>, home: &Path) -> Result<InstallPlan> {
     plan_claude_hook_set(HookSet::Skill, cli, settings, home)
 }
 
-/// Plan one hook set into Claude Code's settings (dry run, nothing written).
 pub fn plan_claude_hook_set(
     set: HookSet,
     cli: &Path,
@@ -444,10 +421,8 @@ pub fn plan_claude_hook_set(
     .seal()
 }
 
-/// Where one harness keeps its MCP servers, and the `agendar` entry for it.
 struct McpTarget {
     path: PathBuf,
-    /// The object that holds server entries (`mcpServers` or opencode's `mcp`).
     servers_key: &'static str,
     entry: Value,
 }
@@ -501,15 +476,24 @@ fn mcp_target(harness: Harness, cli: &Path, home: &Path) -> Result<McpTarget> {
             "This harness uses Agendar's hooks (install-hooks) or the CLI with the skill.",
         )
         .with_detail("mcp_harness_unsupported")
-        .with_hint("Use --harness pi, opencode, cursor, agy or gemini.")),
+        .with_hint("Use --harness pi, opencode, cursor or agy.")),
     }
 }
 
-/// Plan adding the `agendar` MCP server to one harness's config (dry run).
-/// The file is merged, never replaced; a file that is not plain JSON (for
-/// example JSON with comments) is refused untouched. Keys are rewritten in
-/// sorted order, and the first write keeps one backup.
+fn refuse_deprecated_gemini(harness: Harness) -> Result<()> {
+    if harness == Harness::Gemini {
+        return Err(AgendarError::new(
+            ErrorCode::Usage,
+            "Gemini CLI is deprecated; use `agy` instead.",
+        )
+        .with_detail("gemini_deprecated")
+        .with_hint("Use --harness agy."));
+    }
+    Ok(())
+}
+
 pub fn plan_mcp(harness: Harness, cli: &Path, home: &Path) -> Result<InstallPlan> {
+    refuse_deprecated_gemini(harness)?;
     let target = mcp_target(harness, cli, home)?;
     refuse_symlinked_target(&target.path)?;
     let current = read_settings(&target.path)?;
@@ -531,8 +515,6 @@ pub fn plan_mcp(harness: Harness, cli: &Path, home: &Path) -> Result<InstallPlan
     .seal()
 }
 
-/// Apply a planned MCP install after explicit consent (same guarantees as the
-/// hook installer: re-planned, stale plan refused, one backup).
 pub fn install_mcp(
     harness: Harness,
     cli: &Path,
@@ -576,7 +558,7 @@ pub fn install_mcp(
     servers.insert("agendar".to_owned(), target.entry.clone());
     if let Some(parent) = target.path.parent() {
         refuse_symlinked_target(parent)?;
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|error| io_write_error(parent, error))?;
     }
     if target.path.exists() {
         backup_once(&target.path)?;
@@ -592,11 +574,6 @@ pub fn install_mcp(
     Ok(plan)
 }
 
-/// Apply a previously planned hook installation after explicit consent.
-///
-/// The destination is re-read and re-planned; a changed plan is
-/// `E_STALE_ANSWER` and writes nothing. Exactly one adjacent backup is created
-/// per change, and an already installed file is not rewritten.
 pub fn install_claude_hooks(
     cli: &Path,
     settings: Option<&Path>,
@@ -606,8 +583,6 @@ pub fn install_claude_hooks(
     install_claude_hook_set(HookSet::Skill, cli, settings, home, expected_plan_digest)
 }
 
-/// Apply one planned hook set after explicit consent (see
-/// [`install_claude_hooks`] for the guarantees).
 pub fn install_claude_hook_set(
     set: HookSet,
     cli: &Path,
@@ -636,7 +611,7 @@ pub fn install_claude_hook_set(
     }
     if let Some(parent) = settings_path.parent() {
         refuse_symlinked_target(parent)?;
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|error| io_write_error(parent, error))?;
     }
     if settings_path.exists() {
         backup_once(&settings_path)?;
@@ -676,14 +651,14 @@ fn backup_once(path: &Path) -> Result<PathBuf> {
             .open(&candidate)
         {
             Ok(_) => {
-                fs::copy(path, &candidate)?;
+                fs::copy(path, &candidate).map_err(|error| io_write_error(&candidate, error))?;
                 if let Ok(metadata) = fs::metadata(path) {
                     let _ = fs::set_permissions(&candidate, metadata.permissions());
                 }
                 return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(io_write_error(&candidate, error)),
         }
     }
     Err(
@@ -700,10 +675,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             "The settings path has no parent directory.",
         )
     })?;
-    // The staging leaf is owned by this call: it is created exclusively with an
-    // unpredictable name, so a pre-existing file or symbolic link can never be
-    // followed, truncated or renamed over the destination.
-    let (file, temp) = create_staging_file(parent)?;
+    let (file, temp) = create_staging_file(parent, path)?;
     let staged = stage_and_rename(path, parent, &temp, file, bytes);
     if staged.is_err() {
         let _ = fs::remove_file(&temp);
@@ -711,7 +683,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     staged
 }
 
-/// Write the staged bytes, sync them and rename the owned leaf into place.
 fn stage_and_rename(
     path: &Path,
     parent: &Path,
@@ -721,8 +692,10 @@ fn stage_and_rename(
 ) -> Result<()> {
     use std::io::Write as _;
 
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    file.write_all(bytes)
+        .map_err(|error| io_write_error(path, error))?;
+    file.sync_all()
+        .map_err(|error| io_write_error(path, error))?;
     drop(file);
     #[cfg(unix)]
     {
@@ -730,20 +703,15 @@ fn stage_and_rename(
         let mode = fs::metadata(path)
             .map(|metadata| metadata.permissions().mode())
             .unwrap_or(0o600);
-        fs::set_permissions(temp, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode))
+            .map_err(|error| io_write_error(path, error))?;
     }
-    fs::rename(temp, path)?;
+    fs::rename(temp, path).map_err(|error| io_write_error(path, error))?;
     crate::runtime::sync_dir(parent)?;
     Ok(())
 }
 
-/// Create one fresh staging file for the atomic settings write.
-///
-/// The name carries a random component and the open is `create_new`, so a leaf
-/// that already exists — including a dangling symbolic link — is refused rather
-/// than opened. The file is owner-only from creation, before any settings
-/// content is written.
-fn create_staging_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
+fn create_staging_file(parent: &Path, target_path: &Path) -> Result<(fs::File, PathBuf)> {
     for _ in 0..8 {
         let candidate = parent.join(format!(
             ".agendar-settings-{}-{}.tmp",
@@ -753,7 +721,7 @@ fn create_staging_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
         match open_new_leaf(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(io_write_error(target_path, error)),
         }
     }
     Err(AgendarError::new(
@@ -763,12 +731,6 @@ fn create_staging_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
     .with_detail("settings_staging"))
 }
 
-/// Open a brand-new owner-only leaf, refusing any pre-existing path.
-///
-/// `create_new` makes the call fail with `AlreadyExists` for an existing file,
-/// directory or symbolic link (even a dangling one), so the caller never opens,
-/// truncates or renames an object it did not create. On Unix the permissions
-/// are owner-only from the moment the leaf exists.
 fn open_new_leaf(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -780,20 +742,95 @@ fn open_new_leaf(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-/// Plan the PATH link for the bundled CLI.
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn is_own_dangling_link(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    if !matches!(
+        fs::metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return false;
+    }
+    fs::read_link(path)
+        .ok()
+        .and_then(|target| target.file_name().map(|name| name == "agendar"))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn replace_symlink_atomic(cli: &Path, destination: &Path) -> Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        AgendarError::validation_at(
+            "/destination",
+            "path_link_parent",
+            "The PATH destination has no parent directory.",
+        )
+    })?;
+    for _ in 0..8 {
+        let temp = parent.join(format!(
+            ".agendar-link-{}-{}.tmp",
+            std::process::id(),
+            ulid::Ulid::generate()
+        ));
+        match std::os::unix::fs::symlink(cli, &temp) {
+            Ok(()) => {
+                if let Err(error) = fs::rename(&temp, destination) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(io_write_error(destination, error));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_write_error(destination, error)),
+        }
+    }
+    Err(AgendarError::new(
+        ErrorCode::Io,
+        format!(
+            "Cannot write {}: too many staging collisions.",
+            tilde_path(destination)
+        ),
+    )
+    .with_detail("config_write"))
+}
+
+#[cfg(not(unix))]
+fn replace_symlink_atomic(_cli: &Path, _destination: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub fn plan_path_link(cli: &Path, destination: Option<&Path>, home: &Path) -> Result<InstallPlan> {
     let destination = destination
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local").join("bin").join(cli_name()));
+        .unwrap_or_else(|| default_path_link(home));
     let installed = path_link_matches(cli, &destination)?;
+    let own_dangling = !installed && is_own_dangling_link(&destination);
     if !installed {
-        refuse_symlinked_target(&destination)?;
+        if own_dangling {
+            if let Some(parent) = destination.parent() {
+                refuse_symlinked_target(parent)?;
+            }
+        } else {
+            refuse_symlinked_target(&destination)?;
+        }
     }
     let command = if cfg!(windows) {
         format!(
             "copy /Y \"{}\" \"{}\"",
             cli.display(),
             destination.display()
+        )
+    } else if own_dangling {
+        format!(
+            "ln -sf {} {}",
+            shell_quote(&cli.to_string_lossy()),
+            shell_quote(&destination.to_string_lossy())
         )
     } else {
         format!(
@@ -824,28 +861,137 @@ fn cli_name() -> &'static str {
     }
 }
 
-fn path_link_matches(cli: &Path, destination: &Path) -> Result<bool> {
-    let metadata = match fs::symlink_metadata(destination) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() {
-        let target = fs::read_link(destination)?;
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            destination
-                .parent()
-                .map(|parent| parent.join(&target))
-                .unwrap_or(target)
-        };
-        return Ok(resolved.canonicalize().ok() == cli.canonicalize().ok());
-    }
-    Ok(false)
+pub fn default_path_link(home: &Path) -> PathBuf {
+    home.join(".local").join("bin").join(cli_name())
 }
 
-/// Apply the PATH link after consent.
+fn path_link_matches(cli: &Path, destination: &Path) -> Result<bool> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Ok(same_cli(destination, cli)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_read_error(destination, error)),
+    }
+}
+
+fn same_cli(candidate: &Path, cli: &Path) -> bool {
+    match (candidate.canonicalize(), cli.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right || (cfg!(not(unix)) && same_contents(&left, &right)),
+        _ => false,
+    }
+}
+
+fn same_contents(left: &Path, right: &Path) -> bool {
+    let len = |path: &Path| fs::metadata(path).map(|metadata| metadata.len()).ok();
+    len(left).is_some()
+        && len(left) == len(right)
+        && matches!((fs::read(left), fs::read(right)), (Ok(a), Ok(b)) if a == b)
+}
+
+pub fn stable_cli_path(cli: &Path, home: &Path) -> PathBuf {
+    let link = default_path_link(home);
+    if path_link_matches(cli, &link).unwrap_or(false) {
+        link
+    } else {
+        cli.to_path_buf()
+    }
+}
+
+pub fn repair_path_link(cli: &Path, home: &Path) -> Result<bool> {
+    if cfg!(not(unix)) {
+        return Ok(false);
+    }
+    let destination = default_path_link(home);
+    if !is_own_dangling_link(&destination) {
+        return Ok(false);
+    }
+    if let Some(parent) = destination.parent() {
+        refuse_symlinked_target(parent)?;
+    }
+    replace_symlink_atomic(cli, &destination)?;
+    Ok(true)
+}
+
+pub fn refresh_path_copy(cli: &Path, home: &Path) -> Result<bool> {
+    if cfg!(unix) {
+        return Ok(false);
+    }
+    refresh_copy(cli, &default_path_link(home))
+}
+
+fn parse_cli_version(stdout: &str) -> Option<semver::Version> {
+    let mut parts = stdout.split_whitespace();
+    let program = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || (program != "agendar" && program != "agendar.exe") {
+        return None;
+    }
+    crate::update::parse_version(version)
+}
+
+fn read_cli_version(executable: &Path) -> Option<semver::Version> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(executable)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = String::new();
+    let mut pipe = child.stdout.take()?;
+    pipe.read_to_string(&mut stdout).ok()?;
+    parse_cli_version(&stdout)
+}
+
+fn should_refresh_copy(
+    cli_version: Option<&semver::Version>,
+    copy_version: Option<&semver::Version>,
+) -> bool {
+    matches!(
+        (copy_version, cli_version),
+        (Some(copy), Some(cli)) if copy.cmp_precedence(cli) == std::cmp::Ordering::Less
+    )
+}
+
+fn refresh_copy(cli: &Path, copy: &Path) -> Result<bool> {
+    let is_file = fs::symlink_metadata(copy).is_ok_and(|metadata| metadata.is_file());
+    if !is_file || same_contents(cli, copy) {
+        return Ok(false);
+    }
+    let cli_version = read_cli_version(cli);
+    let copy_version = read_cli_version(copy);
+    if !should_refresh_copy(cli_version.as_ref(), copy_version.as_ref()) {
+        return Ok(false);
+    }
+    let bytes = fs::read(cli).map_err(|error| io_read_error(cli, error))?;
+    write_atomic(copy, &bytes)?;
+    Ok(true)
+}
+
 pub fn install_path_link(
     cli: &Path,
     destination: Option<&Path>,
@@ -869,6 +1015,13 @@ pub fn install_path_link(
             .as_deref()
             .expect("a path-link plan always names a destination"),
     );
+    if is_own_dangling_link(&destination) {
+        if let Some(parent) = destination.parent() {
+            refuse_symlinked_target(parent)?;
+        }
+        replace_symlink_atomic(cli, &destination)?;
+        return Ok(plan);
+    }
     refuse_symlinked_target(&destination)?;
     if let Ok(metadata) = fs::symlink_metadata(&destination) {
         if metadata.file_type().is_symlink() {
@@ -886,15 +1039,16 @@ pub fn install_path_link(
     }
     if let Some(parent) = destination.parent() {
         refuse_symlinked_target(parent)?;
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|error| io_write_error(parent, error))?;
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(cli, &destination)?;
+        std::os::unix::fs::symlink(cli, &destination)
+            .map_err(|error| io_write_error(&destination, error))?;
     }
     #[cfg(not(unix))]
     {
-        fs::copy(cli, &destination)?;
+        fs::copy(cli, &destination).map_err(|error| io_write_error(&destination, error))?;
     }
     Ok(plan)
 }
@@ -905,8 +1059,6 @@ mod tests {
 
     #[test]
     fn a_missing_home_is_a_context_error() {
-        // The helper reads the process environment, so this test only checks
-        // the explicit path resolver and a non-empty home.
         let home = Path::new("/tmp/agendar-home");
         assert_eq!(
             claude_settings_path(home, None),
@@ -959,10 +1111,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Staging leaf safety (1fh review B2)
-    // -----------------------------------------------------------------
-
     #[cfg(unix)]
     #[test]
     fn a_preexisting_staging_symlink_is_never_followed() {
@@ -972,7 +1120,6 @@ mod tests {
         let victim = dir.path().join("victim.json");
         fs::write(&victim, br#"{"permissions":{"allow":["Bash(ls)"]}}"#).expect("victim");
         let settings = dir.path().join("settings.json");
-        // The old - predictable - staging name from the review's repro.
         let planted = dir
             .path()
             .join(format!(".agendar-settings-{}.tmp", std::process::id()));
@@ -1037,6 +1184,132 @@ mod tests {
     }
 
     #[test]
+    fn an_executable_round_trips_through_its_quoting() {
+        for path in ["/opt/agendar/bin/agendar", "/Users/o'neil/My Apps/agendar"] {
+            assert_eq!(unquote(&shell_quote(path)), path);
+        }
+        assert_eq!(unquote("/plain/agendar"), "/plain/agendar");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_stable_path_is_the_path_link_only_while_it_runs_this_cli() {
+        let home = tempfile::tempdir().expect("home");
+        let cli = home.path().join("App/agendar");
+        let other = home.path().join("Other/agendar");
+        for path in [&cli, &other] {
+            fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+            fs::write(path, b"cli").expect("cli");
+        }
+        assert_eq!(stable_cli_path(&cli, home.path()), cli);
+        let link = default_path_link(home.path());
+        fs::create_dir_all(link.parent().expect("dir")).expect("dir");
+        std::os::unix::fs::symlink(&other, &link).expect("link");
+        assert_eq!(stable_cli_path(&cli, home.path()), cli, "links elsewhere");
+        fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&cli, &link).expect("link");
+        assert_eq!(stable_cli_path(&cli, home.path()), link);
+        assert!(same_cli(&cli, &link));
+        assert!(!same_cli(&other, &link));
+    }
+
+    #[test]
+    fn version_comparison_refreshes_only_strictly_older_copies() {
+        let v01 = parse_cli_version("agendar 0.1.0\n").expect("v01");
+        let v02 = parse_cli_version("agendar.exe 0.2.0\r\n").expect("v02");
+        let v03 = parse_cli_version("agendar 0.3.0").expect("v03");
+        assert!(parse_cli_version("other 0.2.0").is_none());
+        assert!(parse_cli_version("agendar not-a-version").is_none());
+        assert!(parse_cli_version("").is_none());
+
+        assert!(should_refresh_copy(Some(&v02), Some(&v01)));
+        assert!(!should_refresh_copy(Some(&v02), Some(&v02)));
+        assert!(!should_refresh_copy(Some(&v02), Some(&v03)));
+        assert!(!should_refresh_copy(Some(&v02), None));
+        assert!(!should_refresh_copy(None, Some(&v01)));
+        assert!(!should_refresh_copy(None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_path_copy_is_refreshed_and_newer_or_unreadable_copies_are_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn write_cli_stub(path: &Path, body: &str) {
+            fs::write(path, body).expect("write stub");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = dir.path().join("agendar-cli");
+        let copy = dir.path().join("agendar-copy");
+        let cli_body = "#!/bin/sh\necho 'agendar 0.2.0'\n";
+        write_cli_stub(&cli, cli_body);
+
+        assert!(!refresh_copy(&cli, &copy).expect("absent"));
+        assert!(!copy.exists());
+
+        let newer_body = "#!/bin/sh\necho 'agendar 0.3.0'\n";
+        write_cli_stub(&copy, newer_body);
+        assert!(!refresh_copy(&cli, &copy).expect("newer"));
+        assert_eq!(fs::read_to_string(&copy).expect("copy"), newer_body);
+
+        let broken_body = "#!/bin/sh\nexit 1\n";
+        write_cli_stub(&copy, broken_body);
+        assert!(!refresh_copy(&cli, &copy).expect("unreadable"));
+        assert_eq!(fs::read_to_string(&copy).expect("copy"), broken_body);
+
+        let older_body = "#!/bin/sh\necho 'agendar 0.1.0'\n";
+        write_cli_stub(&copy, older_body);
+        assert!(refresh_copy(&cli, &copy).expect("refresh"));
+        assert_eq!(fs::read_to_string(&copy).expect("copy"), cli_body);
+        assert!(!refresh_copy(&cli, &copy).expect("current"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_own_path_link_is_repaired_while_conflicts_remain_refused() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().expect("home");
+        let cli = home.path().join("App/agendar");
+        fs::create_dir_all(cli.parent().expect("cli dir")).expect("cli dir");
+        fs::write(&cli, b"cli").expect("cli");
+
+        let link = default_path_link(home.path());
+        fs::create_dir_all(link.parent().expect("bin dir")).expect("bin dir");
+
+        let old_cli = home.path().join("OldApp/agendar");
+        symlink(&old_cli, &link).expect("dangling own link");
+        let plan = plan_path_link(&cli, None, home.path()).expect("plan repair");
+        assert!(!plan.already_installed);
+        install_path_link(&cli, None, home.path(), &plan.plan_digest).expect("repair install");
+        assert_eq!(fs::read_link(&link).expect("repaired target"), cli);
+
+        fs::remove_file(&link).expect("unlink");
+        symlink(&old_cli, &link).expect("dangling own link");
+        assert!(repair_path_link(&cli, home.path()).expect("startup repair"));
+        assert_eq!(fs::read_link(&link).expect("repaired target"), cli);
+        assert!(!repair_path_link(&cli, home.path()).expect("already live"));
+
+        fs::remove_file(&link).expect("unlink");
+        let other_dangling = home.path().join("OldApp/not-agendar");
+        symlink(&other_dangling, &link).expect("dangling other link");
+        assert!(plan_path_link(&cli, None, home.path()).is_err());
+        assert!(!repair_path_link(&cli, home.path()).expect("skip other dangling"));
+        assert_eq!(fs::read_link(&link).expect("kept"), other_dangling);
+
+        fs::remove_file(&link).expect("unlink");
+        fs::write(&link, b"unrelated").expect("regular file");
+        let file_plan = plan_path_link(&cli, None, home.path()).expect("plan");
+        let conflict = install_path_link(&cli, None, home.path(), &file_plan.plan_digest)
+            .expect_err("regular file conflict");
+        assert_eq!(conflict.detail(), Some("path_link_conflict"));
+        assert!(!repair_path_link(&cli, home.path()).expect("skip regular file"));
+        assert_eq!(fs::read(&link).expect("kept"), b"unrelated");
+    }
+
+    #[test]
     fn the_plan_digest_changes_when_a_change_changes() {
         let plan = InstallPlan {
             harness: Some(Harness::ClaudeCode),
@@ -1063,12 +1336,6 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bindings: how each agent harness is connected to Agendar
-// ---------------------------------------------------------------------------
-
-/// How a harness is connected: hooks (Claude Code, Codex), the MCP server
-/// (pi, opencode, Cursor, Antigravity, Gemini CLI), or by hand (dsh).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingKind {
@@ -1077,46 +1344,39 @@ pub enum BindingKind {
     Manual,
 }
 
-/// Whether a harness is bound to this Agendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingState {
     Bound,
     NotBound,
-    /// Bound to another Agendar executable (an old install path): rebind.
     Stale,
-    /// The config file is not plain JSON; Agendar will not touch it.
     Unreadable,
-    /// Bound by hand (dsh); Agendar cannot check it.
     Manual,
 }
 
-/// One harness's binding, for Settings and `agendar bindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub harness: Harness,
     pub kind: BindingKind,
     pub state: BindingState,
-    /// The harness's executable was found on PATH (or its home folder exists).
     pub found: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub older_path: bool,
 }
 
-/// Every harness Agendar can bind, in display order.
-pub const BINDABLE: [Harness; 8] = [
+pub const BINDABLE: [Harness; 7] = [
     Harness::ClaudeCode,
     Harness::Codex,
     Harness::Cursor,
-    Harness::Gemini,
     Harness::Agy,
     Harness::OpenCode,
     Harness::Pi,
     Harness::Dsh,
 ];
 
-/// The kind of binding a harness uses, when it has one.
 pub fn binding_kind(harness: Harness) -> Option<BindingKind> {
     match harness {
         Harness::ClaudeCode | Harness::Codex => Some(BindingKind::Hooks),
@@ -1128,18 +1388,12 @@ pub fn binding_kind(harness: Harness) -> Option<BindingKind> {
     }
 }
 
-/// The harness an agent's shell runs in, from the variables each harness sets
-/// for its tools (for `agendar bind` without `--harness`).
 pub fn detect_harness() -> Option<Harness> {
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    // Most specific first: Cursor also runs Claude Code's hooks, and several
-    // CLIs set the generic AGENT variable.
     if set("CURSOR_AGENT") || set("CURSOR_CONVERSATION_ID") {
         Some(Harness::Cursor)
     } else if set("ANTIGRAVITY_AGENT") {
         Some(Harness::Agy)
-    } else if set("GEMINI_CLI") {
-        Some(Harness::Gemini)
     } else if set("PI_CODING_AGENT") || set("PI_SESSION_ID") {
         Some(Harness::Pi)
     } else if set("OPENCODE") || set("OPENCODE_PID") {
@@ -1163,8 +1417,6 @@ fn hook_set_for(harness: Harness) -> Option<HookSet> {
     }
 }
 
-/// An Agendar hook command of this set, for any Agendar executable path (so a
-/// binding to an old path is recognised as stale, and unbinding removes it).
 fn is_agendar_hook(set: HookSet, command: &str) -> bool {
     let actions: &[&str] = match set {
         HookSet::Skill => &[
@@ -1232,115 +1484,189 @@ fn executable_found(harness: Harness, home: &Path) -> bool {
             })
         })
     });
-    // dsh usually runs from npx or a checkout: its home folder is the sign.
     on_path || (harness == Harness::Dsh && home.join(".dsh").is_dir())
 }
 
-/// The binding of one harness.
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        text[1..text.len() - 1].replace("'\\''", "'")
+    } else if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        text[1..text.len() - 1].replace("\\\"", "\"")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn names_cli(command: &str, suffix: &str, cli: &Path) -> bool {
+    command
+        .trim_end()
+        .strip_suffix(suffix)
+        .is_some_and(|executable| same_cli(Path::new(&unquote(executable)), cli))
+}
+
+fn mcp_entry_cli(entry: &Value) -> Option<&str> {
+    let command = entry.get("command")?;
+    command
+        .as_str()
+        .or_else(|| command.get(0).and_then(Value::as_str))
+}
+
+fn with_mcp_cli(entry: &Value, cli: &str) -> Value {
+    let mut entry = entry.clone();
+    match entry.get_mut("command") {
+        Some(Value::String(command)) => *command = cli.to_owned(),
+        Some(Value::Array(command)) if !command.is_empty() => command[0] = json!(cli),
+        _ => {}
+    }
+    entry
+}
+
 pub fn binding_status(harness: Harness, cli: &Path, home: &Path) -> Option<Binding> {
+    inspect(harness, cli, home).map(|(binding, _)| binding)
+}
+
+fn inspect(harness: Harness, cli: &Path, home: &Path) -> Option<(Binding, bool)> {
     let kind = binding_kind(harness)?;
     let found = executable_found(harness, home);
-    let binding = |state, path: Option<PathBuf>, detail: String| Binding {
+    let binding = |state, path: Option<PathBuf>, detail: &str| Binding {
         harness,
         kind,
         state,
         found,
         path: path.map(|path| path.to_string_lossy().into_owned()),
-        detail,
+        detail: detail.to_owned(),
+        older_path: false,
     };
     Some(match kind {
         BindingKind::Hooks => {
             let set = hook_set_for(harness)?;
             let path = hook_file_path(set, home, None);
             match read_settings(&path) {
-                Err(error) => binding(
-                    BindingState::Unreadable,
-                    Some(path),
-                    error.message().to_owned(),
+                Err(error) => (
+                    binding(BindingState::Unreadable, Some(path), error.message()),
+                    false,
                 ),
                 Ok(current) => {
                     let wanted = commands_for(set, cli).unwrap_or_default();
-                    let present = hook_commands_in(&current);
-                    let all = wanted
+                    let quoted = shell_quote(&cli.to_string_lossy());
+                    let suffixes: Vec<&str> = wanted
                         .iter()
-                        .all(|change| present.iter().any(|command| command == &change.command));
-                    let ours = present.iter().any(|command| is_agendar_hook(set, command));
-                    if all {
-                        binding(
-                            BindingState::Bound,
-                            Some(path),
-                            "Hooks installed.".to_owned(),
-                        )
-                    } else if ours {
-                        binding(
-                            BindingState::Stale,
-                            Some(path),
-                            "Hooks point to another Agendar install or are incomplete; rebind."
-                                .to_owned(),
+                        .filter_map(|change| change.command.strip_prefix(&quoted))
+                        .collect();
+                    let present = hook_commands_in(&current);
+                    let all = suffixes.iter().all(|suffix| {
+                        present
+                            .iter()
+                            .any(|command| names_cli(command, suffix, cli))
+                    });
+                    let ours: Vec<&String> = present
+                        .iter()
+                        .filter(|command| is_agendar_hook(set, command))
+                        .collect();
+                    let foreign = ours.iter().any(|command| {
+                        !suffixes
+                            .iter()
+                            .any(|suffix| names_cli(command, suffix, cli))
+                    });
+                    if all && !foreign {
+                        let mut bound =
+                            binding(BindingState::Bound, Some(path), "Hooks installed.");
+                        bound.older_path = !wanted
+                            .iter()
+                            .all(|change| present.contains(&change.command));
+                        (bound, false)
+                    } else if !ours.is_empty() {
+                        (
+                            binding(
+                                BindingState::Stale,
+                                Some(path),
+                                "Hooks point to another Agendar install or are incomplete; rebind.",
+                            ),
+                            foreign,
                         )
                     } else {
-                        binding(
-                            BindingState::NotBound,
-                            Some(path),
-                            "No Agendar hooks.".to_owned(),
+                        (
+                            binding(BindingState::NotBound, Some(path), "No Agendar hooks."),
+                            false,
                         )
                     }
                 }
             }
         }
         BindingKind::Mcp => {
-            let Ok(target) = mcp_target(harness, cli, home) else {
-                return None;
-            };
+            let target = mcp_target(harness, cli, home).ok()?;
             match read_settings(&target.path) {
-                Err(error) => binding(
-                    BindingState::Unreadable,
-                    Some(target.path),
-                    error.message().to_owned(),
+                Err(error) => (
+                    binding(BindingState::Unreadable, Some(target.path), error.message()),
+                    false,
                 ),
                 Ok(current) => match current
                     .get(target.servers_key)
                     .and_then(|servers| servers.get("agendar"))
                 {
-                    Some(entry) if entry == &target.entry => binding(
-                        BindingState::Bound,
-                        Some(target.path),
-                        "MCP server added.".to_owned(),
+                    None => (
+                        binding(
+                            BindingState::NotBound,
+                            Some(target.path),
+                            "No agendar MCP server.",
+                        ),
+                        false,
                     ),
-                    Some(_) => binding(
-                        BindingState::Stale,
-                        Some(target.path),
-                        "The agendar MCP entry points elsewhere; rebind.".to_owned(),
-                    ),
-                    None => binding(
-                        BindingState::NotBound,
-                        Some(target.path),
-                        "No agendar MCP server.".to_owned(),
-                    ),
+                    Some(entry) => {
+                        let this = mcp_entry_cli(entry)
+                            .is_some_and(|executable| same_cli(Path::new(executable), cli));
+                        if this && with_mcp_cli(entry, &cli.to_string_lossy()) == target.entry {
+                            let mut bound = binding(
+                                BindingState::Bound,
+                                Some(target.path),
+                                "MCP server added.",
+                            );
+                            bound.older_path = entry != &target.entry;
+                            (bound, false)
+                        } else {
+                            (
+                                binding(
+                                    BindingState::Stale,
+                                    Some(target.path),
+                                    "The agendar MCP entry points elsewhere; rebind.",
+                                ),
+                                !this,
+                            )
+                        }
+                    }
                 },
             }
         }
-        BindingKind::Manual => binding(
-            BindingState::Manual,
-            None,
-            format!(
-                "Add an MCP server row to dsh's mcp-client config: stdio, command `{}`, args `mcp --harness dsh`.",
-                cli.to_string_lossy()
+        BindingKind::Manual => (
+            binding(
+                BindingState::Manual,
+                None,
+                &format!(
+                    "Add an MCP server row to dsh's mcp-client config: stdio, command `{}`, args `mcp --harness dsh`.",
+                    cli.to_string_lossy()
+                ),
             ),
+            false,
         ),
     })
 }
 
-/// Every bindable harness's binding.
 pub fn bindings(cli: &Path, home: &Path) -> Vec<Binding> {
-    BINDABLE
+    let mut rows: Vec<Binding> = BINDABLE
         .iter()
         .filter_map(|harness| binding_status(*harness, cli, home))
-        .collect()
+        .collect();
+    if let Some(gemini) = binding_status(Harness::Gemini, cli, home)
+        && matches!(gemini.state, BindingState::Bound | BindingState::Stale)
+    {
+        rows.push(gemini);
+    }
+    rows
 }
 
-/// Bind one harness (hooks or MCP); a stale binding is replaced.
 pub fn bind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
+    refuse_deprecated_gemini(harness)?;
     match binding_kind(harness) {
         Some(BindingKind::Hooks) => {
             let set = hook_set_for(harness).expect("hooks kind has a set");
@@ -1351,6 +1677,9 @@ pub fn bind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
         Some(BindingKind::Mcp) => {
             let plan = plan_mcp(harness, cli, home)?;
             install_mcp(harness, cli, home, &plan.plan_digest)?;
+            if harness == Harness::Agy {
+                install_agy_hooks(cli, home)?;
+            }
         }
         Some(BindingKind::Manual) | None => {
             let detail = binding_status(harness, cli, home)
@@ -1368,7 +1697,105 @@ pub fn bind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
         .ok_or_else(|| AgendarError::new(ErrorCode::Io, "The binding could not be read back."))
 }
 
-/// Remove Agendar's hooks or MCP entry for one harness; other entries stay.
+pub fn next_step(harness: Harness) -> &'static str {
+    match harness {
+        Harness::ClaudeCode => "Restart Claude Code (or open /hooks) so the Agendar hooks load.",
+        Harness::Codex => {
+            "Open /hooks in Codex and trust the Agendar hooks; Codex trusts each hook by its command, so trust them again whenever the Agendar path changes."
+        }
+        _ => "Restart the agent so it loads the agendar MCP server, then call its `board` tool.",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindResult {
+    Bound,
+    WouldBind,
+    AlreadyBound,
+    OtherAgendar,
+    Manual,
+    Failed,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindOutcome {
+    pub harness: Harness,
+    pub result: BindResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<InstallPlan>,
+}
+
+pub fn bind_all(cli: &Path, home: &Path, dry_run: bool, replace: bool) -> Vec<BindOutcome> {
+    BINDABLE
+        .iter()
+        .filter_map(|harness| inspect(*harness, cli, home))
+        .map(|(binding, foreign)| {
+            let harness = binding.harness;
+            let outcome = |result, next_step: Option<String>, plan| BindOutcome {
+                harness,
+                result,
+                path: binding.path.clone(),
+                next_step,
+                plan,
+            };
+            if !binding.found {
+                return outcome(BindResult::NotFound, None, None);
+            }
+            match binding.state {
+                BindingState::Bound => return outcome(BindResult::AlreadyBound, None, None),
+                BindingState::Manual => {
+                    return outcome(BindResult::Manual, Some(binding.detail.clone()), None);
+                }
+                BindingState::Unreadable => {
+                    return outcome(BindResult::Failed, Some(binding.detail.clone()), None);
+                }
+                BindingState::Stale if foreign && !replace => {
+                    return outcome(
+                        BindResult::OtherAgendar,
+                        Some(
+                            "Bound to another Agendar; pass --replace to switch it to this one."
+                                .to_owned(),
+                        ),
+                        None,
+                    );
+                }
+                BindingState::Stale | BindingState::NotBound => {}
+            }
+            let failed = |error: AgendarError| {
+                let message = match error.hint() {
+                    Some(hint) => format!("{} {hint}", error.message()),
+                    None => error.message().to_owned(),
+                };
+                outcome(BindResult::Failed, Some(message), None)
+            };
+            if dry_run {
+                let plan = match hook_set_for(harness) {
+                    Some(set) => plan_claude_hook_set(set, cli, None, home),
+                    None => plan_mcp(harness, cli, home),
+                };
+                return match plan {
+                    Ok(plan) => outcome(
+                        BindResult::WouldBind,
+                        Some(next_step(harness).to_owned()),
+                        Some(plan),
+                    ),
+                    Err(error) => failed(error),
+                };
+            }
+            match bind(harness, cli, home) {
+                Ok(_) => outcome(BindResult::Bound, Some(next_step(harness).to_owned()), None),
+                Err(error) => failed(error),
+            }
+        })
+        .collect()
+}
+
 pub fn unbind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
     match binding_kind(harness) {
         Some(BindingKind::Hooks) => {
@@ -1385,6 +1812,9 @@ pub fn unbind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
             if removed {
                 write_settings(&target.path, &value)?;
             }
+            if harness == Harness::Agy {
+                unbind_agy_hooks(home)?;
+            }
         }
         Some(BindingKind::Manual) | None => {
             return Err(AgendarError::new(
@@ -1396,6 +1826,73 @@ pub fn unbind(harness: Harness, cli: &Path, home: &Path) -> Result<Binding> {
     }
     binding_status(harness, cli, home)
         .ok_or_else(|| AgendarError::new(ErrorCode::Io, "The binding could not be read back."))
+}
+
+fn agy_hooks_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("config").join("hooks.json")
+}
+
+fn agy_hooks_entry(cli: &Path) -> Value {
+    let quoted = shell_quote(&cli.to_string_lossy());
+    json!({
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": format!("{quoted} hook --harness agy session-start"),
+                "timeout": 15
+            }
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": format!("{quoted} hook --harness agy user-prompt-submit"),
+                "timeout": 10
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": format!("{quoted} hook --harness agy stop"),
+                "timeout": 60
+            }
+        ]
+    })
+}
+
+fn install_agy_hooks(cli: &Path, home: &Path) -> Result<()> {
+    let path = agy_hooks_path(home);
+    refuse_symlinked_target(&path)?;
+    let mut value = read_settings(&path)?;
+    let entry = agy_hooks_entry(cli);
+    if value.get("agendar") == Some(&entry) {
+        return Ok(());
+    }
+    let root = value.as_object_mut().ok_or_else(|| {
+        AgendarError::validation_at(
+            "/settings",
+            "settings_not_object",
+            "hooks.json must be a JSON object.",
+        )
+    })?;
+    root.insert("agendar".to_owned(), entry);
+    write_settings(&path, &value)
+}
+
+fn unbind_agy_hooks(home: &Path) -> Result<()> {
+    let path = agy_hooks_path(home);
+    if !path.exists() {
+        return Ok(());
+    }
+    refuse_symlinked_target(&path)?;
+    let mut value = read_settings(&path)?;
+    let removed = value
+        .as_object_mut()
+        .and_then(|root| root.remove("agendar"))
+        .is_some();
+    if removed {
+        write_settings(&path, &value)?;
+    }
+    Ok(())
 }
 
 fn unbind_hooks(set: HookSet, home: &Path) -> Result<()> {
@@ -1416,7 +1913,6 @@ fn unbind_hooks(set: HookSet, home: &Path) -> Result<()> {
                     changed |= list.len() != before;
                 }
             }
-            // Drop entries left without hooks.
             entries.retain(|entry| {
                 entry
                     .get("hooks")

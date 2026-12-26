@@ -1,5 +1,3 @@
-//! Command dispatch into the shared service.
-
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -8,12 +6,11 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
-use agendar_core::adapters::Adapter;
 use agendar_core::board::BoardView;
 use agendar_core::error::{AgendarError, ErrorCode, Result};
 use agendar_core::model::{
     BlobExt, CriterionId, DecisionCard, DeliveredOutcome, EventId, Harness, NodePath, PlanFeature,
-    ProjectDeclared, Sha256, UtcTime, WorkStatus,
+    ProjectDeclared, SessionId, Sha256, UtcTime, WorkStatus,
 };
 use agendar_core::runtime::sessions::process_identity;
 use agendar_core::runtime::steward::steward_tick;
@@ -23,42 +20,51 @@ use agendar_core::vault::Clock;
 use agendar_core::vault::SystemClock;
 
 use crate::args::{
-    BlobCommand, Cli, Command, Context, FeatureCommand, HookCommand, IndexCommand, ProgressCommand,
-    ProjectCommand, SkillCommand, StateCommand, VerifiedInput, parse_duration, parse_eta, resolve,
+    BlobCommand, Cli, Command, Context, FeatureCommand, HarnessArg, HookCommand, IndexCommand,
+    ObservedStateArg, ProgressCommand, ProjectCommand, SkillCommand, StateCommand, VerifiedInput,
+    parse_duration, parse_eta, resolve,
 };
 use crate::delivery::{self, BlobInput, DeliveryInput, parse_blob_ext};
 use crate::hooks::HookInput;
 use crate::output;
 
-/// Maximum local JSON input object.
 pub const MAX_JSON_INPUT_BYTES: usize = 65_536;
 
-/// Dispatch one parsed invocation.
-/// How long an agent command waits for a local lock that other Agendar
-/// processes hold before it gives up with `E_BUSY`.
 const CLI_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn dispatch(cli: Cli) -> i32 {
-    // An agent command waits out the other processes' refreshes instead of
-    // failing after the app's short wait. Hooks keep the short wait: they run
-    // inside the harness's own time budget, often in front of the user.
     if !matches!(cli.command, Command::Hook { .. }) {
         agendar_core::runtime::set_lock_wait(CLI_LOCK_WAIT);
     }
-    // The MCP server resolves context per tool call (it runs this CLI).
+    agendar_core::service::set_cli_context(
+        cli.vault.as_deref(),
+        cli.data_dir.as_deref(),
+        cli.project.as_deref(),
+    );
     if let Command::Mcp { harness } = &cli.command {
-        return crate::mcp::run((*harness).into());
+        return crate::mcp::run((*harness).into(), mcp_globals(&cli));
     }
     if let Command::InstallMcp { harness, yes } = &cli.command {
         return run_install_mcp((*harness).into(), *yes);
     }
     match &cli.command {
-        Command::Bind { harness } => return run_bind(harness.map(Into::into), true),
+        Command::Bind {
+            all: true,
+            yes,
+            replace,
+            ..
+        } => return run_bind_all(!*yes, *replace, cli.verbose),
+        Command::Bind { harness, yes, .. } => {
+            return if *yes {
+                run_bind(harness.map(Into::into), true)
+            } else {
+                run_bind_plan(harness.map(Into::into))
+            };
+        }
         Command::Unbind { harness } => return run_bind(Some((*harness).into()), false),
         Command::Bindings => return run_bindings(),
         _ => {}
     }
-    // Installation is a local setup action; it must work before a Vault exists.
     if let Command::InstallHooks {
         harness,
         yes,
@@ -68,33 +74,51 @@ pub fn dispatch(cli: Cli) -> i32 {
     {
         return run_install_hooks(*harness, *yes, settings.clone(), *dry_run);
     }
-    // The observe hook runs for agents without the skill: no Vault, no project,
-    // never a word on stdout, never a failure the harness would notice.
     if let Command::Hook {
-        action: HookCommand::Observe,
+        action: HookCommand::Osc7501(args),
         ..
     } = &cli.command
     {
-        return run_observe(cli.data_dir.as_deref());
+        return crate::osc7501::run_osc7501(&cli, args);
     }
-    // The embedded skill is a bundled asset. Agents read it as a fallback before
-    // any Vault or local config exists, so it never resolves a context.
+    if let Command::Hook { harness, action } = &cli.command
+        && crate::hooks::is_dispatcher_role()
+    {
+        return run_dispatcher_hook(*harness, action);
+    }
+    if let Command::Hook { harness, .. } = &cli.command
+        && crate::hooks::is_foreign_host_env_for((*harness).into())
+    {
+        return 0;
+    }
+    if let Command::Hook {
+        harness,
+        action: action @ HookCommand::Observe { .. },
+    } = &cli.command
+    {
+        return run_observe(&cli, *harness, action);
+    }
     if let Command::Skill { action } = &cli.command {
-        return run_skill(action);
+        return run_skill(&cli, action);
     }
-    // The input reference is static, like the skill.
+    if let Command::Peer { action } = &cli.command {
+        return crate::peer::run_peer(&cli, action);
+    }
     if let Command::Schema { kind } = &cli.command {
         return match agendar_core::model::schema::schema(kind.as_deref()) {
             Some(value) => output::success("schema", value, None),
             None => 2,
         };
     }
-    // The update check reads and writes the local data directory only.
+    if let Command::Wake {
+        action: crate::args::WakeCommand::InitSample { yes },
+    } = &cli.command
+    {
+        return crate::wake::run_init_sample(&cli, *yes);
+    }
     if let Command::Update { .. } = &cli.command {
         return run_update(&cli);
     }
-    // Repository links are local config only; they must work before a Vault
-    // exists on this host.
     if let Command::Project {
         action: ProjectCommand::Link { repo },
     } = &cli.command
@@ -114,23 +138,97 @@ pub fn dispatch(cli: Cli) -> i32 {
             harness_session,
             pid,
             repo,
-        } => run_init(&context, harness, harness_session, pid, repo),
+            parent,
+            model,
+            effort,
+        } => match crate::link::link_input(parent, model, effort) {
+            Ok(link) => run_init(&context, harness, harness_session, pid, repo, link),
+            Err(error) => output::error(&error),
+        },
         Command::Project { action } => match action {
-            ProjectCommand::Declare { json } => run_project_declare(&context, &json),
-            // Handled before context resolution; unreachable here.
+            ProjectCommand::Declare { json, fields } => {
+                run_project_declare(&context, json.as_deref(), &fields)
+            }
             ProjectCommand::Link { .. } => 2,
         },
         Command::Feature { action } => match action {
-            FeatureCommand::Declare { node, json } => run_feature_declare(&context, &node, &json),
+            FeatureCommand::Declare { node, json, fields } => {
+                run_feature_declare(&context, &node, json.as_deref(), &fields)
+            }
         },
         Command::Progress { action } => run_progress(&context, action),
+        Command::Resource { json, xml } => {
+            let run = || -> Result<i32> {
+                let service = open(&context)?;
+                let project = context.require_project()?;
+                let session = context.require_session()?;
+                let change = if xml {
+                    Some(crate::resource::xml(&read_stdin_bounded(
+                        MAX_JSON_INPUT_BYTES,
+                    )?)?)
+                } else {
+                    json.as_deref()
+                        .map(|path| typed(read_json_input(path)?))
+                        .transpose()?
+                };
+                let data = if let Some(change) = change {
+                    service.report_resource(
+                        &project,
+                        &session,
+                        change,
+                        context.request_id.as_deref(),
+                    )?
+                } else {
+                    json!({"resources":service.resources(&project,&session,context.cached)?})
+                };
+                Ok(finish(&service, "resource", data, context.cached))
+            };
+            run().unwrap_or_else(|error| output::error(&error))
+        }
+        Command::Point {
+            node,
+            attempt,
+            json,
+        } => {
+            let run = || -> Result<i32> {
+                let service = open(&context)?;
+                let data = service.report_point(
+                    &context.require_project()?,
+                    &context.require_session()?,
+                    &NodePath::parse(&node)?,
+                    &EventId::parse(&attempt)?,
+                    typed(read_json_input(&json)?)?,
+                    context.request_id.as_deref(),
+                )?;
+                Ok(finish(&service, "point", data, false))
+            };
+            run().unwrap_or_else(|error| output::error(&error))
+        }
         Command::Pulse {
             node,
             attempt,
             message,
             boundary,
             eta,
-        } => run_pulse(&context, node, attempt, message, boundary, eta),
+            evidence_checks,
+            evidence_refs,
+            evidence_snippets,
+            evidence_images,
+            evidence_json,
+        } => {
+            let json = match evidence_json.as_deref().map(read_json_input).transpose() {
+                Ok(json) => json,
+                Err(error) => return output::error(&error),
+            };
+            let evidence = crate::evidence::EvidenceFlags {
+                checks: evidence_checks,
+                refs: evidence_refs,
+                snippets: evidence_snippets,
+                images: evidence_images,
+                json,
+            };
+            run_pulse(&context, node, attempt, message, boundary, eta, evidence)
+        }
         Command::Ask {
             node,
             json,
@@ -139,6 +237,7 @@ pub fn dispatch(cli: Cli) -> i32 {
             recommend,
             why,
             takeover,
+            media,
             mode,
         } => {
             let quick = QuickAsk {
@@ -153,6 +252,7 @@ pub fn dispatch(cli: Cli) -> i32 {
                 node.as_deref(),
                 json.as_deref(),
                 quick,
+                &media,
                 mode.into(),
             )
         }
@@ -167,6 +267,8 @@ pub fn dispatch(cli: Cli) -> i32 {
             restarted,
         } => run_ack(&context, &answer_id, restarted),
         Command::Withdraw { ask_id, reason } => run_withdraw(&context, &ask_id, reason),
+        Command::Mail { action } => crate::mail::run(&context, *action),
+        Command::Wake { action } => crate::wake::run(&context, action),
         Command::Report {
             title,
             summary,
@@ -174,6 +276,7 @@ pub fn dispatch(cli: Cli) -> i32 {
             node,
             kind,
             domain,
+            assets,
         } => run_report(
             &context,
             title,
@@ -182,6 +285,7 @@ pub fn dispatch(cli: Cli) -> i32 {
             node.as_deref(),
             kind.map(Into::into),
             domain.map(Into::into),
+            &assets,
         ),
         Command::Blob { action } => match action {
             BlobCommand::Put { file, ext } => run_blob_put(&context, &file, &ext),
@@ -222,12 +326,12 @@ pub fn dispatch(cli: Cli) -> i32 {
         Command::State { action } => match action {
             StateCommand::Export { as_of } => run_state_export(&context, &as_of),
         },
+        Command::Usage { action } => crate::usage::run(&context, action),
         Command::Steward { once } => run_steward(&context, once),
         Command::Hook { harness, action } => {
             crate::hooks::set_harness(harness.into());
             run_hook(&context, action)
         }
-        // Handled before context resolution; unreachable here.
         Command::InstallHooks { .. }
         | Command::Skill { .. }
         | Command::Schema { .. }
@@ -236,17 +340,35 @@ pub fn dispatch(cli: Cli) -> i32 {
         | Command::Bind { .. }
         | Command::Unbind { .. }
         | Command::Bindings
-        | Command::Update { .. } => 2,
+        | Command::Update { .. }
+        | Command::Peer { .. } => 2,
     }
 }
 
-fn open(context: &Context) -> Result<Service> {
+fn mcp_globals(cli: &Cli) -> Vec<String> {
+    let absolute = |path: &std::path::Path| {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut globals = Vec::new();
+    if let Some(vault) = &cli.vault {
+        globals.extend(["--vault".to_owned(), absolute(vault)]);
+    }
+    if let Some(data_dir) = &cli.data_dir {
+        globals.extend(["--data-dir".to_owned(), absolute(data_dir)]);
+    }
+    if let Some(project) = &cli.project {
+        globals.extend(["--project".to_owned(), project.clone()]);
+    }
+    globals
+}
+
+pub(crate) fn open(context: &Context) -> Result<Service> {
     Service::open(&context.vault, &context.data_dir)
 }
 
-/// `project link --repo <path> --project <slug>`: record a local repository
-/// mapping (never a Vault event). The slug comes from `--project` or
-/// `AGENDAR_PROJECT`.
 fn run_project_link(cli: &Cli, repo: &std::path::Path) -> i32 {
     let data_root = match crate::args::resolve_data_root(cli) {
         Ok(root) => root,
@@ -256,8 +378,6 @@ fn run_project_link(cli: &Cli, repo: &std::path::Path) -> i32 {
         Ok(local) => local,
         Err(error) => return output::error(&error),
     };
-    // A link is local state. Separation is validated here, before any
-    // directory, lock or config file is created.
     if let Err(error) = validate_link_paths(cli, &local) {
         return output::error(&error);
     }
@@ -301,10 +421,6 @@ fn run_project_link(cli: &Cli, repo: &std::path::Path) -> i32 {
     }
 }
 
-/// Reject a link whose data root equals, contains or is contained by the
-/// selected Vault, and a data root that is itself an existing Vault. The Vault
-/// is resolved from `--vault`, `AGENDAR_VAULT` or the local config, in that
-/// order, and may not exist yet: linking is valid before `init`.
 fn validate_link_paths(cli: &Cli, local: &agendar_core::runtime::LocalPaths) -> Result<()> {
     let data_root = local.data_root();
     let config = if data_root.exists() {
@@ -318,7 +434,7 @@ fn validate_link_paths(cli: &Cli, local: &agendar_core::runtime::LocalPaths) -> 
     local.validate_not_a_vault()
 }
 
-fn read_json_input(value: &str) -> Result<Value> {
+pub(crate) fn read_json_input(value: &str) -> Result<Value> {
     let bytes = if value == "-" {
         read_stdin_bounded(MAX_JSON_INPUT_BYTES)?
     } else {
@@ -367,20 +483,17 @@ fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     })
 }
 
-fn freshness(service: &Service, cached: bool) -> Option<Freshness> {
+pub(crate) fn freshness(service: &Service, cached: bool) -> Option<Freshness> {
     service
         .refresh(SystemClock.now(), true)
         .ok()
         .and_then(|fresh| Service::freshness(&fresh, cached).ok())
 }
 
-fn finish(service: &Service, command: &str, data: Value, cached: bool) -> i32 {
+pub(crate) fn finish(service: &Service, command: &str, data: Value, cached: bool) -> i32 {
     output::success(command, data, freshness(service, cached))
 }
 
-/// Add the session's debt line (`debt`) to a boundary command's result when
-/// it owes anything: `open: 2 yours (1 past ETA), 1 free to take, 26 planned
-/// · agendar settle`.
 fn with_debt(
     service: &Service,
     project: &agendar_core::model::ProjectSlug,
@@ -406,7 +519,6 @@ fn run_settle(context: &Context) -> i32 {
     match service.settle(&project, &session, context.cached) {
         Ok((data, shown)) => {
             let code = finish(&service, "settle", data, context.cached);
-            // Shown candidates rest for a week, only once the agent saw them.
             if code == 0
                 && let Err(error) = service.mark_settle_shown(&project, &shown)
                 && context.verbose
@@ -428,10 +540,25 @@ fn run_init(
     harness_session: Option<String>,
     pid: Option<u32>,
     repo: Option<PathBuf>,
+    link: crate::link::LinkInput,
 ) -> i32 {
-    // Codex uses its durable thread id. Skill-only Claude Code has no hook to
-    // supply an id, so the first init creates one and returns a reusable prefix.
-    // An explicit --harness-session always wins.
+    let plain = harness.is_none() && harness_session.is_none() && pid.is_none();
+    let link_repo = repo.is_some();
+    let (harness, harness_session, pid, repo) = if plain && context.project.is_some() {
+        (
+            Some(crate::args::HarnessArg::Generic),
+            Some(
+                context
+                    .request_id
+                    .clone()
+                    .unwrap_or_else(|| format!("init-{}", ulid::Ulid::generate())),
+            ),
+            generic_owner_pid(),
+            repo.or_else(|| std::env::current_dir().ok()),
+        )
+    } else {
+        (harness, harness_session, pid, repo)
+    };
     let harness_session = match (harness, harness_session) {
         (Some(crate::args::HarnessArg::Codex), None) => std::env::var("CODEX_THREAD_ID")
             .ok()
@@ -444,8 +571,6 @@ fn run_init(
         ),
         (_, explicit) => explicit,
     };
-    // Skill-only Claude can discover the actual harness process instead of
-    // accidentally registering a shell wrapper supplied through $PPID.
     let pid = match (harness, pid) {
         (Some(crate::args::HarnessArg::ClaudeCode), None) => {
             agendar_core::runtime::sessions::find_harness_process().map(|(pid, _)| pid)
@@ -486,9 +611,6 @@ fn run_init(
             .with_hint(hint),
         );
     }
-    // A repository link can supply the project when --repo is given without
-    // --project, so `init --harness codex --harness-session <id> --pid <pid>
-    // --repo <path>` works after one `project link`.
     let repo_project = match (&repo, &context.project, context.project_explicit) {
         (Some(_), Some(project), true) => Some(project.clone()),
         (Some(repo), fallback, _) => {
@@ -498,8 +620,6 @@ fn run_init(
             match mapped {
                 Some(project) => Some(project),
                 None => {
-                    // Without a link, a cwd-derived project is only valid when
-                    // the cwd is inside this same repository.
                     let inside = std::env::current_dir()
                         .ok()
                         .and_then(|cwd| {
@@ -531,7 +651,8 @@ fn run_init(
     if let Err(error) = service.select_config(repo_project.as_ref()) {
         return output::error(&error);
     }
-    if let Some(repo) = &repo
+    if link_repo
+        && let Some(repo) = &repo
         && let Some(project) = &repo_project
         && let Err(error) = service.map_repo(repo, project)
     {
@@ -554,6 +675,9 @@ fn run_init(
                 )))
             }
         };
+        if let Err(error) = crate::link::check_flag_parent(&service, &project, &link) {
+            return output::error(&error);
+        }
         let harness = Harness::from(harness.expect("checked above"));
         let harness_session = harness_session.expect("checked above");
         let pid = pid.expect("checked above");
@@ -575,11 +699,8 @@ fn run_init(
             pid,
             process_start,
             repo_root: repo,
+            terminal_id: crate::hooks::hook_terminal_id(),
         };
-        // `--session X`: the agent already has an Agendar session (its
-        // harness session id changed, for example after `/clear`). Bind the
-        // new id to X when X is this process's or its process is gone;
-        // otherwise register as usual and say why X was not kept.
         if let Some(wanted) = &context.session {
             match agendar_core::runtime::steward::bind_session(&service, wanted, &registration) {
                 Ok(Ok(())) => session = Some(wanted.clone()),
@@ -610,20 +731,72 @@ fn run_init(
             data["context_prefix"] = json!(service.command_prefix(project, &session));
             data = with_debt(&service, project, &session, data);
         }
+        if let Some(project) = repo_project.as_ref() {
+            let (linked, notes) = crate::link::record(&service, project, &session, &link);
+            if !linked.is_null() {
+                data["linked"] = linked;
+            }
+            if !notes.is_empty() {
+                data["link_notes"] = json!(notes);
+            }
+        }
         data["session"] = json!(session);
     }
     if let Some(note) = not_bound {
         data["session_note"] = json!(note);
     }
+    if plain && context.project.is_none() {
+        data["session_note"] = json!(format!(
+            "No session was registered: no project is selected. Run `{} --project <slug> init` (or `project link --repo . --project <slug>` first) to get a session and its context_prefix.",
+            agendar_core::service::cli_token()
+        ));
+    }
     output::success("init", data, None)
 }
 
-fn run_project_declare(context: &Context, json: &str) -> i32 {
+fn generic_owner_pid() -> Option<u32> {
+    const HARNESSES: [Harness; 8] = [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Cursor,
+        Harness::Gemini,
+        Harness::OpenCode,
+        Harness::Pi,
+        Harness::Dsh,
+        Harness::Agy,
+    ];
+    if let Some((pid, _)) = HARNESSES
+        .iter()
+        .find_map(|harness| agendar_core::runtime::sessions::find_harness_process_for(*harness))
+    {
+        return Some(pid);
+    }
+    let (parent, name) = agendar_core::runtime::sessions::process_parent(std::process::id())?;
+    let stem = name.to_ascii_lowercase();
+    let stem = stem.strip_suffix(".exe").unwrap_or(&stem).to_owned();
+    let shell = matches!(
+        stem.as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "pwsh" | "powershell" | "cmd"
+    );
+    if shell
+        && let Some((grandparent, _)) = agendar_core::runtime::sessions::process_parent(parent)
+        && grandparent > 1
+    {
+        return Some(grandparent);
+    }
+    Some(parent)
+}
+
+fn run_project_declare(
+    context: &Context,
+    json: Option<&str>,
+    fields: &crate::args::ProjectFields,
+) -> i32 {
     let (project, session) = match (context.require_project(), context.require_session()) {
         (Ok(project), Ok(session)) => (project, session),
         (Err(error), _) | (_, Err(error)) => return output::error(&error),
     };
-    let mut input = match read_json_input(json) {
+    let mut input = match project_declare_input(json, fields) {
         Ok(input) => input,
         Err(error) => return output::error(&error),
     };
@@ -631,7 +804,9 @@ fn run_project_declare(context: &Context, json: &str) -> i32 {
         Ok(service) => service,
         Err(error) => return output::error(&error),
     };
-    // An icon file is published to the Vault first, like option images.
+    if let Err(error) = service.require_session(&session, &project) {
+        return output::error(&error);
+    }
     if let Err(error) = delivery::resolve_project_icon(&service, &project, &mut input) {
         return output::error(&error);
     }
@@ -645,7 +820,35 @@ fn run_project_declare(context: &Context, json: &str) -> i32 {
     }
 }
 
-fn run_feature_declare(context: &Context, node: &str, json: &str) -> i32 {
+fn project_declare_input(json: Option<&str>, fields: &crate::args::ProjectFields) -> Result<Value> {
+    let flags = fields.to_patch();
+    let mut input = match json {
+        Some(json) => read_json_input(json)?,
+        None if flags.is_empty() => {
+            return Err(AgendarError::new(
+                ErrorCode::Usage,
+                "Give --json with a project patch, or at least one of --icon, --glyph, --title, --brief, --goal, --archived.",
+            ));
+        }
+        None => Value::Object(serde_json::Map::new()),
+    };
+    let Some(object) = input.as_object_mut() else {
+        return Err(AgendarError::validation_at(
+            "/json",
+            "json_input_shape",
+            "The project patch must be one JSON object.",
+        ));
+    };
+    object.extend(flags);
+    Ok(input)
+}
+
+fn run_feature_declare(
+    context: &Context,
+    node: &str,
+    json: Option<&str>,
+    fields: &crate::args::FeatureFields,
+) -> i32 {
     let (project, session) = match (context.require_project(), context.require_session()) {
         (Ok(project), Ok(session)) => (project, session),
         (Err(error), _) | (_, Err(error)) => return output::error(&error),
@@ -654,7 +857,29 @@ fn run_feature_declare(context: &Context, node: &str, json: &str) -> i32 {
         Ok(node) => node,
         Err(error) => return output::error(&error),
     };
-    let patch: PlanFeature = match read_json_input(json).and_then(typed) {
+    let flags = match fields.to_patch() {
+        Ok(flags) => flags,
+        Err(error) => return output::error(&error),
+    };
+    let input = match (json, flags.is_empty()) {
+        (None, true) => {
+            return output::error(&AgendarError::validation_at(
+                "/body",
+                "empty_patch",
+                "Pass --json <file|-> or at least one field flag (--title, --watch, --watch-for, --heartbeat, --milestone, --slice, --demo-kind).",
+            ));
+        }
+        (None, false) => Value::Object(flags),
+        (Some(source), _) => match read_json_input(source) {
+            Ok(Value::Object(mut map)) => {
+                map.extend(flags);
+                Value::Object(map)
+            }
+            Ok(other) => other,
+            Err(error) => return output::error(&error),
+        },
+    };
+    let patch: PlanFeature = match typed(input) {
         Ok(patch) => patch,
         Err(error) => return output::error(&error),
     };
@@ -692,7 +917,7 @@ fn run_progress(context: &Context, action: ProgressCommand) -> i32 {
             applies,
         } => {
             let node = NodePath::parse(&node);
-            let eta = parse_eta(&eta);
+            let eta = eta.as_deref().map(parse_eta).transpose();
             let applies: Result<Vec<EventId>> =
                 applies.iter().map(|id| EventId::parse(id)).collect();
             match (node, eta, applies) {
@@ -717,7 +942,7 @@ fn run_progress(context: &Context, action: ProgressCommand) -> i32 {
             &project,
             &session,
             &node,
-            &attempt,
+            attempt.as_deref(),
             WorkStatus::Done,
             Vec::new(),
             note,
@@ -732,7 +957,7 @@ fn run_progress(context: &Context, action: ProgressCommand) -> i32 {
             &project,
             &session,
             &node,
-            &attempt,
+            Some(attempt.as_str()),
             WorkStatus::Dropped,
             Vec::new(),
             note,
@@ -761,7 +986,7 @@ fn run_progress(context: &Context, action: ProgressCommand) -> i32 {
                 &project,
                 &session,
                 &node,
-                &attempt,
+                Some(attempt.as_str()),
                 WorkStatus::Verified,
                 input.evidence,
                 None,
@@ -786,16 +1011,23 @@ fn progress_finished(
     project: &agendar_core::model::ProjectSlug,
     session: &agendar_core::model::SessionId,
     node: &str,
-    attempt: &str,
+    attempt: Option<&str>,
     status: WorkStatus,
     evidence: Vec<agendar_core::model::CriterionResult>,
     note: Option<String>,
     request_id: Option<&str>,
 ) -> Result<Value> {
     let node = NodePath::parse(node)?;
-    let attempt = EventId::parse(attempt)?;
+    let attempt = attempt.map(EventId::parse).transpose()?;
     service.progress_finished(
-        project, session, &node, &attempt, status, evidence, note, request_id,
+        project,
+        session,
+        &node,
+        attempt.as_ref(),
+        status,
+        evidence,
+        note,
+        request_id,
     )
 }
 
@@ -806,6 +1038,7 @@ fn run_pulse(
     message: String,
     boundary: bool,
     eta: Option<String>,
+    evidence: crate::evidence::EvidenceFlags,
 ) -> i32 {
     let (project, session) = match (context.require_project(), context.require_session()) {
         (Ok(project), Ok(session)) => (project, session),
@@ -830,7 +1063,18 @@ fn run_pulse(
         Ok(service) => service,
         Err(error) => return output::error(&error),
     };
-    match service.pulse(
+    if let Err(error) = service.require_session(&session, &project) {
+        return output::error(&error);
+    }
+    let evidence = if evidence.is_empty() {
+        Vec::new()
+    } else {
+        match crate::evidence::build(&service, &project, evidence) {
+            Ok(evidence) => evidence,
+            Err(error) => return output::error(&error),
+        }
+    };
+    match service.pulse_with_evidence(
         &project,
         &session,
         &node,
@@ -838,25 +1082,25 @@ fn run_pulse(
         message,
         boundary,
         eta,
+        evidence,
         context.request_id.as_deref(),
     ) {
+        Ok(data) if data["rate_limited"] == Value::Bool(true) => {
+            output::rate_limited(data["retry_after_s"].as_u64().unwrap_or(0))
+        }
         Ok(data) => finish(&service, "pulse", data, context.cached),
         Err(error) => output::error(&error),
     }
 }
 
-/// The quick `ask` form: a question and its options, the rest defaulted.
 pub struct QuickAsk {
     pub question: Option<String>,
     pub options: Vec<String>,
     pub recommend: Option<usize>,
     pub why: Option<String>,
-    /// The takeover form: what the agent read of the other agent's work.
     pub takeover: Option<String>,
 }
 
-/// The card by which an agent asks the owner to let it continue a step
-/// another agent holds. Choosing `takeover` admits its start.
 fn takeover_card(node: Option<&str>, read: &str, why: Option<&str>) -> Result<Value> {
     let node = node.ok_or_else(|| {
         AgendarError::new(ErrorCode::Usage, "Name the step you want to continue.")
@@ -905,7 +1149,6 @@ fn takeover_card(node: Option<&str>, read: &str, why: Option<&str>) -> Result<Va
 
 const QUICK_IDS: [&str; 4] = ["a", "b", "c", "d"];
 
-/// Build a full card from the quick form: easy, local, held on timeout.
 fn quick_card(quick: &QuickAsk) -> Result<Value> {
     let question = quick.question.as_deref().ok_or_else(|| {
         AgendarError::new(ErrorCode::Usage, "Give --json with a card, or --question with two to four --option.")
@@ -958,7 +1201,6 @@ fn quick_card(quick: &QuickAsk) -> Result<Value> {
     }))
 }
 
-/// The step this session is doing, for an `ask` without `--node`.
 fn current_step(
     service: &Service,
     project: &agendar_core::model::ProjectSlug,
@@ -1002,6 +1244,7 @@ fn run_ask(
     node: Option<&str>,
     json: Option<&str>,
     quick: QuickAsk,
+    media_files: &[String],
     mode: agendar_core::model::Mode,
 ) -> i32 {
     let (project, session) = match (context.require_project(), context.require_session()) {
@@ -1040,7 +1283,9 @@ fn run_ask(
             }
         }
     };
-    // Validate the rest of the card before publishing any option image.
+    if let Err(error) = agendar_core::model::validate::normalize_card_input(&mut input) {
+        return output::error(&error);
+    }
     if let Err(error) = typed::<DecisionCard>(delivery::without_option_images(&input))
         .and_then(|card| agendar_core::model::validate_card_input(&card))
     {
@@ -1050,13 +1295,22 @@ fn run_ask(
         Ok(service) => service,
         Err(error) => return output::error(&error),
     };
+    if let Err(error) = service.require_session(&session, &project) {
+        return output::error(&error);
+    }
     if let Err(error) = delivery::resolve_option_images(&service, &project, &mut input) {
         return output::error(&error);
     }
-    let card: DecisionCard = match typed(input) {
+    let mut card: DecisionCard = match typed(input) {
         Ok(card) => card,
         Err(error) => return output::error(&error),
     };
+    for file in media_files {
+        match delivery::upload_card_media(&service, &project, file) {
+            Ok(item) => card.media.push(item),
+            Err(error) => return output::error(&error),
+        }
+    }
     match service.ask(
         &project,
         &session,
@@ -1095,8 +1349,6 @@ fn run_inbox(context: &Context, node: Option<String>) -> i32 {
     match service.inbox(&project, &session, node.as_ref(), context.cached) {
         Ok((packets, rules, _)) => {
             let rules: Vec<Value> = rules.iter().map(|record| json!(record.rule)).collect();
-            // The inbox refresh just ingested; read the nudges from that index.
-            // Human plan edits come first, each shown to this session once.
             let (plan, plan_seen) = service
                 .plan_nudges(&project, &session, true)
                 .unwrap_or_default();
@@ -1108,17 +1360,32 @@ fn run_inbox(context: &Context, node: Option<String>) -> i32 {
                         .is_none_or(|node| nudge.node.as_ref().is_none_or(|own| own == node))
                 })
                 .collect();
-            let data = with_debt(
-                &service,
-                &project,
-                &session,
-                json!({
-                    "packets": packets,
-                    "rules": rules,
-                    "session": session,
-                    "nudges": nudges,
-                }),
-            );
+            let mut body = json!({
+                "packets": packets,
+                "rules": rules,
+                "session": session,
+                "nudges": nudges,
+                "mail": service.mail_waiting(&project, &session, true).unwrap_or_default(),
+            });
+            match service.resources(&project, &session, true) {
+                Ok(rows) if !rows.is_empty() => body["resources"] = json!(rows),
+                Ok(_) => {}
+                Err(error) => return output::error(&error),
+            }
+            let points = match service.decision_points(&project, &session, node.as_ref()) {
+                Ok(points) => points,
+                Err(error) => return output::error(&error),
+            };
+            if !points.is_empty() {
+                body["points"] = json!(points);
+            }
+            let handoffs = service
+                .mail_handoff_inbox(&project, &session, true)
+                .unwrap_or_default();
+            if !handoffs.is_empty() {
+                body["handoffs"] = json!(handoffs);
+            }
+            let data = with_debt(&service, &project, &session, body);
             let fresh = freshness(&service, context.cached);
             let code = output::success("inbox", data, fresh);
             if code == 0
@@ -1136,8 +1403,6 @@ fn run_inbox(context: &Context, node: Option<String>) -> i32 {
                     error.message()
                 );
             }
-            // Plan edits are shown once: move this session's cursor past them,
-            // only after the output reached the agent.
             if code == 0
                 && let Some(seen) = &plan_seen
                 && let Err(error) = service.mark_plan_seen(&session, seen)
@@ -1205,6 +1470,14 @@ fn run_wait(
                 eprintln!("agendar wait: waiting for the verdict on delivery {delivery}.")
             }
         }
+        if let Some(sync_health) = agendar_icloud::inspect(&context.vault) {
+            eprintln!(
+                "agendar wait: sync provider {} is {} ({})",
+                sync_health.provider,
+                sync_health.state.as_str(),
+                sync_health.note,
+            );
+        }
     }
     let options = WaitOptions {
         timeout,
@@ -1222,8 +1495,6 @@ fn run_wait(
                 }
             };
             let code = output::success("wait", data, fresh);
-            // A verdict has no ack: printing it is this session's one sighting,
-            // so a later Stop or rewake does not wake for it again.
             if matches!(target, WaitTarget::Verdict(_))
                 && let Err(error) = service.mark_delivered_via(
                     &project,
@@ -1241,7 +1512,23 @@ fn run_wait(
             }
             code
         }
-        Err(error) => output::error(&error),
+        Err(error) => {
+            let error = if error.code() == ErrorCode::Timeout
+                && let Some(sync_health) = agendar_icloud::inspect(&context.vault)
+                && let Some(sync_hint) = sync_health.wait_hint()
+            {
+                let combined_hint = match error.hint() {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing} {sync_hint}")
+                    }
+                    _ => sync_hint,
+                };
+                error.with_hint(combined_hint)
+            } else {
+                error
+            };
+            output::error(&error)
+        }
     }
 }
 
@@ -1325,13 +1612,15 @@ fn run_blob_put(context: &Context, file: &std::path::Path, ext: &str) -> i32 {
         alt: None,
         check: None,
     };
-    const ATTACHMENTS: [BlobExt; 6] = [
+    const ATTACHMENTS: [BlobExt; 8] = [
         BlobExt::Txt,
         BlobExt::Md,
         BlobExt::Html,
         BlobExt::Png,
         BlobExt::Jpg,
         BlobExt::Webp,
+        BlobExt::Gif,
+        BlobExt::Mp4,
     ];
     match delivery::upload_blob(&service, &project, &input, "/file", &ATTACHMENTS) {
         Ok(blob) => finish(
@@ -1384,8 +1673,6 @@ fn run_deliver(
         Ok(registration) => registration,
         Err(error) => return output::error(&error),
     };
-    // All local files are published before the event; a failure leaves no
-    // delivery behind. Proposals are validated here and stored after append.
     let criteria_ids: Vec<CriterionId> = input
         .criteria
         .iter()
@@ -1492,7 +1779,6 @@ fn run_status(context: &Context) -> i32 {
     };
     match service.status(context.cached) {
         Ok(mut data) => {
-            // The cached update check only: `status` never reaches the network.
             if let Value::Object(object) = &mut data {
                 object.insert(
                     "update".to_owned(),
@@ -1501,6 +1787,9 @@ fn run_status(context: &Context) -> i32 {
                         false
                     )),
                 );
+                if let Some(sync_health) = agendar_icloud::inspect(&context.vault) {
+                    object.insert("sync_health".to_owned(), json!(sync_health));
+                }
             }
             finish(&service, "status", data, context.cached)
         }
@@ -1508,10 +1797,6 @@ fn run_status(context: &Context) -> i32 {
     }
 }
 
-/// `prune`: the usage and reclaimable listing. It only lists; there is no
-/// delete. One project when `--project` (or `AGENDAR_PROJECT`) names it, every
-/// project otherwise: the repository link of the working directory does not
-/// narrow it.
 fn run_prune(context: &Context) -> i32 {
     let service = match open(context) {
         Ok(service) => service,
@@ -1533,8 +1818,6 @@ fn run_prune(context: &Context) -> i32 {
     }
 }
 
-/// `update [--check]`: one network check against the latest public release,
-/// cached in the local data directory.
 fn run_update(cli: &Cli) -> i32 {
     use agendar_core::update;
     let data_root = match crate::args::resolve_data_root(cli) {
@@ -1594,7 +1877,7 @@ fn run_state_export(context: &Context, as_of: &str) -> i32 {
 
 const SKILL_BYTES: &str = include_str!("../../../skills/agendar/SKILL.md");
 
-fn run_skill(action: &SkillCommand) -> i32 {
+fn run_skill(cli: &Cli, action: &SkillCommand) -> i32 {
     match action {
         SkillCommand::Print => {
             print!("{SKILL_BYTES}");
@@ -1613,6 +1896,81 @@ fn run_skill(action: &SkillCommand) -> i32 {
                 None,
             )
         }
+        SkillCommand::Install { .. } | SkillCommand::Status | SkillCommand::Uninstall { .. } => {
+            run_skill_install(cli, action)
+        }
+    }
+}
+
+fn run_skill_install(cli: &Cli, action: &SkillCommand) -> i32 {
+    use agendar_core::runtime::skill;
+    let source = skill::SkillSource {
+        bytes: SKILL_BYTES.as_bytes(),
+        version: env!("CARGO_PKG_VERSION"),
+    };
+    let resolved = crate::args::resolve_data_root(cli)
+        .and_then(agendar_core::runtime::LocalPaths::new)
+        .and_then(|local| agendar_core::runtime::install::home_dir().map(|home| (local, home)));
+    let (local, home) = match resolved {
+        Ok(pair) => pair,
+        Err(error) => return output::error(&error),
+    };
+    let data = local.data_root();
+    let (command, result) = match action {
+        SkillCommand::Install { yes: true, replace } => (
+            "skill install",
+            skill::install_skill(source, data, &home, *replace),
+        ),
+        SkillCommand::Install { replace, .. } => (
+            "skill install",
+            skill::plan_skill_install(source, data, &home, *replace),
+        ),
+        SkillCommand::Uninstall { all } => (
+            "skill uninstall",
+            skill::uninstall_skill(source, data, &home, *all),
+        ),
+        _ => ("skill status", skill::skill_status(source, data, &home)),
+    };
+    let installed = matches!(action, SkillCommand::Install { yes: true, .. });
+    match result {
+        Ok(report) => {
+            let attempted: Vec<_> = report
+                .agents
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.action,
+                        Some(
+                            skill::SkillAction::Link
+                                | skill::SkillAction::Replace
+                                | skill::SkillAction::Remove
+                        )
+                    )
+                })
+                .collect();
+            if !attempted.is_empty() && attempted.iter().all(|entry| entry.error.is_some()) {
+                let message = attempted
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .error
+                            .as_ref()
+                            .map(|err| format!("{}: {err}", entry.agent))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return output::error(&agendar_core::error::AgendarError::new(
+                    agendar_core::error::ErrorCode::Io,
+                    message,
+                ));
+            }
+            let mut data = json!(report);
+            if let SkillCommand::Install { .. } = action {
+                data["installed"] = json!(installed);
+            }
+            output::success(command, data, None)
+        }
+        Err(error) => output::error(&error),
     }
 }
 
@@ -1621,26 +1979,34 @@ fn run_steward(context: &Context, once: bool) -> i32 {
         Ok(service) => service,
         Err(error) => return output::error(&error),
     };
+    let mut usage = None;
     if once {
         return match steward_tick(&service) {
-            Ok(report) => finish(
-                &service,
-                "steward",
-                json!({
-                    "processed": report.processed,
-                    "delivered": report.delivered,
-                    "lost": report.lost,
-                    "resumable": report.resumable,
-                    "queued": report.queued,
-                    "capabilities": report.capabilities,
-                }),
-                false,
-            ),
+            Ok(report) => {
+                let published =
+                    crate::usage::publish_after_tick(&service, &context.data_dir, &mut usage).ok();
+                finish(
+                    &service,
+                    "steward",
+                    json!({
+                        "processed": report.processed,
+                        "delivered": report.delivered,
+                        "lost": report.lost,
+                        "resumable": report.resumable,
+                        "queued": report.queued,
+                        "capabilities": report.capabilities,
+                        "wake": report.wake,
+                        "usage_published": published.map(|published| json!({
+                            "events": published.events,
+                            "buckets": published.buckets,
+                        })),
+                    }),
+                    false,
+                )
+            }
             Err(error) => output::error(&error),
         };
     }
-    // Long-running steward: exactly one startup JSON line, then stderr logs
-    // only until a termination signal. The app and the CLI share this tick.
     let capabilities: Vec<_> = [Harness::ClaudeCode, Harness::Codex, Harness::Generic]
         .into_iter()
         .map(|harness| service.capabilities_for(harness))
@@ -1665,6 +2031,18 @@ fn run_steward(context: &Context, once: bool) -> i32 {
         let stop = stop.clone();
         let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
     }
+    let _peer_daemon = match agendar_peer::daemon::PeerDaemon::start_if_enabled(
+        service.local(),
+        service.vault().clone(),
+        service.host().clone(),
+    ) {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            eprintln!("agendar steward: peer fast-sync disabled due to error: {error}");
+            None
+        }
+    };
+    let mut usage_due = std::time::Instant::now();
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         match steward_tick(&service) {
             Ok(report) if context.verbose => eprintln!(
@@ -1678,7 +2056,19 @@ fn run_steward(context: &Context, once: bool) -> i32 {
                 error.code().as_str()
             ),
         }
-        // Stay responsive to a termination signal without a second poll loop.
+        if std::time::Instant::now() >= usage_due {
+            usage_due = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            if let Err(error) =
+                crate::usage::publish_after_tick(&service, &context.data_dir, &mut usage)
+                && context.verbose
+            {
+                eprintln!(
+                    "agendar steward: usage publish failed: {} ({})",
+                    error.message(),
+                    error.code().as_str()
+                );
+            }
+        }
         for _ in 0..50 {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1690,9 +2080,13 @@ fn run_steward(context: &Context, once: bool) -> i32 {
 }
 
 fn hook_error(error: &AgendarError) -> i32 {
-    // Hooks are installed for every repository on the machine. In one that is
-    // not linked to a project the session is not Agendar's: say nothing.
-    if error.detail() == Some("unlinked_repository") {
+    if matches!(
+        error.detail(),
+        Some("unlinked_repository" | "unregistered_session")
+    ) {
+        if crate::hooks::hook_harness() == Harness::Agy {
+            println!("{{}}");
+        }
         return 0;
     }
     eprintln!(
@@ -1700,9 +2094,6 @@ fn hook_error(error: &AgendarError) -> i32 {
         error.message(),
         error.code().as_str()
     );
-    // The recovery hint is plain stderr text: a failed shim still emits no
-    // harness JSON, but the operator must still see e.g. the `project link`
-    // recovery step.
     if let Some(hint) = error.hint() {
         eprintln!("agendar hook: {hint}");
     }
@@ -1719,17 +2110,54 @@ fn install_context() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
             )
             .with_detail("install_cli_path")
         })?;
-    Ok((cli, agendar_core::runtime::install::home_dir()?))
+    let home = agendar_core::runtime::install::home_dir()?;
+    Ok((
+        agendar_core::runtime::install::stable_cli_path(&cli, &home),
+        home,
+    ))
 }
 
-/// What the harness still needs after a bind, in one line.
 fn bind_next_step(harness: Harness) -> &'static str {
-    match harness {
-        Harness::ClaudeCode => "Restart Claude Code (or open /hooks) so the Agendar hooks load.",
-        Harness::Codex => {
-            "Open /hooks in Codex and trust the Agendar hooks; Codex runs them only once trusted."
+    agendar_core::runtime::install::next_step(harness)
+}
+
+fn run_bind_all(dry_run: bool, replace: bool, verbose: bool) -> i32 {
+    use agendar_core::runtime::install::BindResult;
+    let (cli, home) = match install_context() {
+        Ok(context) => context,
+        Err(error) => return output::error(&error),
+    };
+    let results = agendar_core::runtime::install::bind_all(&cli, &home, dry_run, replace);
+    if verbose {
+        for row in &results {
+            let name = |value: Value| value.as_str().unwrap_or_default().to_owned();
+            eprintln!(
+                "{}: {} {}",
+                name(json!(row.harness)),
+                name(json!(row.result)),
+                row.path.as_deref().unwrap_or_default()
+            );
+            if let Some(step) = &row.next_step {
+                eprintln!("  {step}");
+            }
         }
-        _ => "Restart the agent so it loads the agendar MCP server, then call its `board` tool.",
+    }
+    let found = results.iter().any(|row| row.result != BindResult::NotFound);
+    let connected = results.iter().any(|row| {
+        matches!(
+            row.result,
+            BindResult::Bound | BindResult::WouldBind | BindResult::AlreadyBound
+        )
+    });
+    let code = output::success(
+        "bind",
+        json!({"results": results, "dry_run": dry_run, "cli_path": cli}),
+        None,
+    );
+    if code == 0 && found && !connected {
+        output::exit_code(ErrorCode::Io)
+    } else {
+        code
     }
 }
 
@@ -1745,7 +2173,7 @@ fn run_bind(harness: Option<Harness>, bind: bool) -> i32 {
                 "Could not tell which agent harness this shell runs in.",
             )
             .with_detail("bind_harness_unknown")
-            .with_hint("Pass --harness claude_code|codex|cursor|gemini|agy|opencode|pi|dsh."),
+            .with_hint("Pass --harness claude_code|codex|cursor|agy|opencode|pi|dsh."),
         );
     };
     let result = if bind {
@@ -1766,6 +2194,66 @@ fn run_bind(harness: Option<Harness>, bind: bool) -> i32 {
     }
 }
 
+fn run_bind_plan(harness: Option<Harness>) -> i32 {
+    use agendar_core::runtime::install::{BindingKind, HookSet};
+    let (cli, home) = match install_context() {
+        Ok(context) => context,
+        Err(error) => return output::error(&error),
+    };
+    let Some(harness) = harness.or_else(agendar_core::runtime::install::detect_harness) else {
+        return output::error(
+            &AgendarError::new(
+                ErrorCode::Usage,
+                "Could not tell which agent harness this shell runs in.",
+            )
+            .with_detail("bind_harness_unknown")
+            .with_hint("Pass --harness claude_code|codex|cursor|agy|opencode|pi|dsh."),
+        );
+    };
+    let plan = match agendar_core::runtime::install::binding_kind(harness) {
+        Some(BindingKind::Hooks) => {
+            let set = if harness == Harness::Codex {
+                HookSet::Codex
+            } else {
+                HookSet::Skill
+            };
+            agendar_core::runtime::install::plan_claude_hook_set(set, &cli, None, &home)
+        }
+        Some(BindingKind::Mcp) => agendar_core::runtime::install::plan_mcp(harness, &cli, &home),
+        Some(BindingKind::Manual) | None => {
+            let detail = agendar_core::runtime::install::binding_status(harness, &cli, &home)
+                .map(|binding| binding.detail)
+                .unwrap_or_default();
+            return output::error(
+                &AgendarError::new(ErrorCode::Unsupported, "This harness is bound by hand.")
+                    .with_detail("bind_manual")
+                    .with_hint(detail),
+            );
+        }
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => return output::error(&error),
+    };
+    let harness_name = json!(harness);
+    let apply = format!(
+        "{} bind --harness {} --yes",
+        agendar_core::service::cli_token(),
+        harness_name.as_str().unwrap_or_default()
+    );
+    output::success(
+        "bind",
+        json!({
+            "plan": plan,
+            "dry_run": true,
+            "installed": false,
+            "binding": agendar_core::runtime::install::binding_status(harness, &cli, &home),
+            "next": format!("Nothing was written. Show this plan to the human; with their consent run `{apply}`."),
+        }),
+        None,
+    )
+}
+
 fn run_bindings() -> i32 {
     let (cli, home) = match install_context() {
         Ok(context) => context,
@@ -1782,20 +2270,24 @@ fn run_bindings() -> i32 {
 }
 
 fn run_install_mcp(harness: Harness, yes: bool) -> i32 {
-    let cli = match std::env::current_exe().and_then(|path| path.canonicalize()) {
-        Ok(path) => path,
-        Err(error) => {
-            return output::error(
-                &AgendarError::new(
-                    ErrorCode::Io,
-                    format!("Cannot resolve the agendar executable: {error}."),
-                )
-                .with_detail("install_cli_path"),
-            );
-        }
-    };
-    let home = match agendar_core::runtime::install::home_dir() {
-        Ok(home) => home,
+    if matches!(harness, Harness::ClaudeCode | Harness::Codex) {
+        let name = json!(harness);
+        let name = name.as_str().unwrap_or_default();
+        return output::error(
+            &AgendarError::new(
+                ErrorCode::Unsupported,
+                format!("{name} connects through hooks, not install-mcp."),
+            )
+            .with_field("/harness")
+            .with_detail("mcp_harness_uses_hooks")
+            .with_hint(format!(
+                "Run `{} install-hooks --harness {name}` (or `bind --harness {name}`). install-mcp takes pi, opencode, cursor or agy.",
+                agendar_core::service::cli_token()
+            )),
+        );
+    }
+    let (cli, home) = match install_context() {
+        Ok(context) => context,
         Err(error) => return output::error(&error),
     };
     let plan = match agendar_core::runtime::install::plan_mcp(harness, &cli, &home) {
@@ -1840,20 +2332,8 @@ fn run_install_hooks(
             );
         }
     };
-    let cli = match std::env::current_exe().and_then(|path| path.canonicalize()) {
-        Ok(path) => path,
-        Err(error) => {
-            return output::error(
-                &AgendarError::new(
-                    ErrorCode::Io,
-                    format!("Cannot resolve the agendar executable: {error}."),
-                )
-                .with_detail("install_cli_path"),
-            );
-        }
-    };
-    let home = match agendar_core::runtime::install::home_dir() {
-        Ok(home) => home,
+    let (cli, home) = match install_context() {
+        Ok(context) => context,
         Err(error) => return output::error(&error),
     };
     let plan = match agendar_core::runtime::install::plan_claude_hook_set(
@@ -1886,45 +2366,139 @@ fn run_install_hooks(
     }
 }
 
-/// `hook observe`: record a Claude Code hook event in the local presence file.
-/// Every error is swallowed and nothing is printed: watching must never change
-/// what the agent sees or does.
-fn run_observe(data_dir: Option<&std::path::Path>) -> i32 {
+fn run_observe(cli: &crate::args::Cli, hook_harness: HarnessArg, action: &HookCommand) -> i32 {
+    use agendar_core::runtime::presence::{self, Observation, PresenceState, Sighting};
+    if crate::hooks::is_dispatcher_role() {
+        return 0;
+    }
+    let HookCommand::Observe {
+        harness,
+        state,
+        id,
+        cwd,
+        context,
+        owner_pid,
+        end_session,
+    } = action
+    else {
+        return 0;
+    };
     let observe = || -> Option<()> {
-        let bytes = read_stdin_bounded(crate::hooks::MAX_STDIN_BYTES).ok()?;
-        let input: Value = serde_json::from_slice(&bytes).ok()?;
-        // Cursor's agent CLI also runs Claude Code's hooks; not a Claude session.
-        if input.get("cursor_version").is_some() || std::env::var_os("CURSOR_VERSION").is_some() {
+        let harness: Harness = harness.unwrap_or(hook_harness).into();
+        let (observation, input_id, input_cwd) = match state {
+            Some(state) => (
+                match state {
+                    ObservedStateArg::Working => Observation::State(PresenceState::Working),
+                    ObservedStateArg::Waiting => Observation::State(PresenceState::Waiting),
+                    ObservedStateArg::Permission => Observation::State(PresenceState::Permission),
+                    ObservedStateArg::Ended => Observation::Ended,
+                },
+                None,
+                None,
+            ),
+            None => {
+                let bytes = read_stdin_bounded(crate::hooks::MAX_STDIN_BYTES).ok()?;
+                let input: Value = serde_json::from_slice(&bytes).ok()?;
+                if input.get("cursor_version").is_some()
+                    || crate::hooks::is_foreign_host_env_for(harness)
+                {
+                    return None;
+                }
+                let event = input.get("hook_event_name")?.as_str()?;
+                let notification = input.get("notification_type").and_then(Value::as_str);
+                (
+                    presence::claude_observation(event, notification)?,
+                    input
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    input
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(std::path::PathBuf::from),
+                )
+            }
+        };
+        let terminal = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let raw_id = id
+            .clone()
+            .or(input_id)
+            .or_else(|| terminal.clone())
+            .or_else(|| {
+                agendar_core::runtime::sessions::process_parent(std::process::id())
+                    .map(|(parent, _)| format!("pid-{parent}"))
+            })?;
+        let cwd = cwd
+            .clone()
+            .or(input_cwd)
+            .or_else(|| std::env::current_dir().ok())?;
+        let root = crate::args::resolve_data_root(cli).ok()?;
+        let key = format!("{}:{raw_id}", presence::harness_name(harness));
+        let session = cli
+            .session
+            .as_deref()
+            .and_then(|session| SessionId::parse(session).ok());
+        let sighting = Sighting {
+            key: &key,
+            harness,
+            cwd: &cwd,
+            pid: agendar_core::runtime::sessions::find_harness_process_for(harness)
+                .map(|(pid, _)| pid),
+            observation,
+            session: session.clone(),
+            owner_pid: *owner_pid,
+            context: context.clone().or(terminal),
+            now: SystemClock.now(),
+        };
+        let config = if root.exists() {
+            agendar_core::runtime::Config::load_or_default(&root).unwrap_or_default()
+        } else {
+            agendar_core::runtime::Config::default()
+        };
+        let open = || {
+            crate::args::resolve_vault(cli, &config)
+                .and_then(|vault| Service::open(&vault, &root).ok())
+        };
+        let project = config.project_for_cwd(&cwd);
+        if owner_pid.is_some() && project.is_none() && !*end_session {
             return None;
         }
-        let event = input.get("hook_event_name")?.as_str()?;
-        let notification = input.get("notification_type").and_then(Value::as_str);
-        let observation = agendar_core::runtime::presence::claude_observation(event, notification)?;
-        let session = input.get("session_id")?.as_str()?;
-        let cwd = input.get("cwd")?.as_str()?;
-        let root = match data_dir {
-            Some(root) => root.to_path_buf(),
-            None => match std::env::var_os("AGENDAR_DATA_DIR") {
-                Some(root) => std::path::PathBuf::from(root),
-                None => agendar_core::runtime::LocalPaths::default_data_root().ok()?,
-            },
-        };
-        let pid = agendar_core::runtime::sessions::find_harness_process().map(|(pid, _)| pid);
-        agendar_core::runtime::presence::record(
-            &root,
-            &format!("claude_code:{session}"),
-            "claude_code",
-            std::path::Path::new(cwd),
-            pid,
-            observation,
-            agendar_core::vault::writer::Clock::now(&agendar_core::vault::writer::SystemClock),
-        )
-        .ok()
+        match project {
+            Some(project) => presence::record_with(
+                &root,
+                &sighting,
+                Some(|body| {
+                    let service = open().ok_or_else(|| {
+                        AgendarError::new(ErrorCode::Context, "Missing Vault.")
+                            .with_detail("missing_vault")
+                    })?;
+                    service
+                        .append_session_observed(&project, body, sighting.pid)
+                        .map(|_| ())
+                }),
+            ),
+            None => presence::record_with(
+                &root,
+                &sighting,
+                None::<fn(agendar_core::model::SessionObserved) -> agendar_core::error::Result<()>>,
+            ),
+        }
+        .ok();
+        if *end_session
+            && sighting.observation == Observation::Ended
+            && let Some(session) = &session
+        {
+            open()?.end_mcp_session(&key, session).ok()?;
+        }
+        Some(())
     };
     let _ = observe();
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_report(
     context: &Context,
     title: String,
@@ -1933,6 +2507,7 @@ fn run_report(
     node: Option<&str>,
     kind: Option<agendar_core::model::ReportKind>,
     domain: Option<agendar_core::model::Domain>,
+    asset_specs: &[String],
 ) -> i32 {
     let (project, session) = match (context.require_project(), context.require_session()) {
         (Ok(project), Ok(session)) => (project, session),
@@ -1960,6 +2535,11 @@ fn run_report(
         Ok(service) => service,
         Err(error) => return output::error(&error),
     };
+    if let Err(error) =
+        service.check_report_target(&project, &session, node.as_ref(), &title, &summary)
+    {
+        return output::error(&error);
+    }
     let input = BlobInput {
         file: Some(file.to_owned()),
         ext: Some(ext),
@@ -1977,6 +2557,13 @@ fn run_report(
         Ok(report) => report,
         Err(error) => return output::error(&error),
     };
+    let mut assets = Vec::with_capacity(asset_specs.len());
+    for spec in asset_specs {
+        match delivery::upload_report_asset(&service, &project, spec) {
+            Ok(asset) => assets.push(asset),
+            Err(error) => return output::error(&error),
+        }
+    }
     match service.publish_report(
         &project,
         &session,
@@ -1987,6 +2574,7 @@ fn run_report(
             report,
             kind,
             domain,
+            assets,
         },
         context.request_id.as_deref(),
     ) {
@@ -1997,10 +2585,6 @@ fn run_report(
 
 fn run_hook(context: &Context, action: HookCommand) -> i32 {
     let shim_started = std::time::Instant::now();
-    let service = match open(context) {
-        Ok(service) => service,
-        Err(error) => return hook_error(&error),
-    };
     let bytes = match read_stdin_bounded(crate::hooks::MAX_STDIN_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => return hook_error(&error),
@@ -2022,6 +2606,25 @@ fn run_hook(context: &Context, action: HookCommand) -> i32 {
             ));
         }
     };
+    if matches!(
+        action,
+        HookCommand::UserPromptSubmit | HookCommand::PostToolUse
+    ) {
+        return match crate::hooks::run_reminder(
+            context.clone(),
+            action,
+            input,
+            shim_started,
+            &mut std::io::stdout(),
+        ) {
+            Ok(()) => 0,
+            Err(error) => hook_error(&error),
+        };
+    }
+    let service = match open(context) {
+        Ok(service) => service,
+        Err(error) => return hook_error(&error),
+    };
     if matches!(action, HookCommand::Rewake) {
         let explicit_project = context
             .project
@@ -2031,33 +2634,43 @@ fn run_hook(context: &Context, action: HookCommand) -> i32 {
     }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    // Only an explicit flag/environment project overrides the harness cwd link:
-    // the stdin cwd is the session's real repository, so a project inferred from
-    // this process's own cwd is not authoritative for the hook.
+    use std::io::Write as _;
     let explicit_project = context
         .project
         .as_ref()
         .filter(|_| context.project_explicit);
+    let mut buffer = Vec::new();
     match crate::hooks::run(
         &action,
         &service,
         explicit_project,
         &input,
-        &mut lock,
+        &mut buffer,
         shim_started,
     ) {
-        Ok(()) => 0,
-        // No harness JSON after a failed shim; report a degraded diagnostic on
-        // stderr only.
+        Ok(()) => {
+            if buffer.is_empty() && crate::hooks::hook_harness() == Harness::Agy {
+                buffer.extend_from_slice(b"{}\n");
+            }
+            if !buffer.is_empty() {
+                let _ = lock.write_all(&buffer);
+                let _ = lock.flush();
+            }
+            0
+        }
         Err(error) => hook_error(&error),
     }
 }
 
-/// Expose the harness capability description to tests (not part of JSON output).
-pub fn capability_line(harness: Harness) -> String {
-    let capability = match harness {
-        Harness::ClaudeCode => agendar_core::adapters::ClaudeAdapter::default().capabilities(),
-        _ => agendar_core::adapters::GenericAdapter::default().capabilities(),
-    };
-    format!("{:?} {}", capability.harness, capability.detail)
+fn run_dispatcher_hook(harness: HarnessArg, action: &HookCommand) -> i32 {
+    let harness: Harness = harness.into();
+    if harness == Harness::Agy
+        && !matches!(action, HookCommand::Rewake | HookCommand::Observe { .. })
+    {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(b"{}\n");
+        let _ = stdout.flush();
+    }
+    0
 }

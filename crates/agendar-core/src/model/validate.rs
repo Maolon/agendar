@@ -1,8 +1,3 @@
-//! Source-bound wire decoding and validation.
-//!
-//! This module performs wire checks only. It never resolves a referenced
-//! event, reads the filesystem, indexes, or reduces state.
-
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -17,12 +12,31 @@ use crate::model::cards::{
 };
 use crate::model::event::{
     Budget, DecisionAck, DecisionAnswer, DecisionAsk, DecisionChoice, DecisionWithdrawn, Delivered,
-    Delivery, Event, EventPayload, EvidenceObserved, MAX_NEED_ID_CHARS, MAX_SNOOZE_MS, NeedSnoozed,
-    PlanDropped, PlanFeature, PolicyCells, PolicyEvaluation, PolicySet, Preset, ProjectDeclared,
-    Pulse, Refs, Reply, ReportPublished, ReviewResult, RuleSet, SessionContinued, SessionLost,
-    SourcePath, WorkProgress, WorkStatus,
+    Delivery, Event, EventPayload, EvidenceObserved, MAX_NEED_ID_CHARS, MAX_OBSERVED_LABEL_CHARS,
+    MAX_SNOOZE_MS, NeedSnoozed, PlanClosed, PlanDropped, PlanFeature, PlanReopened, PolicyCells,
+    PolicyEvaluation, PolicySet, Preset, ProjectDeclared, Pulse, PulseEvidence, Refs, Reply,
+    ReportPublished, ReviewResult, RuleSet, SessionContinued, SessionLinked, SessionLost,
+    SessionObserved, SourcePath, WorkProgress, WorkStatus,
 };
+use crate::model::handoff::{MAX_HANDOFF_MAX_HOPS, MAX_HANDOFF_NOTE, MailHandoffEvent};
 use crate::model::ids::{BlobExt, BlobRef, EventId, Mode, WriterRole};
+use crate::model::mail::{
+    AnnotationReplyItem, MAX_ANNOTATION_BLOCK, MAX_ANNOTATION_CONTEXT, MAX_ANNOTATION_QUOTE,
+    MAX_ANNOTATION_SECTION, MAX_ANNOTATION_SECTIONS, MAX_ANNOTATION_TEXT, MAX_ANNOTATIONS,
+    ReportAnnotation, TextQuoteAnchor,
+};
+use crate::model::mail::{
+    MAX_MAIL_ARTIFACT_SUMMARY, MAX_MAIL_ARTIFACT_TITLE, MAX_MAIL_ARTIFACTS, MAX_MAIL_ATTACHMENTS,
+    MAX_MAIL_BODY, MAX_MAIL_CAPTION, MAX_MAIL_EMOJI_BYTES, MAX_MAIL_SUBJECT, MAX_MAIL_TAG_BATCH,
+    MAX_MAIL_TAG_CHARS, MAX_MAIL_TAG_MERGE_FROM, MAX_MAIL_TAGS, MailArchived, MailArtifact,
+    MailAttachment, MailAuthor, MailDeleted, MailEdited, MailPosted, MailReacted, MailRead,
+    MailStatusChanged, MailTagMerged, MailTagged, is_canonical_mail_tag, is_reserved_mail_tag,
+};
+use crate::model::wake::{
+    HostWakeReady, MAX_WAKE_PROFILES, MAX_WAKE_PROJECTS, WakeLifecycle, WakeOutcome,
+    WakeProfileSummary, WakeRequested, WakeTrigger, is_wake_label, is_wake_profile_id,
+    is_wake_reason,
+};
 
 const MAX_LINE_BYTES: usize = 65_536;
 const MAX_SEQ: u64 = 9_007_199_254_740_991;
@@ -31,7 +45,6 @@ const ENVELOPE_KEYS: [&str; 9] = [
     "v", "id", "seq", "writer", "ts", "project", "refs", "kind", "body",
 ];
 
-/// Option icons agents may use.
 pub const ICON_NAMES: [&str; 44] = [
     "git-branch",
     "package",
@@ -79,7 +92,6 @@ pub const ICON_NAMES: [&str; 44] = [
     "library",
 ];
 
-/// Project glyphs agents may declare.
 pub const PROJECT_GLYPHS: [&str; 10] = [
     "radar",
     "radio",
@@ -93,11 +105,6 @@ pub const PROJECT_GLYPHS: [&str; 10] = [
     "terminal",
 ];
 
-/// Text limits of agent-written fields, in Unicode scalars after trimming.
-/// `agendar schema` prints these, so agents see the same numbers the
-/// validator enforces.
-/// Text limits are soft: text up to a quarter longer is still accepted (see
-/// [`grace`]), and the schema shows the soft value agents should aim for.
 pub mod limits {
     pub const CARD_WHY_NOW: usize = 140;
     pub const CARD_QUESTION: usize = 110;
@@ -110,6 +117,7 @@ pub mod limits {
     pub const FEATURE_TITLE: usize = 110;
     pub const FEATURE_SLICE: usize = 100;
     pub const FEATURE_MILESTONE: usize = 100;
+    pub const FEATURE_WATCH_FOR: usize = 200;
     pub const FEATURE_DEPENDS_ON: usize = 64;
     pub const PROJECT_TITLE: usize = 100;
     pub const PROJECT_BRIEF: usize = 220;
@@ -118,10 +126,17 @@ pub mod limits {
     pub const PULSE_MESSAGE: usize = 240;
     pub const REPORT_TITLE: usize = 110;
     pub const REPORT_SUMMARY: usize = 800;
+    pub const PULSE_EVIDENCE_ITEMS: usize = 3;
+    pub const EVIDENCE_LABEL: usize = 100;
+    pub const EVIDENCE_SUMMARY: usize = 240;
+    pub const EVIDENCE_REF_VALUE: usize = 200;
+    pub const EVIDENCE_REF_KIND: usize = 24;
+    pub const EVIDENCE_SNIPPET_TITLE: usize = 100;
+    pub const EVIDENCE_SNIPPET_TEXT: usize = 800;
+    pub const EVIDENCE_SNIPPET_LINES: usize = 12;
+    pub const EVIDENCE_IMAGE_ALT: usize = 200;
 }
 
-/// The hard limit behind a soft text limit: a quarter more, so text a little
-/// over the aim is not rejected.
 pub const fn grace(max: usize) -> usize {
     max + max / 4
 }
@@ -134,7 +149,6 @@ fn validation_at(
     AgendarError::validation_at(field, detail, message)
 }
 
-/// Parse one complete LF/CRLF-terminated event line against its source path.
 pub fn parse_event(line: &[u8], source: &SourcePath) -> Result<Event> {
     let text = complete_line(line)?;
     let StrictValue(root) = serde_json::from_str::<StrictValue>(text).map_err(|error| {
@@ -280,14 +294,7 @@ fn validate_envelope_keys(object: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Every JSON array the wire model defines. `*` matches one array index.
-///
-/// Require exact object shapes and forbid unknown
-/// fields at every nesting level. Serde's derived struct decoder would otherwise
-/// also accept a positional array of field values for any object-shaped slot, so
-/// every array in a raw event must appear at one of these semantic positions.
-/// A legitimate array added later must be listed here deliberately.
-const SEMANTIC_ARRAYS: [&str; 24] = [
+const SEMANTIC_ARRAYS: [&str; 40] = [
     "refs/causes",
     "refs/basis",
     "body/depends_on",
@@ -312,6 +319,22 @@ const SEMANTIC_ARRAYS: [&str; 24] = [
     "body/card/evidence/rows/*",
     "body/policy/heuristic_hits",
     "body/policy/budget/reasons",
+    "body/attachments",
+    "body/artifacts",
+    "body/artifacts/*/items",
+    "body/artifacts/*/items/*/anchor/section",
+    "body/profiles",
+    "body/projects",
+    "body/primary_projects",
+    "body/assignments",
+    "body/assignments/*/tags",
+    "body/from",
+    "body/partial",
+    "body/buckets",
+    "body/buckets/*/rows",
+    "body/assets",
+    "body/artifacts/*/assets",
+    "body/card/media",
 ];
 
 fn validate_wire_shape(value: &Value, path: &str) -> Result<()> {
@@ -436,8 +459,12 @@ fn decode_payload(kind: &str, body: &Value) -> Result<EventPayload> {
         "project.declared" => decode_body!(EventPayload::ProjectDeclared, ProjectDeclared),
         "plan.feature" => decode_body!(EventPayload::PlanFeature, PlanFeature),
         "plan.dropped" => decode_body!(EventPayload::PlanDropped, PlanDropped),
+        "plan.closed" => decode_body!(EventPayload::PlanClosed, PlanClosed),
+        "plan.reopened" => decode_body!(EventPayload::PlanReopened, PlanReopened),
         "need.snoozed" => decode_body!(EventPayload::NeedSnoozed, NeedSnoozed),
         "work.progress" => decode_body!(EventPayload::WorkProgress, WorkProgress),
+        "resource.changed" => decode_body!(EventPayload::Resource, super::ResourceEvent),
+        "decision.point" => decode_body!(EventPayload::Point, super::PointEvent),
         "pulse" => decode_body!(EventPayload::Pulse, Pulse),
         "decision.ask" => decode_body!(EventPayload::DecisionAsk, DecisionAsk),
         "decision.assumed" => decode_body!(EventPayload::DecisionAssumed, DecisionChoice),
@@ -457,7 +484,30 @@ fn decode_payload(kind: &str, body: &Value) -> Result<EventPayload> {
         "policy.set" => decode_body!(EventPayload::PolicySet, PolicySet),
         "session.lost" => decode_body!(EventPayload::SessionLost, SessionLost),
         "session.continued" => decode_body!(EventPayload::SessionContinued, SessionContinued),
+        "session.linked" => decode_body!(EventPayload::SessionLinked, SessionLinked),
+        "session.observed" => decode_body!(EventPayload::SessionObserved, SessionObserved),
+        "usage.reported" => decode_body!(
+            EventPayload::UsageReported,
+            crate::model::usage::UsageReported
+        ),
+        "usage.by_session" => decode_body!(
+            EventPayload::UsageBySession,
+            crate::model::usage::UsageBySession
+        ),
         "delivered" => decode_body!(EventPayload::Delivered, Delivered),
+        "mail.posted" => decode_body!(EventPayload::MailPosted, MailPosted),
+        "mail.edited" => decode_body!(EventPayload::MailEdited, MailEdited),
+        "mail.reacted" => decode_body!(EventPayload::MailReacted, MailReacted),
+        "mail.status" => decode_body!(EventPayload::MailStatusChanged, MailStatusChanged),
+        "mail.read" => decode_body!(EventPayload::MailRead, MailRead),
+        "mail.archived" => decode_body!(EventPayload::MailArchived, MailArchived),
+        "mail.deleted" => decode_body!(EventPayload::MailDeleted, MailDeleted),
+        "mail.tagged" => decode_body!(EventPayload::MailTagged, MailTagged),
+        "mail.tag_merged" => decode_body!(EventPayload::MailTagMerged, MailTagMerged),
+        "mail.handoff" => decode_body!(EventPayload::MailHandoff, MailHandoffEvent),
+        "host.wake_ready" => decode_body!(EventPayload::HostWakeReady, HostWakeReady),
+        "wake.requested" => decode_body!(EventPayload::WakeRequested, WakeRequested),
+        "wake.lifecycle" => decode_body!(EventPayload::WakeLifecycle, WakeLifecycle),
         other => Err(validation_at(
             "/kind",
             "unknown_kind",
@@ -536,12 +586,15 @@ enum RoleRule {
 
 fn role_rule(kind: &str) -> RoleRule {
     match kind {
-        "project.declared" | "plan.feature" => RoleRule::HumanOrAgent,
+        "project.declared" | "plan.feature" | "mail.posted" | "mail.edited" | "mail.reacted"
+        | "mail.status" | "mail.tagged" | "mail.tag_merged" | "mail.handoff"
+        | "resource.changed" | "decision.point" => RoleRule::HumanOrAgent,
         "decision.answer" | "review.result" | "rule.set" | "policy.set" | "plan.dropped"
-        | "need.snoozed" => RoleRule::HumanOnly,
-        "evidence.observed" | "session.lost" | "session.continued" | "delivered" => {
-            RoleRule::StewardOnly
-        }
+        | "plan.closed" | "plan.reopened" | "need.snoozed" | "mail.read" | "mail.archived"
+        | "mail.deleted" | "wake.requested" => RoleRule::HumanOnly,
+        "evidence.observed" | "session.lost" | "session.continued" | "session.observed"
+        | "usage.reported" | "usage.by_session" | "delivered" | "host.wake_ready"
+        | "wake.lifecycle" => RoleRule::StewardOnly,
         _ => RoleRule::AgentOnly,
     }
 }
@@ -765,12 +818,28 @@ fn ref_rule(event: &Event) -> Result<RefRule> {
         EventPayload::ProjectDeclared(_)
         | EventPayload::RuleSet(_)
         | EventPayload::PolicySet(_)
-        | EventPayload::NeedSnoozed(_) => RefRule {
+        | EventPayload::NeedSnoozed(_)
+        | EventPayload::MailPosted(_)
+        | EventPayload::MailEdited(_)
+        | EventPayload::MailReacted(_)
+        | EventPayload::MailStatusChanged(_)
+        | EventPayload::MailRead(_)
+        | EventPayload::MailArchived(_)
+        | EventPayload::MailDeleted(_)
+        | EventPayload::MailTagged(_)
+        | EventPayload::MailTagMerged(_)
+        | EventPayload::MailHandoff(_)
+        | EventPayload::HostWakeReady(_)
+        | EventPayload::WakeRequested(_)
+        | EventPayload::WakeLifecycle(_) => RefRule {
             required: NONE_REFS,
             allowed: NONE_REFS,
             basis: false,
         },
-        EventPayload::PlanFeature(_) | EventPayload::PlanDropped(_) => RefRule {
+        EventPayload::PlanFeature(_)
+        | EventPayload::PlanDropped(_)
+        | EventPayload::PlanClosed(_)
+        | EventPayload::PlanReopened(_) => RefRule {
             required: NODE_REFS,
             allowed: NODE_REFS,
             basis: false,
@@ -783,7 +852,6 @@ fn ref_rule(event: &Event) -> Result<RefRule> {
                     basis: true,
                 }
             } else if body.status == WorkStatus::Dropped {
-                // A never-started step is dropped without an attempt.
                 RefRule {
                     required: NODE_REFS,
                     allowed: NODE_ATTEMPT_REFS,
@@ -797,6 +865,16 @@ fn ref_rule(event: &Event) -> Result<RefRule> {
                 }
             }
         }
+        EventPayload::Resource(_) => RefRule {
+            required: NONE_REFS,
+            allowed: NONE_REFS,
+            basis: false,
+        },
+        EventPayload::Point(_) => RefRule {
+            required: NODE_ATTEMPT_REFS,
+            allowed: NODE_ATTEMPT_REFS,
+            basis: false,
+        },
         EventPayload::Pulse(_) => match (&event.refs.node, &event.refs.attempt) {
             (Some(_), Some(_)) => RefRule {
                 required: NODE_ATTEMPT_REFS,
@@ -841,8 +919,6 @@ fn ref_rule(event: &Event) -> Result<RefRule> {
             allowed: NODE_ASK_ANSWER_REFS,
             basis: false,
         },
-        // The receipt is optional: finished work no decision asked for is
-        // delivered without one.
         EventPayload::Delivery(_) => RefRule {
             required: NODE_ATTEMPT_REFS,
             allowed: NODE_ATTEMPT_RECEIPT_SUPERSEDES_REFS,
@@ -858,7 +934,11 @@ fn ref_rule(event: &Event) -> Result<RefRule> {
             allowed: NODE_REFS,
             basis: false,
         },
-        EventPayload::SessionContinued(_) => RefRule {
+        EventPayload::SessionContinued(_)
+        | EventPayload::SessionLinked(_)
+        | EventPayload::SessionObserved(_)
+        | EventPayload::UsageReported(_)
+        | EventPayload::UsageBySession(_) => RefRule {
             required: NONE_REFS,
             allowed: NONE_REFS,
             basis: false,
@@ -959,8 +1039,25 @@ fn validate_body(event: &Event) -> Result<()> {
             Some(note) => validate_note(note),
             None => Ok(()),
         },
+        EventPayload::PlanClosed(body) => validate_plan_closed(body, event),
+        EventPayload::PlanReopened(body) => match &body.note {
+            Some(note) => validate_note(note),
+            None => Ok(()),
+        },
         EventPayload::NeedSnoozed(body) => validate_need_snoozed(body, event),
         EventPayload::WorkProgress(body) => validate_work_progress(body),
+        EventPayload::Resource(body) => {
+            if event.refs.causes != body.change.causes() {
+                return Err(super::invalid_resource());
+            }
+            body.change.validate(body.agent.is_none())
+        }
+        EventPayload::Point(body) => {
+            if event.refs.causes != body.update.causes() {
+                return Err(super::invalid_point());
+            }
+            body.update.validate(body.agent.is_none())
+        }
         EventPayload::Pulse(body) => validate_pulse(body),
         EventPayload::DecisionAsk(body) => validate_decision_ask(body),
         EventPayload::DecisionAssumed(body) => validate_decision_choice(body, false),
@@ -976,7 +1073,767 @@ fn validate_body(event: &Event) -> Result<()> {
         EventPayload::PolicySet(body) => validate_policy_set(body),
         EventPayload::SessionLost(body) => validate_session_lost(body),
         EventPayload::SessionContinued(body) => validate_session_continued(body),
+        EventPayload::SessionLinked(body) => validate_session_linked(body),
+        EventPayload::SessionObserved(body) => validate_session_observed(body),
+        EventPayload::UsageReported(body) => validate_usage_reported(body),
+        EventPayload::UsageBySession(body) => validate_usage_by_session(body),
         EventPayload::Delivered(body) => validate_delivered(body),
+        EventPayload::MailPosted(body) => {
+            validate_mail_posted(body)?;
+            validate_mail_handoff_target(event, body)
+        }
+        EventPayload::MailEdited(body) => validate_mail_edited(body),
+        EventPayload::MailReacted(body) => validate_mail_emoji(&body.emoji),
+        EventPayload::MailStatusChanged(body) => validate_mail_status(body),
+        EventPayload::MailRead(_) => Ok(()),
+        EventPayload::MailArchived(_) | EventPayload::MailDeleted(_) => Ok(()),
+        EventPayload::MailTagged(body) => validate_mail_tagged(body),
+        EventPayload::MailTagMerged(body) => validate_mail_tag_merged(body),
+        EventPayload::MailHandoff(body) => validate_mail_handoff(body),
+        EventPayload::HostWakeReady(body) => validate_host_wake_ready(body),
+        EventPayload::WakeRequested(body) => validate_wake_requested(body),
+        EventPayload::WakeLifecycle(body) => validate_wake_lifecycle(body),
+    }
+}
+
+fn validate_host_wake_ready(body: &HostWakeReady) -> Result<()> {
+    if body.profiles.len() > MAX_WAKE_PROFILES {
+        return Err(validation_at(
+            "/profiles",
+            "wake_profiles_limit",
+            format!("A host advertises at most {MAX_WAKE_PROFILES} wake profiles."),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for (index, profile) in body.profiles.iter().enumerate() {
+        validate_wake_profile(&format!("/profiles/{index}"), profile)?;
+        if !ids.insert(profile.id.as_str()) {
+            return Err(validation_at(
+                format!("/profiles/{index}/id"),
+                "wake_profile_duplicate",
+                "Wake profile ids must be unique.",
+            ));
+        }
+    }
+    for (field, projects) in [
+        ("/projects", &body.projects),
+        ("/primary_projects", &body.primary_projects),
+    ] {
+        if projects.len() > MAX_WAKE_PROJECTS {
+            return Err(validation_at(
+                field,
+                "wake_projects_limit",
+                format!("{field} names at most {MAX_WAKE_PROJECTS} projects."),
+            ));
+        }
+        let unique: BTreeSet<_> = projects.iter().collect();
+        if unique.len() != projects.len() {
+            return Err(validation_at(
+                field,
+                "wake_project_duplicate",
+                format!("{field} must not repeat a project."),
+            ));
+        }
+    }
+    if let Some(project) = body
+        .primary_projects
+        .iter()
+        .find(|project| !body.projects.contains(project))
+    {
+        return Err(validation_at(
+            "/primary_projects",
+            "wake_primary_unarmed",
+            format!("Primary project {project} must also be in /projects."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_wake_profile(prefix: &str, profile: &WakeProfileSummary) -> Result<()> {
+    validate_wake_profile_id(&format!("{prefix}/id"), &profile.id)?;
+    if !is_wake_label(&profile.label) {
+        return Err(validation_at(
+            format!("{prefix}/label"),
+            "wake_label",
+            "A wake profile label is a short single-line name, never a path or command.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_wake_profile_id(field: &str, id: &str) -> Result<()> {
+    if is_wake_profile_id(id) {
+        return Ok(());
+    }
+    Err(validation_at(
+        field,
+        "wake_profile_id",
+        format!("{field} is 1 to 32 of a-z, 0-9, `-` or `_`, starting with a letter or digit."),
+    ))
+}
+
+fn validate_wake_requested(body: &WakeRequested) -> Result<()> {
+    if let Some(profile) = &body.profile {
+        validate_wake_profile_id("/profile", profile)?;
+    }
+    Ok(())
+}
+
+fn validate_wake_lifecycle(body: &WakeLifecycle) -> Result<()> {
+    match &body.outcome {
+        WakeOutcome::Claimed => {}
+        WakeOutcome::Started { profile, .. } => {
+            validate_wake_profile_id("/outcome/profile", profile)?;
+        }
+        WakeOutcome::Skipped { reason } | WakeOutcome::Failed { reason } => {
+            if !is_wake_reason(reason) {
+                return Err(validation_at(
+                    "/outcome/reason",
+                    "wake_reason",
+                    "A wake reason is a short code of a-z, 0-9, `_`, `-` or `.`.",
+                ));
+            }
+        }
+    }
+    if body.request_id.is_none() && !matches!(body.outcome, WakeOutcome::Claimed) {
+        return Err(validation_at(
+            "/request_id",
+            "wake_request_required",
+            "Only an automatic wake's claim may omit request_id.",
+        ));
+    }
+    if body.request_id.is_none() && matches!(body.trigger, WakeTrigger::Manual) {
+        return Err(validation_at(
+            "/trigger",
+            "wake_auto_manual",
+            "An automatic wake is triggered by a Thread.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mail_posted(body: &MailPosted) -> Result<()> {
+    if body.thread_id.is_some() {
+        for (field, present) in [
+            ("/subject", body.subject.is_some()),
+            ("/node", body.node.is_some()),
+            ("/target_session", body.target_session.is_some()),
+        ] {
+            if present {
+                return Err(validation_at(
+                    field,
+                    "mail_reply_field",
+                    format!("A reply does not carry {field}; only a new thread does."),
+                ));
+            }
+        }
+    }
+    if let Some(subject) = &body.subject {
+        strict_text("/subject", subject, MAX_MAIL_SUBJECT, false)?;
+    }
+    validate_mail_attachments(&body.attachments)?;
+    validate_mail_artifacts(&body.artifacts)?;
+    validate_mail_artifact_author(&body.author, &body.artifacts)?;
+    validate_mail_body(
+        &body.body,
+        !body.attachments.is_empty() || !body.artifacts.is_empty(),
+    )
+}
+
+fn validate_mail_edited(body: &MailEdited) -> Result<()> {
+    let has_images = match &body.attachments {
+        Some(attachments) => {
+            validate_mail_attachments(attachments)?;
+            !attachments.is_empty()
+        }
+        None => true,
+    };
+    let has_artifacts = match &body.artifacts {
+        Some(artifacts) => {
+            if let Some(index) = artifacts
+                .iter()
+                .position(|artifact| matches!(artifact, MailArtifact::Handoff { .. }))
+            {
+                return Err(validation_at(
+                    format!("/artifacts/{index}/kind"),
+                    "mail_handoff_edit",
+                    "A handoff is sent once: an edit neither adds nor changes one.",
+                ));
+            }
+            validate_mail_artifacts(artifacts)?;
+            validate_mail_artifact_author(&body.author, artifacts)?;
+            !artifacts.is_empty()
+        }
+        None => true,
+    };
+    validate_mail_body(&body.body, has_images || has_artifacts)
+}
+
+pub(crate) fn validate_mail_body(text: &str, has_media_or_artifacts: bool) -> Result<()> {
+    if text.is_empty() {
+        if has_media_or_artifacts {
+            return Ok(());
+        }
+        return Err(validation_at(
+            "/body",
+            "mail_empty",
+            "A message needs text, an image, or an artifact.",
+        ));
+    }
+    strict_text("/body", text, MAX_MAIL_BODY, true)
+}
+
+const REPORT_EXTS: [BlobExt; 3] = [BlobExt::Md, BlobExt::Html, BlobExt::Txt];
+const DIFF_EXTS: [BlobExt; 1] = [BlobExt::Txt];
+
+pub fn validate_mail_artifacts(artifacts: &[MailArtifact]) -> Result<()> {
+    if artifacts.len() > MAX_MAIL_ARTIFACTS {
+        return Err(validation_at(
+            "/artifacts",
+            "mail_artifact_count",
+            format!("A message carries at most {MAX_MAIL_ARTIFACTS} artifacts."),
+        ));
+    }
+    for (index, artifact) in artifacts.iter().enumerate() {
+        let prefix = format!("/artifacts/{index}");
+        match artifact {
+            MailArtifact::Report {
+                title,
+                summary,
+                blob,
+                assets,
+                ..
+            } => {
+                strict_text(
+                    &format!("{prefix}/title"),
+                    title,
+                    MAX_MAIL_ARTIFACT_TITLE,
+                    false,
+                )?;
+                if let Some(summary) = summary {
+                    strict_text(
+                        &format!("{prefix}/summary"),
+                        summary,
+                        MAX_MAIL_ARTIFACT_SUMMARY,
+                        false,
+                    )?;
+                }
+                validate_demo_blob(&format!("{prefix}/blob"), blob, &REPORT_EXTS, "mail report")?;
+                validate_report_assets(&format!("{prefix}/assets"), assets)?;
+            }
+            MailArtifact::Video {
+                blob,
+                poster,
+                caption,
+                ..
+            } => {
+                validate_mp4_blob(&format!("{prefix}/blob"), blob, "mail video")?;
+                if let Some(poster) = poster {
+                    validate_demo_blob(
+                        &format!("{prefix}/poster"),
+                        poster,
+                        &POSTER_EXTS,
+                        "mail video poster",
+                    )?;
+                }
+                if let Some(caption) = caption {
+                    strict_text(
+                        &format!("{prefix}/caption"),
+                        caption,
+                        MAX_MAIL_CAPTION,
+                        false,
+                    )?;
+                }
+            }
+            MailArtifact::File { name, blob } => {
+                strict_text(&format!("{prefix}/name"), name, 255, false)?;
+                if matches!(name.as_str(), "." | "..") || name.contains(['/', '\\', '\0']) {
+                    return Err(AgendarError::validation_at(
+                        "/name",
+                        "file_name",
+                        "Expected a filename, not a path.",
+                    ));
+                }
+                validate_demo_blob(
+                    &format!("{prefix}/blob"),
+                    blob,
+                    &[BlobExt::Bin],
+                    "mail file",
+                )?;
+            }
+            MailArtifact::Diff { title, blob, .. } => {
+                strict_text(
+                    &format!("{prefix}/title"),
+                    title,
+                    MAX_MAIL_ARTIFACT_TITLE,
+                    false,
+                )?;
+                validate_demo_blob(&format!("{prefix}/blob"), blob, &DIFF_EXTS, "mail diff")?;
+            }
+            MailArtifact::Evidence { item } => {
+                validate_one_pulse_evidence(&format!("{prefix}/item"), item)?;
+            }
+            MailArtifact::Decision { question, .. } => {
+                strict_text(
+                    &format!("{prefix}/question"),
+                    question,
+                    crate::model::MAX_MAIL_ARTIFACT_QUESTION,
+                    false,
+                )?;
+            }
+            MailArtifact::Annotations { doc, items, .. } => {
+                validate_demo_blob(
+                    &format!("{prefix}/doc"),
+                    doc,
+                    &REPORT_EXTS,
+                    "report annotation",
+                )?;
+                validate_annotations(&prefix, items)?;
+            }
+            MailArtifact::AnnotationReplies { items, .. } => {
+                validate_annotation_replies(&prefix, items)?;
+            }
+            MailArtifact::ThreadRef { title, .. } => {
+                if let Some(title) = title {
+                    strict_text(
+                        &format!("{prefix}/title"),
+                        title,
+                        MAX_MAIL_ARTIFACT_TITLE,
+                        false,
+                    )?;
+                }
+            }
+            MailArtifact::Handoff {
+                max_hops,
+                in_reply_to,
+                chain_id,
+                ..
+            } => {
+                if let Some(hops) = max_hops {
+                    validate_handoff_hops(&format!("{prefix}/max_hops"), *hops)?;
+                }
+                if chain_id.is_some() && in_reply_to.is_none() {
+                    return Err(validation_at(
+                        format!("{prefix}/chain_id"),
+                        "mail_handoff_chain",
+                        "Only a handoff that answers another (`in_reply_to`) names its chain.",
+                    ));
+                }
+            }
+        }
+    }
+    let handoffs = artifacts
+        .iter()
+        .filter(|artifact| matches!(artifact, MailArtifact::Handoff { .. }))
+        .count();
+    if handoffs > 1 {
+        return Err(validation_at(
+            "/artifacts",
+            "mail_handoff_artifact_count",
+            "A message carries at most one handoff.",
+        ));
+    }
+    let videos = artifacts
+        .iter()
+        .filter(|artifact| matches!(artifact, MailArtifact::Video { .. }))
+        .count();
+    if videos > crate::model::MAX_MAIL_VIDEOS {
+        return Err(validation_at(
+            "/artifacts",
+            "mail_video_artifact_count",
+            format!(
+                "A message carries at most {} videos.",
+                crate::model::MAX_MAIL_VIDEOS
+            ),
+        ));
+    }
+    for (kind, count) in [
+        (
+            "annotations",
+            artifacts
+                .iter()
+                .filter(|artifact| matches!(artifact, MailArtifact::Annotations { .. }))
+                .count(),
+        ),
+        (
+            "annotation_replies",
+            artifacts
+                .iter()
+                .filter(|artifact| matches!(artifact, MailArtifact::AnnotationReplies { .. }))
+                .count(),
+        ),
+    ] {
+        if count > 1 {
+            return Err(validation_at(
+                "/artifacts",
+                "mail_annotation_artifact_count",
+                format!("A message carries at most one {kind} artifact."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mail_artifact_author(author: &MailAuthor, artifacts: &[MailArtifact]) -> Result<()> {
+    for (index, artifact) in artifacts.iter().enumerate() {
+        let refused = match artifact {
+            MailArtifact::Annotations { .. } if !author.is_human() => {
+                "Only the human posts report annotations."
+            }
+            MailArtifact::AnnotationReplies { .. } if author.is_human() => {
+                "Only an agent answers report annotations."
+            }
+            _ => continue,
+        };
+        return Err(validation_at(
+            format!("/artifacts/{index}/kind"),
+            "mail_annotation_author",
+            refused,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_annotations(prefix: &str, items: &[ReportAnnotation]) -> Result<()> {
+    if items.is_empty() || items.len() > MAX_ANNOTATIONS {
+        return Err(validation_at(
+            format!("{prefix}/items"),
+            "annotation_count",
+            format!("An annotations artifact carries 1 to {MAX_ANNOTATIONS} annotations."),
+        ));
+    }
+    for (index, item) in items.iter().enumerate() {
+        let field = format!("{prefix}/items/{index}");
+        validate_annotation_anchor(&format!("{field}/anchor"), &item.anchor)?;
+        strict_text(
+            &format!("{field}/text"),
+            &item.text,
+            MAX_ANNOTATION_TEXT,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_annotation_anchor(field: &str, anchor: &TextQuoteAnchor) -> Result<()> {
+    let block_ok = !anchor.block.is_empty()
+        && anchor.block.len() <= MAX_ANNOTATION_BLOCK
+        && anchor
+            .block
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !block_ok {
+        return Err(validation_at(
+            format!("{field}/block"),
+            "annotation_block",
+            format!(
+                "A block path is 1 to {MAX_ANNOTATION_BLOCK} ASCII letters, digits, `.`, `_` or `-`."
+            ),
+        ));
+    }
+    validate_anchor_line(field, anchor.line)?;
+    if anchor.quote.trim().is_empty() {
+        return Err(validation_at(
+            format!("{field}/quote"),
+            "blank_string",
+            "An annotation quotes some text.",
+        ));
+    }
+    annotation_span(
+        &format!("{field}/quote"),
+        &anchor.quote,
+        MAX_ANNOTATION_QUOTE,
+    )?;
+    annotation_span(
+        &format!("{field}/prefix"),
+        &anchor.prefix,
+        MAX_ANNOTATION_CONTEXT,
+    )?;
+    annotation_span(
+        &format!("{field}/suffix"),
+        &anchor.suffix,
+        MAX_ANNOTATION_CONTEXT,
+    )?;
+    if anchor.section.len() > MAX_ANNOTATION_SECTIONS {
+        return Err(validation_at(
+            format!("{field}/section"),
+            "annotation_section_depth",
+            format!("A heading breadcrumb has at most {MAX_ANNOTATION_SECTIONS} headings."),
+        ));
+    }
+    for (index, heading) in anchor.section.iter().enumerate() {
+        strict_text(
+            &format!("{field}/section/{index}"),
+            heading,
+            MAX_ANNOTATION_SECTION,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn annotation_span(field: &str, value: &str, max: usize) -> Result<()> {
+    let count = value.chars().count();
+    if count > max {
+        return Err(validation_at(
+            field,
+            "length",
+            format!("{field} is {count} characters; keep it to {max}."),
+        ));
+    }
+    if value
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+    {
+        return Err(validation_at(
+            field,
+            "control_character",
+            format!("{field} must not contain control characters other than line breaks and tabs."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_annotation_replies(prefix: &str, items: &[AnnotationReplyItem]) -> Result<()> {
+    if items.is_empty() || items.len() > MAX_ANNOTATIONS {
+        return Err(validation_at(
+            format!("{prefix}/items"),
+            "annotation_reply_count",
+            format!("An annotation_replies artifact carries 1 to {MAX_ANNOTATIONS} answers."),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let field = format!("{prefix}/items/{index}");
+        if item.n == 0 || usize::from(item.n) > MAX_ANNOTATIONS {
+            return Err(validation_at(
+                format!("{field}/n"),
+                "annotation_n_out_of_range",
+                format!("n numbers an annotation from 1 to {MAX_ANNOTATIONS}."),
+            ));
+        }
+        if !seen.insert(item.n) {
+            return Err(validation_at(
+                format!("{field}/n"),
+                "annotation_n_duplicate",
+                format!("Annotation {} is answered twice.", item.n),
+            ));
+        }
+        strict_text(
+            &format!("{field}/text"),
+            &item.text,
+            MAX_ANNOTATION_TEXT,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn validate_mail_attachments(attachments: &[MailAttachment]) -> Result<()> {
+    if attachments.len() > MAX_MAIL_ATTACHMENTS {
+        return Err(validation_at(
+            "/attachments",
+            "mail_attachment_count",
+            format!("A message carries at most {MAX_MAIL_ATTACHMENTS} images."),
+        ));
+    }
+    for (index, attachment) in attachments.iter().enumerate() {
+        let field = format!("/attachments/{index}");
+        validate_demo_blob(
+            &format!("{field}/blob"),
+            &attachment.blob,
+            &IMAGE_EXTS,
+            "mail image",
+        )?;
+        if let Some(caption) = &attachment.caption {
+            strict_text(
+                &format!("{field}/caption"),
+                caption,
+                MAX_MAIL_CAPTION,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_mail_emoji(emoji: &str) -> Result<()> {
+    if emoji.is_empty()
+        || emoji.len() > MAX_MAIL_EMOJI_BYTES
+        || emoji
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(validation_at(
+            "/emoji",
+            "mail_emoji",
+            format!("/emoji is one emoji of at most {MAX_MAIL_EMOJI_BYTES} bytes, without spaces."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mail_tagged(body: &MailTagged) -> Result<()> {
+    if body.assignments.is_empty() || body.assignments.len() > MAX_MAIL_TAG_BATCH {
+        return Err(validation_at(
+            "/assignments",
+            "mail_tag_batch",
+            format!("mail.tagged assigns 1 to {MAX_MAIL_TAG_BATCH} threads."),
+        ));
+    }
+    let mut threads = BTreeSet::new();
+    for (index, assignment) in body.assignments.iter().enumerate() {
+        let field = format!("/assignments/{index}");
+        if !threads.insert(assignment.thread_id.as_str()) {
+            return Err(validation_at(
+                format!("{field}/thread_id"),
+                "mail_tag_duplicate",
+                "mail.tagged assigns each thread once.",
+            ));
+        }
+        if assignment.tags.len() > MAX_MAIL_TAGS {
+            return Err(validation_at(
+                format!("{field}/tags"),
+                "mail_tag_count",
+                format!("A thread carries at most {MAX_MAIL_TAGS} tags."),
+            ));
+        }
+        validate_mail_tag_list(&format!("{field}/tags"), &assignment.tags)?;
+    }
+    Ok(())
+}
+
+fn validate_mail_tag_merged(body: &MailTagMerged) -> Result<()> {
+    if body.from.is_empty() || body.from.len() > MAX_MAIL_TAG_MERGE_FROM {
+        return Err(validation_at(
+            "/from",
+            "mail_tag_count",
+            format!("mail.tag_merged folds 1 to {MAX_MAIL_TAG_MERGE_FROM} tags."),
+        ));
+    }
+    validate_mail_tag_list("/from", &body.from)?;
+    validate_mail_tag("/to", &body.to)?;
+    let undo = body.from.len() == 1 && body.from[0] == body.to;
+    if !undo && body.from.contains(&body.to) {
+        return Err(validation_at(
+            "/from",
+            "mail_tag_duplicate",
+            "A tag is not merged into itself; `from` equal to `[to]` alone undoes its alias.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mail_tag_list(field: &str, tags: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (index, tag) in tags.iter().enumerate() {
+        validate_mail_tag(&format!("{field}/{index}"), tag)?;
+        if !seen.insert(tag.as_str()) {
+            return Err(validation_at(
+                format!("{field}/{index}"),
+                "mail_tag_duplicate",
+                format!("Tag `{tag}` appears twice."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mail_tag(field: &str, tag: &str) -> Result<()> {
+    if is_canonical_mail_tag(tag) {
+        return Ok(());
+    }
+    if is_reserved_mail_tag(tag) {
+        return Err(validation_at(
+            field,
+            "mail_tag_reserved",
+            format!("`{tag}` is a reserved word and cannot be a tag."),
+        ));
+    }
+    Err(validation_at(
+        field,
+        "mail_tag_format",
+        format!(
+            "A tag is a lowercase ASCII slug of at most {MAX_MAIL_TAG_CHARS} characters (`^[a-z0-9]+(-[a-z0-9]+)*$`)."
+        ),
+    ))
+}
+
+fn validate_handoff_hops(field: &str, hops: u8) -> Result<()> {
+    if hops == 0 || hops > MAX_HANDOFF_MAX_HOPS {
+        return Err(validation_at(
+            field,
+            "mail_handoff_max_hops",
+            format!("A handoff chain allows 1 to {MAX_HANDOFF_MAX_HOPS} hops."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mail_handoff_target(event: &Event, body: &MailPosted) -> Result<()> {
+    let own_thread = body.thread_id.as_ref().unwrap_or(&event.id);
+    for (index, artifact) in body.artifacts.iter().enumerate() {
+        let MailArtifact::Handoff {
+            to_project,
+            to_thread,
+            in_reply_to,
+            chain_id,
+            ..
+        } = artifact
+        else {
+            continue;
+        };
+        if to_project == &event.project && to_thread == own_thread {
+            return Err(validation_at(
+                format!("/artifacts/{index}/to_thread"),
+                "mail_handoff_self",
+                "A handoff goes to another thread, never to its own.",
+            ));
+        }
+        if in_reply_to.as_ref() == Some(&event.id) || chain_id.as_ref() == Some(&event.id) {
+            return Err(validation_at(
+                format!("/artifacts/{index}/in_reply_to"),
+                "self_reference",
+                "A handoff must not answer itself.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mail_handoff(body: &MailHandoffEvent) -> Result<()> {
+    if body.action.human_only() != body.actor.is_human() {
+        let who = if body.action.human_only() {
+            "the human"
+        } else {
+            "an agent of the target project"
+        };
+        return Err(validation_at(
+            "/action",
+            "mail_handoff_actor",
+            format!("Only {who} may {} a handoff.", body.action.as_str()),
+        ));
+    }
+    if let Some(hops) = body.max_hops {
+        if body.action != crate::model::handoff::HandoffAction::Approve {
+            return Err(validation_at(
+                "/max_hops",
+                "mail_handoff_max_hops",
+                "Only an approval sets a chain's hop budget.",
+            ));
+        }
+        validate_handoff_hops("/max_hops", hops)?;
+    }
+    if let Some(note) = &body.note {
+        strict_text("/note", note, MAX_HANDOFF_NOTE, true)?;
+    }
+    Ok(())
+}
+
+fn validate_mail_status(body: &MailStatusChanged) -> Result<()> {
+    match &body.note {
+        Some(note) => strict_text("/note", note, limits::NOTE, false),
+        None => Ok(()),
     }
 }
 
@@ -1025,8 +1882,6 @@ fn validate_project_declared(body: &ProjectDeclared) -> Result<()> {
         )
         .with_hint(format!("Use one of: {}.", PROJECT_GLYPHS.join(", "))));
     }
-    // Agents may archive a project they finished (automation needs it); a
-    // human's archived value still outranks theirs in the fold.
     Ok(())
 }
 
@@ -1040,6 +1895,9 @@ fn validate_plan_feature(body: &PlanFeature, event: &Event) -> Result<()> {
         && body.priority.is_none()
         && body.paused.is_none()
         && body.handoff.is_none()
+        && body.kind.is_none()
+        && body.watch_for.is_none()
+        && body.heartbeat_s.is_none()
     {
         return Err(validation_at(
             "/body",
@@ -1055,6 +1913,21 @@ fn validate_plan_feature(body: &PlanFeature, event: &Event) -> Result<()> {
     }
     if let Some(milestone) = &body.milestone {
         validate_text("/milestone", milestone, 1, limits::FEATURE_MILESTONE, false)?;
+    }
+    if let Some(watch_for) = &body.watch_for {
+        validate_text("/watch_for", watch_for, 1, limits::FEATURE_WATCH_FOR, false)?;
+    }
+    if let Some(heartbeat_s) = body.heartbeat_s
+        && (heartbeat_s == 0 || heartbeat_s > crate::model::ids::MAX_SECONDS)
+    {
+        return Err(validation_at(
+            "/heartbeat_s",
+            "heartbeat_range",
+            format!(
+                "heartbeat_s must be 1..={}.",
+                crate::model::ids::MAX_SECONDS
+            ),
+        ));
     }
     if let Some(depends_on) = &body.depends_on {
         if depends_on.len() > limits::FEATURE_DEPENDS_ON {
@@ -1103,15 +1976,7 @@ fn validate_plan_feature(body: &PlanFeature, event: &Event) -> Result<()> {
 
 fn validate_work_progress(body: &WorkProgress) -> Result<()> {
     match body.status {
-        WorkStatus::Started => {
-            if body.eta.is_none() {
-                return Err(validation_at(
-                    "/eta",
-                    "started_requires_eta",
-                    "work.progress started requires eta.",
-                ));
-            }
-        }
+        WorkStatus::Started => {}
         WorkStatus::Done | WorkStatus::Verified | WorkStatus::Dropped => {
             if body.eta.is_some() {
                 return Err(validation_at(
@@ -1170,6 +2035,241 @@ fn validate_pulse(body: &Pulse) -> Result<()> {
     if let Some(eta) = &body.eta {
         eta.validate("/eta")?;
     }
+    validate_pulse_evidence(&body.evidence)
+}
+
+pub fn normalize_card_input(card: &mut serde_json::Value) -> Result<()> {
+    use serde_json::Value;
+    let Some(object) = card.as_object_mut() else {
+        return Err(validation_at(
+            "/json",
+            "json_input_shape",
+            "The card must be one JSON object (see `agendar schema card`).",
+        ));
+    };
+    let inherited: Vec<(&str, Value)> = ["reversibility", "external"]
+        .into_iter()
+        .filter_map(|key| object.get(key).cloned().map(|value| (key, value)))
+        .collect();
+    if let Some(Value::Array(options)) = object.get_mut("options") {
+        for option in options.iter_mut().filter_map(Value::as_object_mut) {
+            for (key, value) in &inherited {
+                if !option.contains_key(*key) {
+                    option.insert((*key).to_owned(), value.clone());
+                }
+            }
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let absent = |object: &serde_json::Map<String, Value>, key: &str| {
+        object.get(key).is_none_or(Value::is_null)
+    };
+    for key in [
+        "why_now",
+        "question",
+        "reversibility",
+        "reach",
+        "external",
+        "domain",
+        "options",
+        "recommended",
+        "done_when",
+        "on_timeout",
+    ] {
+        if absent(object, key) {
+            missing.push(format!("/{key}"));
+        }
+    }
+    for (list, keys) in [
+        (
+            "options",
+            &["id", "label", "consequence", "reversibility", "external"][..],
+        ),
+        ("done_when", &["id", "text"][..]),
+        ("already_checked", &["text", "claim"][..]),
+    ] {
+        if let Some(Value::Array(items)) = object.get(list) {
+            for (index, item) in items.iter().enumerate() {
+                match item.as_object() {
+                    Some(item) => {
+                        for key in keys {
+                            if absent(item, key) {
+                                missing.push(format!("/{list}/{index}/{key}"));
+                            }
+                        }
+                    }
+                    None => missing.push(format!("/{list}/{index}")),
+                }
+            }
+        }
+    }
+    if let Some(recommended) = object.get("recommended").and_then(Value::as_object) {
+        for key in ["option", "confidence", "because"] {
+            if absent(recommended, key) {
+                missing.push(format!("/recommended/{key}"));
+            }
+        }
+    }
+    match missing.first() {
+        None => Ok(()),
+        Some(first) => Err(validation_at(
+            first.clone(),
+            "card_missing_fields",
+            format!(
+                "The card is missing {} required field{}: {}.",
+                missing.len(),
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", ")
+            ),
+        )
+        .with_hint("See `agendar schema card` for a complete example; options inherit the card's reversibility and external when they omit them.")),
+    }
+}
+
+pub const EVIDENCE_REF_KINDS: [&str; 5] = ["commit", "deploy", "pr", "url", "artifact"];
+
+pub fn check_evidence_ref_kind(field: &str, kind: &str) -> Result<()> {
+    if EVIDENCE_REF_KINDS.contains(&kind) {
+        return Ok(());
+    }
+    Err(validation_at(
+        field,
+        "evidence_ref_kind",
+        format!(
+            "Unknown reference kind `{kind}`: use {}.",
+            EVIDENCE_REF_KINDS.join(", ")
+        ),
+    )
+    .with_hint("A ticket or issue link is a url (url:https://…); anything else goes in a snippet."))
+}
+
+pub fn check_evidence_input(evidence: &[PulseEvidence]) -> Result<()> {
+    for (index, item) in evidence.iter().enumerate() {
+        if let PulseEvidence::Ref { ref_kind, .. } = item {
+            check_evidence_ref_kind(&format!("/evidence/{index}/ref_kind"), ref_kind)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_pulse_evidence(evidence: &[PulseEvidence]) -> Result<()> {
+    if evidence.len() > limits::PULSE_EVIDENCE_ITEMS {
+        return Err(validation_at(
+            "/evidence",
+            "pulse_evidence_count",
+            format!(
+                "A pulse carries at most {} evidence items.",
+                limits::PULSE_EVIDENCE_ITEMS
+            ),
+        ));
+    }
+    for (index, item) in evidence.iter().enumerate() {
+        validate_one_pulse_evidence(&format!("/evidence/{index}"), item)?;
+    }
+    Ok(())
+}
+
+fn validate_one_pulse_evidence(prefix: &str, item: &PulseEvidence) -> Result<()> {
+    let field = |name: &str| format!("{prefix}/{name}");
+    match item {
+        PulseEvidence::Check { label, summary, .. } => {
+            strict_text(&field("label"), label, limits::EVIDENCE_LABEL, false)?;
+            if let Some(summary) = summary {
+                strict_text(&field("summary"), summary, limits::EVIDENCE_SUMMARY, false)?;
+            }
+        }
+        PulseEvidence::Ref {
+            ref_kind,
+            value,
+            label,
+        } => {
+            let known = matches!(
+                ref_kind.as_str(),
+                "commit" | "deploy" | "pr" | "url" | "artifact"
+            );
+            let word = (1..=limits::EVIDENCE_REF_KIND).contains(&ref_kind.len())
+                && ref_kind.bytes().all(|byte| byte.is_ascii_lowercase());
+            if !known && !word {
+                return Err(validation_at(
+                    field("ref_kind"),
+                    "pulse_evidence_ref_kind",
+                    "ref_kind is commit, deploy, pr, url, artifact or another lowercase word of at most 24 letters.",
+                ));
+            }
+            strict_text(&field("value"), value, limits::EVIDENCE_REF_VALUE, false)?;
+            if let Some(label) = label {
+                strict_text(&field("label"), label, limits::EVIDENCE_LABEL, false)?;
+            }
+        }
+        PulseEvidence::Snippet { title, text } => {
+            if let Some(title) = title {
+                strict_text(
+                    &field("title"),
+                    title,
+                    limits::EVIDENCE_SNIPPET_TITLE,
+                    false,
+                )?;
+            }
+            if text.contains('\t') {
+                return Err(validation_at(
+                    field("text"),
+                    "control_character",
+                    format!("{} must not contain tabs.", field("text")),
+                ));
+            }
+            strict_text(&field("text"), text, limits::EVIDENCE_SNIPPET_TEXT, true)?;
+            if text.trim().lines().count() > limits::EVIDENCE_SNIPPET_LINES {
+                return Err(validation_at(
+                    field("text"),
+                    "pulse_evidence_lines",
+                    format!(
+                        "A snippet is at most {} lines.",
+                        limits::EVIDENCE_SNIPPET_LINES
+                    ),
+                ));
+            }
+        }
+        PulseEvidence::Image { blob, alt } => {
+            validate_demo_blob(&field("blob"), blob, &IMAGE_EXTS, "pulse image")?;
+            strict_text(&field("alt"), alt, limits::EVIDENCE_IMAGE_ALT, false)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn strict_text(field: &str, value: &str, max: usize, multiline: bool) -> Result<()> {
+    validate_text(field, value, 1, usize::MAX, multiline)?;
+    let count = value.trim().chars().count();
+    if count > max {
+        return Err(validation_at(
+            field,
+            "length",
+            format!("{field} is {count} characters; keep it to {max}."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_plan_closed(body: &PlanClosed, event: &Event) -> Result<()> {
+    if let Some(note) = &body.note {
+        validate_note(note)?;
+    }
+    if let Some(by) = &body.superseded_by {
+        if body.reason != crate::model::event::CloseReason::Superseded {
+            return Err(validation_at(
+                "/superseded_by",
+                "superseded_by_needs_superseded",
+                "superseded_by applies only to reason superseded.",
+            ));
+        }
+        if event.refs.node.as_ref() == Some(by) {
+            return Err(validation_at(
+                "/superseded_by",
+                "supersedes_itself",
+                "A step cannot be superseded by itself.",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1189,9 +2289,13 @@ fn validate_decision_choice(body: &DecisionChoice, is_auto: bool) -> Result<()> 
     validate_policy_evaluation(&body.policy, "/policy")
 }
 
+pub fn validate_report_text(title: &str, summary: &str) -> Result<()> {
+    validate_text("/title", title, 1, limits::REPORT_TITLE, false)?;
+    validate_text("/summary", summary, 1, limits::REPORT_SUMMARY, true)
+}
+
 fn validate_report_published(body: &ReportPublished) -> Result<()> {
-    validate_text("/title", &body.title, 1, limits::REPORT_TITLE, false)?;
-    validate_text("/summary", &body.summary, 1, limits::REPORT_SUMMARY, true)?;
+    validate_report_text(&body.title, &body.summary)?;
     if !matches!(body.report.ext, BlobExt::Html | BlobExt::Md | BlobExt::Txt) {
         return Err(validation_at(
             "/report",
@@ -1199,6 +2303,7 @@ fn validate_report_published(body: &ReportPublished) -> Result<()> {
             "A report is an html, md or txt document.",
         ));
     }
+    validate_report_assets("/assets", &body.assets)?;
     Ok(())
 }
 
@@ -1282,8 +2387,6 @@ fn validate_decision_ack(body: &DecisionAck) -> Result<()> {
 
 fn validate_delivery(body: &Delivery, event: &Event) -> Result<()> {
     validate_text("/name", &body.name, 1, 80, false)?;
-    // Criteria are a receipt's done_when; without a receipt the disclosure
-    // carries the claims.
     if event.refs.receipt.is_none() && !body.criteria.is_empty() {
         return Err(validation_at(
             "/criteria",
@@ -1320,8 +2423,6 @@ fn validate_delivery(body: &Delivery, event: &Event) -> Result<()> {
     validate_replies(&body.replies, event)
 }
 
-/// Replies answer the send-back of the delivery this one supersedes: one per
-/// target (the reason, or comment n counted from 1).
 fn validate_replies(replies: &[Reply], event: &Event) -> Result<()> {
     if replies.is_empty() {
         return Ok(());
@@ -1395,9 +2496,6 @@ fn validate_evidence_observed(body: &EvidenceObserved, event: &Event) -> Result<
         ));
     }
     match &body.method {
-        // The checked artifact digest is independent of the check-output digest:
-        // Only requires `digest == output.sha256`. SHA-256
-        // syntax is already enforced by the `Sha256` wire type.
         ObservationMethod::BlobDigest { .. } => {}
         ObservationMethod::Command { check_id, .. } => {
             validate_text("/method/check_id", check_id, 1, usize::MAX, false)?;
@@ -1455,13 +2553,9 @@ fn validate_review_result(body: &ReviewResult) -> Result<()> {
     Ok(())
 }
 
-/// Most anchored comments one review may carry.
 pub const MAX_REVIEW_COMMENTS: usize = 20;
-/// Longest quoted line, in characters, including the trailing ellipsis.
 pub const MAX_REVIEW_QUOTE: usize = 200;
 
-/// One anchored review comment, on its own: the host checks it against the
-/// delivery's demos before writing.
 pub fn validate_review_comment(comment: &ReviewComment, field: &str) -> Result<()> {
     validate_text(&format!("{field}/text"), &comment.text, 1, 300, false)?;
     let anchor = format!("{field}/anchor");
@@ -1512,7 +2606,6 @@ fn validate_anchor_line(anchor: &str, line: u32) -> Result<()> {
     Ok(())
 }
 
-/// A quote may be blank (an empty line) but stays one short line.
 fn validate_quote(anchor: &str, quote: &str) -> Result<()> {
     let field = format!("{anchor}/quote");
     if quote.chars().count() > MAX_REVIEW_QUOTE {
@@ -1543,13 +2636,239 @@ fn validate_session_continued(body: &SessionContinued) -> Result<()> {
     Ok(())
 }
 
-/// The note limit shared by `work.progress` and `plan.dropped`.
+pub fn validate_session_linked(body: &SessionLinked) -> Result<()> {
+    if body.parent.is_none() && body.model.is_none() && body.effort.is_none() {
+        return Err(validation_at(
+            "/",
+            "session_link_empty",
+            "session.linked states at least one of parent, model or effort.",
+        ));
+    }
+    if body.parent.as_ref() == Some(&body.agent.session) {
+        return Err(validation_at(
+            "/parent",
+            "session_parent_itself",
+            "A session cannot be its own parent.",
+        ));
+    }
+    if let Some(model) = &body.model
+        && !crate::model::usage::is_usage_model(model)
+    {
+        return Err(validation_at(
+            "/model",
+            "session_model",
+            "/model is 1 to 64 letters, digits, `.`, `_`, `:` or `-`.",
+        ));
+    }
+    if let Some(effort) = &body.effort
+        && !crate::model::is_effort_label(effort)
+    {
+        return Err(validation_at(
+            "/effort",
+            "session_effort",
+            format!(
+                "/effort is 1 to {} lowercase letters, digits, `-` or `_`.",
+                crate::model::MAX_EFFORT_CHARS
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_session_observed(body: &SessionObserved) -> Result<()> {
+    let key = &body.observer_key;
+    if key.is_empty()
+        || key.len() > MAX_OBSERVED_LABEL_CHARS
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(validation_at(
+            "/observer_key",
+            "observer_key",
+            format!(
+                "/observer_key is 1 to {MAX_OBSERVED_LABEL_CHARS} letters, digits, `-`, `_`, `.` or `:`."
+            ),
+        ));
+    }
+    if let Some(worktree) = &body.worktree {
+        validate_observed_label("/worktree", worktree)?;
+        if worktree.starts_with(['/', '\\']) || worktree.contains("..") || worktree.contains(':') {
+            return Err(validation_at(
+                "/worktree",
+                "worktree_path",
+                "/worktree is a branch or folder name, never a path.",
+            ));
+        }
+    }
+    if let Some(context) = &body.context {
+        validate_observed_label("/context", context)?;
+    }
+    Ok(())
+}
+
+fn validate_usage_reported(body: &crate::model::usage::UsageReported) -> Result<()> {
+    use crate::model::usage::MAX_USAGE_ROWS;
+    validate_usage_header(body.parser, &body.partial, body.buckets.len())?;
+    for (index, bucket) in body.buckets.iter().enumerate() {
+        validate_usage_bucket(index, bucket.start, bucket.rows.len(), MAX_USAGE_ROWS)?;
+        for (row_index, row) in bucket.rows.iter().enumerate() {
+            validate_usage_row(&format!("/buckets/{index}/rows/{row_index}"), row)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_usage_by_session(body: &crate::model::usage::UsageBySession) -> Result<()> {
+    use crate::model::usage::MAX_SESSION_ROWS;
+    validate_usage_header(body.parser, &body.partial, body.buckets.len())?;
+    for (index, bucket) in body.buckets.iter().enumerate() {
+        validate_usage_bucket(index, bucket.start, bucket.rows.len(), MAX_SESSION_ROWS)?;
+        let mut seen = BTreeSet::new();
+        for (row_index, row) in bucket.rows.iter().enumerate() {
+            let at = format!("/buckets/{index}/rows/{row_index}");
+            validate_usage_row(&at, &row.usage())?;
+            if !seen.insert((&row.session, &row.harness, &row.model)) {
+                return Err(validation_at(
+                    &at,
+                    "usage_duplicate_row",
+                    "A bucket names each (session, harness, model) once.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_usage_header(parser: u32, partial: &[String], buckets: usize) -> Result<()> {
+    use crate::model::usage::{MAX_USAGE_BUCKETS, MAX_USAGE_PARTIAL, is_usage_reason};
+    if parser == 0 {
+        return Err(validation_at(
+            "/parser",
+            "usage_parser",
+            "/parser is at least 1.",
+        ));
+    }
+    if partial.len() > MAX_USAGE_PARTIAL {
+        return Err(validation_at(
+            "/partial",
+            "usage_partial",
+            format!("/partial names at most {MAX_USAGE_PARTIAL} reasons."),
+        ));
+    }
+    for (at, reason) in partial.iter().enumerate() {
+        if !is_usage_reason(reason) {
+            return Err(validation_at(
+                format!("/partial/{at}"),
+                "usage_partial",
+                "A partial reason is 1 to 64 of `a-z`, `0-9`, `_`, `:` or `-`.",
+            ));
+        }
+    }
+    if buckets == 0 || buckets > MAX_USAGE_BUCKETS {
+        return Err(validation_at(
+            "/buckets",
+            "usage_buckets",
+            format!("/buckets holds 1 to {MAX_USAGE_BUCKETS} hours."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_usage_bucket(
+    index: usize,
+    start: crate::model::ids::UtcTime,
+    rows: usize,
+    max_rows: usize,
+) -> Result<()> {
+    use crate::model::usage::USAGE_HOUR_MS;
+    if start.millis().rem_euclid(USAGE_HOUR_MS) != 0 {
+        return Err(validation_at(
+            format!("/buckets/{index}/start"),
+            "usage_bucket_start",
+            "A bucket starts on a whole UTC hour.",
+        ));
+    }
+    if rows == 0 || rows > max_rows {
+        return Err(validation_at(
+            format!("/buckets/{index}/rows"),
+            "usage_rows",
+            format!("A bucket holds 1 to {max_rows} rows."),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_usage_row(at: &str, row: &crate::model::usage::UsageBucketRow) -> Result<()> {
+    use crate::model::usage::{MAX_USAGE_COUNT, is_usage_harness, is_usage_model};
+    if !is_usage_harness(&row.harness) {
+        return Err(validation_at(
+            format!("{at}/harness"),
+            "usage_harness",
+            "A harness is 1 to 32 of `a-z`, `0-9`, `_` or `-`.",
+        ));
+    }
+    if !is_usage_model(&row.model) {
+        return Err(validation_at(
+            format!("{at}/model"),
+            "usage_model",
+            "A model is 1 to 64 of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` or `-`.",
+        ));
+    }
+    let counts = [
+        row.requests,
+        row.input,
+        row.cache_write,
+        row.cache_read,
+        row.output,
+        row.reasoning.unwrap_or(0),
+    ];
+    if counts.iter().any(|count| *count > MAX_USAGE_COUNT) {
+        return Err(validation_at(
+            at,
+            "usage_count",
+            "A usage count is at most 2^44.",
+        ));
+    }
+    if row.reasoning.unwrap_or(0) > row.output {
+        return Err(validation_at(
+            format!("{at}/reasoning"),
+            "usage_reasoning",
+            "/reasoning is part of /output and never larger.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_observed_label(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(validation_at(
+            field,
+            "blank_string",
+            format!("{field} must not be blank or padded."),
+        ));
+    }
+    if value.chars().count() > MAX_OBSERVED_LABEL_CHARS {
+        return Err(validation_at(
+            field,
+            "length",
+            format!("{field} is at most {MAX_OBSERVED_LABEL_CHARS} characters."),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(validation_at(
+            field,
+            "control_character",
+            format!("{field} must not contain control characters."),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_note(note: &str) -> Result<()> {
     validate_text("/note", note, 1, limits::NOTE, false)
 }
 
-/// A snooze names one row by its id and ends at most seven days after the
-/// event's own time. An `until` at or before `ts` is valid: it ends the snooze.
 fn validate_need_snoozed(body: &NeedSnoozed, event: &Event) -> Result<()> {
     let need = &body.need;
     if need.is_empty() || need != need.trim() {
@@ -1818,14 +3137,12 @@ fn validate_card(card: &DecisionCard) -> Result<()> {
             )));
         }
         if let Some(image) = &option.image {
-            image.validate(&format!("{field}/image"))?;
-            if !IMAGE_EXTS.contains(&image.ext) {
-                return Err(validation_at(
-                    format!("{field}/image/ext"),
-                    "option_image_ext",
-                    "An option image must be png, jpg or webp.",
-                ));
-            }
+            validate_demo_blob(
+                &format!("{field}/image"),
+                image,
+                &IMAGE_EXTS,
+                "option image",
+            )?;
         }
     }
     if !option_ids.contains(card.recommended.option.as_str()) {
@@ -1877,13 +3194,10 @@ fn validate_card(card: &DecisionCard) -> Result<()> {
         report.validate("/card/report")?;
         not_svg(report, "/card/report")?;
     }
+    validate_card_media("/card/media", &card.media)?;
     Ok(())
 }
 
-/// Validate a caller-supplied decision card against the wire limits before any
-/// mutation is admitted. This is the same structural validation the decoder
-/// applies, exposed so the service can reject an over-limit card without
-/// writing an event.
 pub fn validate_card_input(card: &DecisionCard) -> Result<()> {
     validate_card(card)
 }
@@ -2044,8 +3358,8 @@ fn validate_fact(field: &str, fact: &crate::model::cards::Fact) -> Result<()> {
     Ok(())
 }
 
-const IMAGE_EXTS: [BlobExt; 3] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp];
-/// SVG is a project icon only: every other blob path refuses it.
+const IMAGE_EXTS: [BlobExt; 4] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp, BlobExt::Gif];
+const POSTER_EXTS: [BlobExt; 3] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp];
 fn not_svg(blob: &BlobRef, field: &str) -> Result<()> {
     if blob.ext == BlobExt::Svg {
         return Err(validation_at(
@@ -2057,10 +3371,164 @@ fn not_svg(blob: &BlobRef, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// A project icon may also be SVG; no other media path accepts it.
 pub const ICON_EXTS: [BlobExt; 4] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp, BlobExt::Svg];
 const TEXT_EXTS: [BlobExt; 3] = [BlobExt::Txt, BlobExt::Md, BlobExt::Html];
 const VIDEO_EXTS: [BlobExt; 2] = [BlobExt::Mp4, BlobExt::Webm];
+const MP4_EXTS: [BlobExt; 1] = [BlobExt::Mp4];
+
+fn validate_gif_size(field: &str, blob: &BlobRef) -> Result<()> {
+    if blob.ext == BlobExt::Gif && blob.bytes > crate::model::MAX_GIF_BYTES {
+        return Err(validation_at(
+            format!("{field}/bytes"),
+            "gif_size",
+            format!(
+                "An animated GIF must be at most {} bytes (10 MiB); got {}.",
+                crate::model::MAX_GIF_BYTES,
+                blob.bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mp4_blob(field: &str, blob: &BlobRef, what: &str) -> Result<()> {
+    validate_demo_blob(field, blob, &MP4_EXTS, what)?;
+    if blob.bytes > crate::model::MAX_VIDEO_BYTES {
+        return Err(validation_at(
+            format!("{field}/bytes"),
+            "video_size",
+            format!(
+                "A {what} must be at most {} bytes (25 MiB); got {}.",
+                crate::model::MAX_VIDEO_BYTES,
+                blob.bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_media_blob(field: &str, blob: &BlobRef, what: &str) -> Result<()> {
+    if blob.ext == BlobExt::Mp4 {
+        validate_mp4_blob(field, blob, what)
+    } else {
+        validate_demo_blob(field, blob, &IMAGE_EXTS, what)
+    }
+}
+
+fn validate_report_asset_name(field: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > crate::model::MAX_REPORT_ASSET_NAME
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || !ch.is_ascii())
+    {
+        return Err(validation_at(
+            field,
+            "report_asset_name",
+            format!(
+                "{field} must be 1..={} ASCII filename characters with no spaces or path separators.",
+                crate::model::MAX_REPORT_ASSET_NAME
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_report_assets(field: &str, assets: &[crate::model::ReportAsset]) -> Result<()> {
+    if assets.len() > crate::model::MAX_REPORT_ASSETS {
+        return Err(validation_at(
+            field,
+            "report_asset_count",
+            format!(
+                "A report carries at most {} media assets.",
+                crate::model::MAX_REPORT_ASSETS
+            ),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, asset) in assets.iter().enumerate() {
+        let item_field = format!("{field}/{index}");
+        validate_report_asset_name(&format!("{item_field}/name"), &asset.name)?;
+        if !names.insert(asset.name.as_str()) {
+            return Err(validation_at(
+                format!("{item_field}/name"),
+                "report_asset_duplicate",
+                format!("Report asset `{}` appears twice.", asset.name),
+            ));
+        }
+        validate_media_blob(&format!("{item_field}/blob"), &asset.blob, "report asset")?;
+        if let Some(poster) = &asset.poster {
+            if asset.blob.ext != BlobExt::Mp4 {
+                return Err(validation_at(
+                    format!("{item_field}/poster"),
+                    "poster_requires_video",
+                    "Only an mp4 video asset may carry a poster image.",
+                ));
+            }
+            validate_demo_blob(
+                &format!("{item_field}/poster"),
+                poster,
+                &POSTER_EXTS,
+                "report video poster",
+            )?;
+        }
+        if let Some(caption) = &asset.caption {
+            strict_text(
+                &format!("{item_field}/caption"),
+                caption,
+                MAX_MAIL_CAPTION,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_card_media(field: &str, media: &[crate::model::CardMedia]) -> Result<()> {
+    if media.len() > crate::model::MAX_CARD_MEDIA {
+        return Err(validation_at(
+            field,
+            "card_media_count",
+            format!(
+                "A decision card carries at most {} media items.",
+                crate::model::MAX_CARD_MEDIA
+            ),
+        ));
+    }
+    for (index, item) in media.iter().enumerate() {
+        let item_field = format!("{field}/{index}");
+        validate_media_blob(&format!("{item_field}/blob"), &item.blob, "card media")?;
+        if let Some(poster) = &item.poster {
+            if item.blob.ext != BlobExt::Mp4 {
+                return Err(validation_at(
+                    format!("{item_field}/poster"),
+                    "poster_requires_video",
+                    "Only an mp4 video item may carry a poster image.",
+                ));
+            }
+            validate_demo_blob(
+                &format!("{item_field}/poster"),
+                poster,
+                &POSTER_EXTS,
+                "card video poster",
+            )?;
+        }
+        if let Some(caption) = &item.caption {
+            strict_text(
+                &format!("{item_field}/caption"),
+                caption,
+                MAX_MAIL_CAPTION,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn validate_demo_blob(field: &str, blob: &BlobRef, allowed: &[BlobExt], what: &str) -> Result<()> {
     blob.validate(field)?;
@@ -2076,6 +3544,7 @@ fn validate_demo_blob(field: &str, blob: &BlobRef, allowed: &[BlobExt], what: &s
             ),
         ));
     }
+    validate_gif_size(field, blob)?;
     Ok(())
 }
 
@@ -2148,9 +3617,7 @@ fn validate_demo(field: &str, demo: &Demo) -> Result<()> {
     Ok(())
 }
 
-/// Most hunks one diff demo may show; it is the core, not the whole change.
 pub const DIFF_SHOWN_MAX: usize = 12;
-/// Most files listed as not shown.
 pub const DIFF_OMITTED_MAX: usize = 200;
 
 fn validate_diff_demo(field: &str, body: &crate::model::cards::DiffDemo) -> Result<()> {
@@ -2211,7 +3678,6 @@ fn validate_diff_demo(field: &str, body: &crate::model::cards::DiffDemo) -> Resu
 }
 
 fn validate_preview_url(field: &str, value: &str) -> Result<()> {
-    // A URL limit is technical, not prose: no grace.
     if value.trim().chars().count() > 2048 {
         return Err(validation_at(
             field,
@@ -2368,6 +3834,56 @@ fn body_references(payload: &EventPayload) -> Vec<(String, EventId)> {
                 references.push(("/policy/policy_event".to_owned(), policy_event.clone()));
             }
         }
+        EventPayload::MailPosted(body) => {
+            if let Some(thread) = &body.thread_id {
+                references.push(("/thread_id".to_owned(), thread.clone()));
+            }
+        }
+        EventPayload::MailEdited(MailEdited {
+            thread_id,
+            message_id,
+            ..
+        })
+        | EventPayload::MailReacted(MailReacted {
+            thread_id,
+            message_id,
+            ..
+        }) => {
+            references.push(("/thread_id".to_owned(), thread_id.clone()));
+            references.push(("/message_id".to_owned(), message_id.clone()));
+        }
+        EventPayload::MailStatusChanged(body) => {
+            references.push(("/thread_id".to_owned(), body.thread_id.clone()));
+        }
+        EventPayload::MailRead(body) => {
+            references.push(("/thread_id".to_owned(), body.thread_id.clone()));
+            references.push(("/read_up_to".to_owned(), body.read_up_to.clone()));
+        }
+        EventPayload::MailArchived(MailArchived { thread_id, .. })
+        | EventPayload::MailDeleted(MailDeleted { thread_id }) => {
+            references.push(("/thread_id".to_owned(), thread_id.clone()));
+        }
+        EventPayload::MailTagged(body) => {
+            for (index, assignment) in body.assignments.iter().enumerate() {
+                references.push((
+                    format!("/assignments/{index}/thread_id"),
+                    assignment.thread_id.clone(),
+                ));
+            }
+        }
+        EventPayload::WakeRequested(body) => {
+            if let Some(thread) = body.trigger.thread() {
+                references.push(("/trigger/thread_id".to_owned(), thread.clone()));
+            }
+        }
+        EventPayload::WakeLifecycle(body) => match &body.request_id {
+            Some(request) => references.push(("/request_id".to_owned(), request.clone())),
+            None => {
+                if let Some(thread) = body.trigger.thread() {
+                    references.push(("/trigger/thread_id".to_owned(), thread.clone()));
+                }
+            }
+        },
         EventPayload::WorkProgress(body) => {
             for (index, result) in body.evidence.iter().enumerate() {
                 if let Some(observation) = &result.observation {
@@ -2382,10 +3898,6 @@ fn body_references(payload: &EventPayload) -> Vec<(String, EventId)> {
     }
     references
 }
-
-// ---------------------------------------------------------------------------
-// Strict JSON value decoding: rejects duplicate keys, null and floats.
-// ---------------------------------------------------------------------------
 
 struct StrictValue(Value);
 

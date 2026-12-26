@@ -1,7 +1,3 @@
-//! Shared wire fixtures for integration tests.
-//!
-//! Each integration test binary compiles this module independently and uses a
-//! different subset, so unused helpers here are expected rather than dead code.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -350,6 +346,18 @@ pub fn valid_event(kind: &str) -> Value {
             json!({"node": "x"}),
             OPERATOR,
         ),
+        "plan.closed" => event(
+            wire_kind,
+            json!({"reason": "superseded", "superseded_by": "y", "note": "Merged into y."}),
+            json!({"node": "x"}),
+            OPERATOR,
+        ),
+        "plan.reopened" => event(
+            wire_kind,
+            json!({"note": "Back on the plan."}),
+            json!({"node": "x"}),
+            OPERATOR,
+        ),
         "need.snoozed" => event(
             wire_kind,
             json!({"need": format!("decide:{REF_ID}"), "revision": DIGEST,
@@ -369,6 +377,13 @@ pub fn valid_event(kind: &str) -> Value {
             json!({}),
             STEWARD,
         ),
+        "session.observed" => event(
+            wire_kind,
+            json!({"observer_key": "0123456789abcdef", "harness": "agy", "state": "working",
+                   "session": SESSION, "worktree": "feat/x", "context": "t1b1"}),
+            json!({}),
+            STEWARD,
+        ),
         "delivered.answer" => event(
             wire_kind,
             delivered_body(),
@@ -385,7 +400,6 @@ pub fn valid_event(kind: &str) -> Value {
     }
 }
 
-/// One approved seed package under `tests/oracle/seeds/<name>`.
 pub struct Seed {
     pub name: String,
     pub dir: PathBuf,
@@ -401,7 +415,6 @@ pub fn seed_dir(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// SHA-256 of one file's bytes, using the same typed digest as the protocol.
 pub fn file_digest(path: &Path) -> String {
     let bytes = std::fs::read(path).expect("seed file must be readable");
     agendar_core::model::Sha256::from_bytes(&bytes)
@@ -465,7 +478,6 @@ impl Seed {
     }
 }
 
-/// One implementation fixture under `crates/agendar-core/tests/fixtures/<name>`.
 pub struct Fixture {
     pub name: String,
     pub dir: PathBuf,
@@ -532,7 +544,6 @@ pub fn load_fixture(name: &str) -> Fixture {
     }
 }
 
-/// Append one encoded event line to its Vault writer file.
 pub fn append_event_to_vault(
     vault: &agendar_core::vault::Vault,
     event: &Event,
@@ -548,7 +559,6 @@ pub fn append_event_to_vault(
     )
 }
 
-/// Append arbitrary bytes to one writer file, creating its directories.
 pub fn append_raw_line(
     vault: &agendar_core::vault::Vault,
     project: &agendar_core::model::ProjectSlug,

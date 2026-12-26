@@ -17,10 +17,7 @@ full 128 "$icons/128x128.png"
 full 256 "$icons/128x128@2x.png"
 full 512 "$icons/icon.png"
 
-# Tray: macOS template glyphs (black + alpha, 28x18 pt @2x) and colour tiles elsewhere.
-rsvg-convert -w 44 -h 36 "$src/tray-idle.svg" -o "$icons/tray-idle.png"
-rsvg-convert -w 44 -h 36 "$src/tray-needs.svg" -o "$icons/tray-needs.png"
-rsvg-convert -w 44 -h 36 "$src/tray-empty.svg" -o "$icons/tray-empty.png"
+# Tray: colour tiles for Windows and Linux (macOS draws its glyph in src/tray/draw.rs).
 rsvg-convert -w 32 -h 32 "$src/tray-idle-color.svg" -o "$icons/tray-idle-color.png"
 rsvg-convert -w 32 -h 32 "$src/tray-needs-color.svg" -o "$icons/tray-needs-color.png"
 rsvg-convert -w 32 -h 32 "$src/tray-empty-color.svg" -o "$icons/tray-empty-color.png"

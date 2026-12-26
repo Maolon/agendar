@@ -26,6 +26,8 @@ bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
 agendar-core = { path = "../agendar-core" }
+agendar-peer = { path = "../agendar-peer" }
+resvg.workspace = true
 serde_json.workspace = true
 uniffi = { version = "=0.32.2", default-features = false }
 
@@ -33,5 +35,6 @@ uniffi = { version = "=0.32.2", default-features = false }
 uniffi = { version = "=0.32.2", default-features = false, features = ["build"] }
 
 [dev-dependencies]
+resvg.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

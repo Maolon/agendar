@@ -1,13 +1,3 @@
-/**
- * Development-only fixture state for the browser preview transport.
- *
- * This module is reachable only through the `import.meta.env.DEV` +
- * `VITE_AGENDAR_FIXTURES` guard in `src/api/client.ts`. `vite build` strips the
- * import, and a test asserts that a production bundle contains none of these
- * strings. The UI shows a "Fixture data" banner while this transport is active,
- * so it can never be mistaken for real Vault state.
- */
-
 import type {
   BlobRef,
   DecisionCard,
@@ -18,6 +8,7 @@ import type {
   Graph,
   GraphEdge,
   GraphNode,
+  MailThreadState,
   NeedsYouItem,
   PolicySet,
   ProjectState,
@@ -25,26 +16,21 @@ import type {
   Snapshot,
 } from "../api/types";
 import { RECEIPT_FREE_DIFF } from "./diffExcerpt";
+import { settle } from "./fixtureMail";
 
 const EVALUATED_AT = "2026-02-10T15:00:00.000Z";
 const ASK_SINCE = "2026-02-10T14:22:00.000Z";
 const DEFAULT_AT = "2026-02-10T18:22:00.000Z";
 const LAST_LOOKED = "2026-02-10T12:00:00.000Z";
 
-/** Deterministic 64-char lowercase sha256-shaped token (fixtures only). */
 export function sha(n: number): string {
   return n.toString(16).padStart(2, "0").repeat(32);
 }
 
-/** Deterministic 26-char uppercase ULID-shaped token (fixtures only). */
 export function ulid(n: number): string {
   return `01J${String(n).padStart(23, "0")}`;
 }
 
-/**
- * A ULID-shaped token whose time part encodes `iso`, so the home page can tell
- * when a fixture delivery was accepted (fixtures only).
- */
 export function ulidAt(iso: string, n: number): string {
   const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   let time = Date.parse(iso);
@@ -56,7 +42,6 @@ export function ulidAt(iso: string, n: number): string {
   return `${head}${String(n).padStart(16, "0")}`;
 }
 
-/** Accepted since the last look: the home page's "Done since you looked". */
 const ACCEPTED_RELATIONS = ulidAt("2026-02-10T14:30:00.000Z", 1);
 const ACCEPTED_OBJECTS = ulidAt("2026-02-10T13:10:00.000Z", 2);
 
@@ -130,7 +115,6 @@ export function feature(partial: Partial<FeatureState> & Pick<FeatureState, "nod
   };
 }
 
-/** The design note the IPC question links; the project lists it under Reports. */
 const IPC_REPORT_BLOB: BlobRef = {
   host: "h-01h0000000000000000000000",
   sha256: sha(0x79),
@@ -308,16 +292,9 @@ const RESCUE_NEED: NeedsYouItem = {
 const SESSION = ulid(201);
 const SECOND_SESSION = ulid(204);
 const THIRD_SESSION = ulid(205);
-/** The agent that stopped mid-way on Meridian while another keeps working. */
 const MERIDIAN_LOST_SESSION = ulid(207);
-/** Session a fixture-simulated start attaches to (see fixtureTransport). */
 export const FIXTURE_STARTED_SESSION = ulid(206);
 
-/**
- * Development-only graph projection for one fixture project: features plus a
- * node for each pending decision and review,
- * Production never reaches this module.
- */
 export function buildFixtureGraph(project: ProjectState): Graph {
   const nodes: GraphNode[] = [];
   const edges: GraphEdge[] = [];
@@ -379,7 +356,6 @@ export function buildFixtureGraph(project: ProjectState): Graph {
   return { nodes, edges };
 }
 
-/** Feature counts derived from the same map the views render. */
 function counts(features: Record<string, FeatureState>): ProjectState["summary"]["feature_counts"] {
   const totals: ProjectState["summary"]["feature_counts"] = {};
   for (const feature of Object.values(features)) {
@@ -388,7 +364,6 @@ function counts(features: Record<string, FeatureState>): ProjectState["summary"]
   return totals;
 }
 
-/** A compact twelve-project fixture entry for projects without a long story. */
 export function simpleProject(input: {
   slug: string;
   title: string;
@@ -455,8 +430,6 @@ export function simpleProject(input: {
   };
 }
 
-// --- Delivery review fixtures ----------------------------------------------
-
 const ALIAS_ASK = ulid(104);
 const ALIAS_RECEIPT = ulid(401);
 const ALIAS_DELIVERY = ulid(402);
@@ -515,7 +488,6 @@ const ALIAS_DELIVERY_VALUE: DeliveryState = {
       kind: "cli_transcript",
       body: {
         blob: TRANSCRIPT_BLOB,
-        // Proposed check: approved and run from the view only.
         check: {
           criterion: "speed",
           argv: [
@@ -648,13 +620,8 @@ const ALIAS_DECISION: DecisionState = {
   revision: sha(0x34),
 };
 
-// --- Receipt-free delivery with a core diff --------------------------------
-// Finished work no decision asked for: no receipt, no criteria, one diff demo
-// cut from a real commit of this repository.
-
 const DIFF_DELIVERY = ulid(421);
 
-/** The diff excerpt blob; `fixtureTransport` serves its text. */
 export const DIFF_BLOB: BlobRef = {
   host: "h-01h0000000000000000000000",
   sha256: sha(0x8d),
@@ -662,7 +629,6 @@ export const DIFF_BLOB: BlobRef = {
   bytes: 2593,
 };
 
-/** `cargo test` output for the receipt-free delivery; `fixtureTransport` serves it. */
 const RECEIPT_FREE_TRANSCRIPT: BlobRef = {
   host: "h-01h0000000000000000000000",
   sha256: sha(0x8e),
@@ -670,11 +636,8 @@ const RECEIPT_FREE_TRANSCRIPT: BlobRef = {
   bytes: 412,
 };
 
-// The version sent back before it: same diff and screenshot, an older
-// transcript. The current one supersedes it and replies to the send-back.
 const DIFF_PREVIOUS = ulid(418);
 
-/** The earlier, failing transcript; `fixtureTransport` serves it. */
 export const RECEIPT_FREE_OLD_TRANSCRIPT: BlobRef = {
   host: "h-01h0000000000000000000000",
   sha256: sha(0x8f),
@@ -742,7 +705,6 @@ const DIFF_DELIVERY_VALUE: DeliveryState = {
   node: "core/receipt-free",
   attempt: ulid(321),
   name: "receipt-free delivery",
-  // All three commentable demo kinds on one review page.
   demos: [
     { kind: "diff", body: { blob: DIFF_BLOB, ...RECEIPT_FREE_DIFF } },
     { kind: "cli_transcript", body: { blob: RECEIPT_FREE_TRANSCRIPT } },
@@ -766,9 +728,6 @@ const DIFF_DELIVERY_VALUE: DeliveryState = {
   revision: sha(0x92),
 };
 
-// Earlier, already reviewed deliveries on the same project, so the Activity
-// cards show their newest-first limit and "Show all". Ids are ULIDs older than
-// the pending diff delivery; demos mix screenshot, diff and transcript.
 const REVIEWED_NAMES: [string, DeliveryState["review"], Demo["kind"][]][] = [
   ["ask command", "accepted", ["cli_transcript"]],
   ["answer from the menu bar", "accepted", ["screenshot"]],
@@ -834,10 +793,6 @@ const DIFF_NEED: NeedsYouItem = {
   revision: sha(0x45),
 };
 
-// --- Assumption fixture ----------------------------------------------------
-// One live, unconfirmed assumption on screen-clips: the agent kept WebM and two
-// features are built on that choice, so the assumptions view can be demoed.
-
 const ASSUME_ASK = ulid(120);
 const ASSUME_RECEIPT = ulid(121);
 
@@ -899,7 +854,6 @@ const ASSUME_RECEIPT_VALUE: Receipt = {
   created_at: "2026-02-10T11:00:00.000Z",
 };
 
-/** A long project: most steps finished, so the overview folds older ones. */
 const LEDGER_FEATURES: Record<string, FeatureState> = Object.fromEntries(
   Array.from({ length: 96 }, (_, i) => {
     const node = `log/step-${String(i + 1).padStart(2, "0")}`;
@@ -914,7 +868,6 @@ const LEDGER_FEATURES: Record<string, FeatureState> = Object.fromEntries(
         liveness: progress === "doing" ? "live" : "quiet",
         depends_on: i % 8 ? [`log/step-${String(i).padStart(2, "0")}`] : [],
         ...(i < 89 ? { attempt: ulid(3000 + i) } : {}),
-        // The last three were declared by an agent and never touched since.
         ...(i >= 93 ? { untouched: true } : {}),
       }),
     ];
@@ -1015,7 +968,6 @@ const PROJECTS: Record<string, ProjectState> = {
         node: "core/receipt-free",
         title: "Deliver without a receipt",
         slice: "Slice 1 · Delivery",
-        // Delivered and waiting for the owner's review: in review, not late.
         progress: "doing",
         phase: "in_review",
         liveness: "quiet",
@@ -1233,6 +1185,24 @@ const PROJECTS: Record<string, ProjectState> = {
     sessions: {},
     needs_you: [RESCUE_NEED],
     field_revisions: {},
+    wake: {
+      hosts: [
+        {
+          host: "h-01h0000000000000000000000",
+          primary: true,
+          updated_at: "2026-02-10T14:58:00.000Z",
+          profiles: [{ id: "claude", label: "Claude Code", harness: "claude_code" }],
+        },
+        {
+          host: "h-01h0000000000000000000mini",
+          updated_at: "2026-02-10T14:57:00.000Z",
+          profiles: [
+            { id: "codex", label: "Codex headless", harness: "codex" },
+            { id: "pi", label: "pi in Herdr", harness: "pi" },
+          ],
+        },
+      ],
+    },
   },
   "bookfinder": {
     summary: {
@@ -1442,8 +1412,6 @@ const PROJECTS: Record<string, ProjectState> = {
     brief: "Model builder from project evidence",
     goal: "Index cross-file references from a code tree",
     glyph: "circle-dot",
-    // Mixed state: one step is being done by a live agent while another
-    // stopped mid-way. The project stays active and carries the count.
     variance: "active",
     active_agents: 1,
     stopped_steps: 1,
@@ -1666,7 +1634,6 @@ const PROJECTS: Record<string, ProjectState> = {
       goal: "Turn transcripts into internal notes",
       glyph: "file-text",
       variance: "quiet",
-      // Chinese titles, so search can be tried with a Chinese query.
       features: {
         "notes/transcribe": feature({
           node: "notes/transcribe",
@@ -1730,7 +1697,77 @@ const PROJECTS: Record<string, ProjectState> = {
   }),
 };
 
+function seedFixtureMail(project: ProjectState): void {
+  const agent = { role: "agent" as const, agent: { session: ulid(312), harness: "claude_code" as const } };
+  const human = { role: "human" as const };
+  const thread = (
+    n: number,
+    at: string,
+    subject: string,
+    body: string,
+    extra: Partial<MailThreadState>,
+    replies: [typeof agent | typeof human, string, string][] = [],
+  ): MailThreadState => {
+    const id = ulidAt(at, 700 + n);
+    const messages = [
+      { id, author: human, body, created_at: at },
+      ...replies.map(([author, reply, replyAt], index) => ({
+        id: ulidAt(replyAt, 720 + n * 4 + index),
+        author,
+        body: reply,
+        created_at: replyAt,
+      })),
+    ];
+    return {
+      id,
+      subject,
+      status: "open",
+      created_at: at,
+      updated_at: messages[messages.length - 1]!.created_at,
+      messages,
+      needs_agent_ack: false,
+      needs_human_read: false,
+      ...extra,
+    };
+  };
+  const threads = [
+    thread(
+      1,
+      "2026-02-10T13:40:00.000Z",
+      "Popover clips the last row",
+      "The tray popover cuts off the last pane row on a 13-inch screen.",
+      { tags: ["ui", "popover", "bug"], tags_by: "agent", tagged_at: "2026-02-10T13:42:00.000Z" },
+      [[agent, "Reproduced: the list height ignores the footer. Fixing now.", "2026-02-10T13:44:00.000Z"]],
+    ),
+    thread(
+      2,
+      "2026-02-10T14:05:00.000Z",
+      "Split panes lose focus after wake",
+      "After the Mac wakes, the focused pane is lost and typing goes nowhere.",
+      { tags: ["focus", "cold-wake", "bug", "ui"], tags_by: "human", tagged_at: "2026-02-10T14:10:00.000Z" },
+    ),
+    thread(
+      3,
+      "2026-02-09T10:15:00.000Z",
+      "Ship the layout presets",
+      "Three presets are enough for the first release.",
+      { status: "resolved", tags: ["release"], tags_by: "agent", tagged_at: "2026-02-09T10:20:00.000Z" },
+      [[agent, "Shipped in 0.3 with three presets.", "2026-02-09T11:00:00.000Z"]],
+    ),
+    thread(4, "2026-02-10T14:40:00.000Z", "Keyboard map for pane swap", "Which keys swap two panes?", {}),
+  ];
+  project.mail = Object.fromEntries(threads.map((item) => [item.id, item]));
+  settle(project);
+}
+
 export function buildFixtureSnapshot(): Snapshot {
+  const snapshot = buildFixtureSnapshotBase();
+  const panes = snapshot.state.projects.panes;
+  if (panes) seedFixtureMail(panes);
+  return snapshot;
+}
+
+function buildFixtureSnapshotBase(): Snapshot {
   return structuredClone({
     v: 1,
     epoch: ulid(900),
@@ -1843,8 +1880,6 @@ export function buildFixtureSnapshot(): Snapshot {
       last_looked_ids: [],
       revision: sha(0x71),
     },
-    // A release build with a newer public release: the sidebar row and the
-    // About page both render in the dev server.
     update: {
       current: "0.1.0",
       channel: "release",

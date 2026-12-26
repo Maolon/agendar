@@ -1,13 +1,3 @@
-//! A line an older version rejects because it names something it does not
-//! know is kept in the index; after the upgrade the first refresh reads it
-//! again, without `index rebuild`, and the index equals a rebuild by the new
-//! version. The older reader is simulated on the test thread
-//! (`simulate_older_reader`): it reports another decoder version and rejects
-//! one kind and one body field the way the real decoder rejects unknown ones.
-//! It also rejects one kind (`rule.set`) by a rule, which is not a curable
-//! rejection: that line is not kept, and the upgrade still reads it, because
-//! a version change also rereads the files with rejected lines.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -31,13 +21,11 @@ fn older() -> OlderReaderGuard {
         unknown_kinds: vec!["review.result".to_owned()],
         unknown_body_fields: vec![("plan.feature".to_owned(), "slice".to_owned())],
         rejected_kinds: vec!["rule.set".to_owned()],
+        unknown_artifact_kinds: Vec::new(),
     })
 }
 
-/// Lines the older reader keeps for a newer version in the seed: 3 reviews,
-/// 2 features.
 const KEPT: i64 = 5;
-/// Lines it rejects without keeping them: the seed's one `rule.set`.
 const DROPPED: i64 = 1;
 
 fn open_service(vault: &Path, data: &Path, now: UtcTime) -> Service {
@@ -45,7 +33,6 @@ fn open_service(vault: &Path, data: &Path, now: UtcTime) -> Service {
     Service::open(vault, data).expect("open service")
 }
 
-/// The seed's events plus one corrupt line, which no version reads.
 fn seed_vault(root: &Path) -> (Vault, Vec<Event>, UtcTime) {
     let seed = support::load_seed(SEED);
     let vault = Vault::init(root, &SystemClock, &mut UlidIdSource).expect("vault init");
@@ -92,9 +79,6 @@ fn notes(service: &Service) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// Every Vault-derived table and the decoder stamp, rows sorted. Local
-/// timestamps (`source_files.last_seen_at`) and per-rebuild values (epoch,
-/// generation) are left out.
 fn dump(service: &Service) -> BTreeMap<String, Vec<String>> {
     let index = open_index(service.local(), service.vault()).expect("index");
     let connection = index.connection();
@@ -142,7 +126,6 @@ fn dump(service: &Service) -> BTreeMap<String, Vec<String>> {
     tables
 }
 
-/// A rebuild by the running (new) version, on its own data dir.
 fn rebuilt(vault: &Vault, data: &Path, now: UtcTime) -> Service {
     let service = open_service(vault.root(), data, now);
     rebuild(vault, service.local(), now).expect("rebuild");
@@ -179,7 +162,6 @@ fn an_older_reader_keeps_the_lines_and_the_new_one_reads_them_without_a_rebuild(
             1 + DROPPED,
             "the corrupt line and the line that fails the older rule"
         );
-        // A second older refresh does no work: nothing was committed.
         let again = service.refresh(now, false).expect("older refresh again");
         assert_eq!(again.generation, old.generation);
         old
@@ -199,9 +181,6 @@ fn an_older_reader_keeps_the_lines_and_the_new_one_reads_them_without_a_rebuild(
         "{waiting:?}"
     );
 
-    // The upgrade: the Vault did not change, yet the first refresh decodes
-    // the kept lines again and rereads the file with rejected lines, which
-    // brings back the line the older rule rejected. One call, two commits.
     let new = service.refresh(now, false).expect("new refresh");
     assert_eq!(
         new.generation,
@@ -216,7 +195,6 @@ fn an_older_reader_keeps_the_lines_and_the_new_one_reads_them_without_a_rebuild(
             .iter()
             .all(|note| note["code"] != "awaiting_newer_version")
     );
-    // Once per version change: the next refresh takes the unchanged path.
     let again = service.refresh(now, false).expect("second new refresh");
     assert_eq!(again.generation, new.generation, "no second pass");
     let index = open_index(service.local(), service.vault()).expect("index");
@@ -228,7 +206,6 @@ fn an_older_reader_keeps_the_lines_and_the_new_one_reads_them_without_a_rebuild(
     );
     drop(index);
 
-    // Identical to a rebuild and a cold ingest by the new version.
     let rebuilt = rebuilt(&vault, &temp.path().join("rebuilt"), now);
     assert_eq!(dump(&service), dump(&rebuilt), "index equals a rebuild");
     let reloaded = service.refresh(now, true).expect("reload");
@@ -277,9 +254,6 @@ fn a_downgrade_keeps_the_newer_rows_and_does_not_loop() {
         );
         let again = service.refresh(now, false).expect("older again");
         assert_eq!(again.generation, old.generation, "no loop");
-        // An explicit rebuild by the older version is not refused, although
-        // it rejects the `rule.set` line for good: the line is still in the
-        // Vault, so its cached row is not a missing event.
         rebuild(&vault, service.local(), now).expect("older rebuild");
         assert_eq!(undecodable(&service), KEPT);
         assert_eq!(invalid_lines(&service), 1 + DROPPED);
@@ -294,9 +268,6 @@ fn a_downgrade_keeps_the_newer_rows_and_does_not_loop() {
     );
 }
 
-/// An index last written by a binary that predates the decoder stamp kept no
-/// raw bytes for the lines it rejected: the files with rejected lines are
-/// read again from the start.
 #[test]
 fn an_index_from_before_the_stamp_rereads_files_with_rejected_lines() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -306,8 +277,6 @@ fn an_index_from_before_the_stamp_rereads_files_with_rejected_lines() {
         let _older = older();
         service.refresh(now, false).expect("older refresh");
     }
-    // Turn the kept lines into what a pre-stamp binary stores: line
-    // diagnostics without raw bytes, and no decoder stamp.
     {
         let index = open_index(service.local(), service.vault()).expect("index");
         index
@@ -326,7 +295,6 @@ fn an_index_from_before_the_stamp_rereads_files_with_rejected_lines() {
             .expect("simulate a pre-stamp index");
     }
     assert_eq!(invalid_lines(&service), 1 + DROPPED + KEPT);
-    // One refresh suffices: it rereads those files before it returns.
     let read = service.refresh(now, false).expect("first new refresh");
     assert_eq!(read.events.len(), events.len());
     assert_eq!(invalid_lines(&service), 1);
@@ -341,8 +309,6 @@ fn an_index_from_before_the_stamp_rereads_files_with_rejected_lines() {
     assert_eq!(second.generation, read.generation, "settled");
 }
 
-/// Without any rejected line there is nothing to reread: the version change
-/// costs one commit over the stored rows.
 #[test]
 fn a_version_change_without_rejected_lines_is_one_commit() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -370,15 +336,12 @@ fn a_version_change_without_rejected_lines_is_one_commit() {
     assert_eq!(dump(&service), dump(&rebuilt));
 }
 
-/// A rebuild still refuses to drop a cached row whose line is gone from the
-/// Vault, also when this binary cannot read the row.
 #[test]
 fn a_rebuild_still_aborts_when_a_kept_line_is_gone_from_the_vault() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (vault, _, now) = seed_vault(&temp.path().join("vault"));
     let project = ProjectSlug::parse(support::PROJECT).expect("project");
     let writer = WriterId::parse(support::OPERATOR).expect("writer");
-    // One kept line in a file of its own (the writer's second segment).
     support::append_raw_line(
         &vault,
         &project,
@@ -404,10 +367,6 @@ fn a_rebuild_still_aborts_when_a_kept_line_is_gone_from_the_vault() {
     assert_eq!(undecodable(&service), KEPT + 1, "the cache is kept");
 }
 
-/// A kept line whose own JSON is not the canonical form of the event the new
-/// version decodes (an empty `refs.causes` is dropped on serialization) changes its
-/// stored digest when it is read again; the index still equals a rebuild,
-/// and an older version can still rebuild over the newer rows.
 #[test]
 fn a_line_kept_under_one_digest_is_stored_under_the_new_ones_digest() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -452,8 +411,6 @@ fn a_line_kept_under_one_digest_is_stored_under_the_new_ones_digest() {
     assert_eq!(dump(&service), dump(&rebuilt));
 }
 
-/// Prints the demo transcript:
-/// `cargo test -p agendar-core --test reread_rejected demo_transcript -- --ignored --nocapture`
 #[test]
 #[ignore = "demo transcript"]
 fn demo_transcript() {
@@ -509,15 +466,9 @@ fn demo_transcript() {
     );
 }
 
-// ---------------------------------------------------------------------
-// The owner's drop (`plan.dropped`) across versions
-// ---------------------------------------------------------------------
-
-/// The owner at another computer drops the seed's planned step `y`.
 const OWNER_DROP: &str = "{\"body\":{\"note\":\"Not needed any more.\"},\"id\":\"0000000000000000000000ZZ09\",\"kind\":\"plan.dropped\",\"project\":\"example\",\"refs\":{\"node\":\"y\"},\"seq\":1,\"ts\":\"2026-01-01T00:20:00.000Z\",\"v\":1,\"writer\":\"h-00000000000000000000000009/operator\"}\n";
 const OWNER_AT_9: &str = "h-00000000000000000000000009/operator";
 
-/// A reader from before `plan.dropped` existed.
 fn before_owner_drop() -> OlderReaderGuard {
     simulate_older_reader(OlderReader {
         version: "0.0.0-older".to_owned(),
@@ -575,7 +526,6 @@ fn an_owner_drop_waits_on_an_older_version_and_folds_after_the_upgrade() {
     assert_eq!(waiting.len(), 1);
     assert!(waiting[0].starts_with("1 event line was written by a newer Agendar version"));
 
-    // The upgrade: no rebuild, the first refresh folds the drop.
     let new = service.refresh(now, false).expect("new refresh");
     assert_eq!(new.events.len(), events.len() + 1);
     assert_eq!(undecodable(&service), 0);
@@ -603,10 +553,6 @@ fn an_owner_drop_waits_on_an_older_version_and_folds_after_the_upgrade() {
     assert_same_read(&new, &cold, "reused vs cold");
 }
 
-/// No simulation: the decoder of this build meets a line whose kind it does
-/// not know (the owner's drop line under a kind no version has yet). It is
-/// rejected as `unknown_kind` and kept through the cheap path, which is what
-/// a build from before `plan.dropped` does with the owner's drop.
 #[test]
 fn the_real_decoder_keeps_an_operator_line_of_a_kind_it_does_not_know() {
     let line = OWNER_DROP.replace("plan.dropped", "plan.not-yet-known");
@@ -631,7 +577,6 @@ fn the_real_decoder_keeps_an_operator_line_of_a_kind_it_does_not_know() {
     assert_eq!(awaiting(&service).len(), 1, "counted in health");
     let again = service.refresh(now, false).expect("again");
     assert_eq!(again.generation, read.generation);
-    // A rebuild by the same build keeps it the same way.
     let rebuilt = rebuilt(&vault, &temp.path().join("rebuilt"), now);
     assert_eq!(dump(&service), dump(&rebuilt));
 }
@@ -655,11 +600,6 @@ fn two_hosts_converge_on_an_owner_drop_once_both_are_new() {
     assert_eq!(dump(&old_host), dump(&new_host), "same index");
 }
 
-// ---------------------------------------------------------------------
-// The owner's snooze (`need.snoozed`) across versions
-// ---------------------------------------------------------------------
-
-/// A reader from before `need.snoozed` existed.
 fn before_snooze() -> OlderReaderGuard {
     simulate_older_reader(OlderReader {
         version: "0.0.0-older".to_owned(),
@@ -668,9 +608,6 @@ fn before_snooze() -> OlderReaderGuard {
     })
 }
 
-/// An agent at the other computer asks on the seed's planned step `y` (a
-/// line every version reads), and the owner there snoozes that question for
-/// an hour: the row's id and the snooze line.
 fn snooze_of_a_seed_row(vault: &Vault, data: &Path, now: UtcTime) -> (String, String) {
     let asker = "h-00000000000000000000000009/s-00000000000000000000000909";
     let ask = serde_json::json!({
@@ -737,7 +674,6 @@ fn a_snooze_waits_on_an_older_version_and_hides_the_row_after_the_upgrade() {
     .expect("append the snooze");
     let service = open_service(vault.root(), &temp.path().join("data"), now);
 
-    // The older build keeps the line as a placeholder and shows the row.
     let old = {
         let _older = before_snooze();
         let old = service.refresh(now, false).expect("older refresh");
@@ -751,7 +687,6 @@ fn a_snooze_waits_on_an_older_version_and_hides_the_row_after_the_upgrade() {
     assert_eq!(snoozed_until(&old, &need), None);
     assert_eq!(awaiting(&service).len(), 1);
 
-    // The upgrade: no rebuild, the first refresh reads the snooze.
     let new = service.refresh(now, false).expect("new refresh");
     assert_eq!(new.events.len(), events.len() + 2);
     assert_eq!(undecodable(&service), 0);
@@ -770,8 +705,6 @@ fn a_snooze_waits_on_an_older_version_and_hides_the_row_after_the_upgrade() {
         "reload vs rebuild",
     );
 
-    // A host still on the older build and an upgraded one agree once both
-    // are new.
     let other = open_service(vault.root(), &temp.path().join("other"), now);
     let behind = {
         let _older = before_snooze();
@@ -781,4 +714,83 @@ fn a_snooze_waits_on_an_older_version_and_hides_the_row_after_the_upgrade() {
     let caught_up = other.refresh(now, false).expect("upgraded host");
     assert_same_read(&caught_up, &new, "converged");
     assert_eq!(dump(&other), dump(&service), "same index");
+}
+
+#[test]
+fn mail_threads_quarantined_by_0_2_0_revive_on_upgrade_without_rebuild() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (vault, _events, now) = seed_vault(&temp.path().join("vault"));
+    let project = ProjectSlug::parse(support::PROJECT).expect("project");
+
+    let writer_service = open_service(vault.root(), &temp.path().join("writer"), now);
+    let posted = writer_service
+        .mail_post_human(
+            &project,
+            None,
+            None,
+            None,
+            None,
+            "Checking iOS Threads sync".to_owned(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("post mail");
+    writer_service
+        .mail_react_human(
+            &project,
+            &posted.thread_id,
+            &posted.message_id,
+            "👍".to_owned(),
+            false,
+        )
+        .expect("react mail");
+
+    let device = open_service(vault.root(), &temp.path().join("device"), now);
+    let old = {
+        let _older = simulate_older_reader(OlderReader {
+            version: "0.2.0".to_owned(),
+            unknown_kinds: vec![
+                "mail.posted".to_owned(),
+                "mail.reacted".to_owned(),
+                "mail.status".to_owned(),
+                "mail.edited".to_owned(),
+            ],
+            unknown_body_fields: Vec::new(),
+            rejected_kinds: Vec::new(),
+            unknown_artifact_kinds: Vec::new(),
+        });
+        let read = device.refresh(now, false).expect("old 0.2.0 refresh");
+        assert_eq!(
+            undecodable(&device),
+            2,
+            "mail.posted + mail.reacted quarantined on 0.2.0"
+        );
+        read
+    };
+    assert!(
+        old.state.projects[&project].mail.is_empty(),
+        "pre-upgrade 0.2.0 sees no threads"
+    );
+
+    assert_ne!(
+        DECODER_VERSION, "0.2.0",
+        "wire revision must differ from legacy 0.2.0"
+    );
+    let upgraded = device.refresh(now, false).expect("upgraded refresh");
+    assert_eq!(undecodable(&device), 0, "all mail placeholders revived");
+    let thread = upgraded.state.projects[&project]
+        .mail
+        .get(&posted.thread_id)
+        .expect("revived mail thread");
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(thread.messages[0].body, "Checking iOS Threads sync");
+    assert_eq!(thread.messages[0].reactions.len(), 1);
+    assert_eq!(thread.messages[0].reactions[0].emoji, "👍");
+
+    let rebuilt = rebuilt(&vault, &temp.path().join("rebuilt"), now);
+    assert_eq!(
+        dump(&device),
+        dump(&rebuilt),
+        "upgraded index equals rebuild"
+    );
 }

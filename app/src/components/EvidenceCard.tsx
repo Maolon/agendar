@@ -1,7 +1,10 @@
+import { Skeleton } from "./Skeleton";
 import { tx } from "../i18n";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { PresenceSurface } from "../motion";
 import type { DeliveryState, Demo, NeedsYouItem } from "../api/types";
-import { useBlob } from "../hooks/useBlob";
+import { useBlob, useMediaBlob } from "../hooks/useBlob";
+import { useNearViewport } from "../hooks/useNearViewport";
 import {
   deliveryStatus,
   demoAlt,
@@ -10,17 +13,13 @@ import {
   newestFirst,
   thumbnailDemo,
 } from "../state/delivery";
+import { deliveriesGallery, demoViewerItem } from "../state/evidenceGallery";
 import { diffBody, parseHunks, splitPath, type DiffLine } from "../state/diff";
 import { Icon } from "./Icon";
 import { MediaViewer, type ViewerItem } from "./MediaViewer";
 
-/** Cards shown before "Show all": two rows of three, three rows of two. */
 export const EVIDENCE_SHOWN = 6;
 
-/**
- * The project's delivery cards, newest first, the latest few at a time. A
- * delivery still waiting for review is never folded away.
- */
 export function EvidenceCards({
   project,
   deliveries,
@@ -33,22 +32,26 @@ export function EvidenceCards({
   onOpenNeed?: (needId: string) => void;
 }) {
   const [all, setAll] = useState(false);
+  const [viewing, setViewing] = useState<number | null>(null);
   if (!deliveries.length) return null;
   const ordered = newestFirst(deliveries);
   const shown = all
     ? ordered
     : ordered.filter((delivery, index) => index < EVIDENCE_SHOWN || delivery.review === "pending");
+  const gallery = deliveriesGallery(shown);
   return (
     <>
       <div className="evs">
         {shown.map((delivery) => {
           const need = needs.find((item) => item.kind === "review" && item.source === delivery.id);
+          const start = gallery.starts.get(delivery.id);
           return (
             <EvidenceCard
               key={delivery.id}
               project={project}
               delivery={delivery}
               {...(need && onOpenNeed ? { onOpen: () => onOpenNeed(need.id) } : {})}
+              {...(start !== undefined ? { onOpenViewer: () => setViewing(start) } : {})}
             />
           );
         })}
@@ -63,6 +66,11 @@ export function EvidenceCards({
           {all ? tx("ev.less") : tx("ev.all", { n: ordered.length })}
         </button>
       ) : null}
+      <PresenceSurface open={viewing !== null && gallery.items.length > 0} preset="modal" panelSelector=".mv-body" portal>
+        {viewing !== null && gallery.items.length ? (
+          <MediaViewer project={project} items={gallery.items} start={viewing} onClose={() => setViewing(null)} />
+        ) : null}
+      </PresenceSurface>
     </>
   );
 }
@@ -70,19 +78,13 @@ export function EvidenceCards({
 interface EvidenceCardProps {
   project: string;
   delivery: DeliveryState;
-  /** Navigate to the review when this delivery still needs a human. */
   onOpen?: () => void;
+  onOpenViewer?: () => void;
 }
 
-/**
- * One "What changed" evidence card. The thumbnail keeps the image's own
- * colours, so it matches the full view; clicking it opens the demo full-window (image
- * viewer, transcript reader or diff). The caption leads with the human's
- * verdict once there is one; while the delivery waits, with how proven it is.
- */
-export function EvidenceCard({ project, delivery, onOpen }: EvidenceCardProps) {
+export function EvidenceCard({ project, delivery, onOpen, onOpenViewer }: EvidenceCardProps) {
   const status = deliveryStatus(delivery);
-  const thumbnail = <Thumbnail project={project} delivery={delivery} />;
+  const thumbnail = <Thumbnail project={project} delivery={delivery} onOpenViewer={onOpenViewer} />;
   return (
     <div className="ev" data-delivery={delivery.id} data-review={delivery.review}>
       {thumbnail}
@@ -102,7 +104,15 @@ export function EvidenceCard({ project, delivery, onOpen }: EvidenceCardProps) {
   );
 }
 
-function Thumbnail({ project, delivery }: { project: string; delivery: DeliveryState }) {
+export function Thumbnail({
+  project,
+  delivery,
+  onOpenViewer,
+}: {
+  project: string;
+  delivery: DeliveryState;
+  onOpenViewer?: (() => void) | undefined;
+}) {
   const demo = thumbnailDemo(delivery);
   const [viewing, setViewing] = useState(false);
   if (!demo) {
@@ -121,17 +131,10 @@ function Thumbnail({ project, delivery }: { project: string; delivery: DeliveryS
       </div>
     );
   }
-  // Every demo of the same kind opens in one viewer, ←/→ between them.
   const items: ViewerItem[] = delivery.demos
     .filter((item) => item.kind === demo.kind)
-    .map((item): ViewerItem =>
-      item.kind === "screenshot"
-        ? { kind: "image", blob: demoBlob(item), title: demoAlt(item) }
-        : item.kind === "diff"
-          ? { kind: "diff", demo: item, title: `${delivery.name} · ${tx("mv.diff")}` }
-          : { kind: "text", blob: demoBlob(item), title: `${delivery.name} · ${tx("mv.transcript")}` },
-    );
-  const open = () => setViewing(true);
+    .map((item) => demoViewerItem(delivery, item));
+  const open = onOpenViewer ?? (() => setViewing(true));
   return (
     <>
       {demo.kind === "screenshot" ? (
@@ -141,7 +144,9 @@ function Thumbnail({ project, delivery }: { project: string; delivery: DeliveryS
       ) : (
         <TranscriptThumb project={project} demo={demo} onOpen={open} />
       )}
-      {viewing ? <MediaViewer project={project} items={items} onClose={() => setViewing(false)} /> : null}
+      <PresenceSurface open={viewing} preset="modal" panelSelector=".mv-body" portal>
+        {viewing ? <MediaViewer project={project} items={items} onClose={() => setViewing(false)} /> : null}
+      </PresenceSurface>
     </>
   );
 }
@@ -153,14 +158,22 @@ interface ThumbProps {
 }
 
 function ScreenshotThumb({ project, demo, onOpen }: ThumbProps) {
-  const view = useBlob(project, demoBlob(demo));
+  const placeholder = useRef<HTMLDivElement | null>(null);
+  const near = useNearViewport(placeholder);
+  const { view, broken, onLoad, onError } = useMediaBlob(project, demoBlob(demo), near);
   const alt = demoAlt(demo);
-  if (view.phase === "loading") return <div className="thumb thumb-empty">{tx("shell.loading")}</div>;
-  if (view.phase === "error" || !view.token) {
+  if (broken || view.phase === "error" || (view.phase === "ready" && !view.token)) {
     return (
       <div className="thumb thumb-empty" role="note">
         <Icon name="file-text" className="c3" />
         <span>{view.message ?? tx("ev.shot_unreadable")}</span>
+      </div>
+    );
+  }
+  if (view.phase === "loading" || !view.token) {
+    return (
+      <div ref={placeholder} className="thumb thumb-empty">
+        <Skeleton shape="media" label={tx("shell.loading")} />
       </div>
     );
   }
@@ -172,16 +185,27 @@ function ScreenshotThumb({ project, demo, onOpen }: ThumbProps) {
       aria-label={tx("ev.open_shot", { x: alt })}
       onClick={onOpen}
     >
-      <img className="ev-img" src={mediaUrl(view.token)} alt={alt} loading="lazy" />
+      <img
+        className="ev-img"
+        src={mediaUrl(view.token)}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        onLoad={onLoad}
+        onError={onError}
+      />
     </button>
   );
 }
 
 function TranscriptThumb({ project, demo, onOpen }: ThumbProps) {
-  const view = useBlob(project, demoBlob(demo));
+  const button = useRef<HTMLButtonElement | null>(null);
+  const near = useNearViewport(button);
+  const view = useBlob(project, demoBlob(demo), 0, near);
   const lines = (view.text ?? "").split("\n").slice(0, 3);
   return (
     <button
+      ref={button}
       type="button"
       className="ev-thumb"
       aria-haspopup="dialog"
@@ -190,7 +214,7 @@ function TranscriptThumb({ project, demo, onOpen }: ThumbProps) {
     >
       <span className="thumb th-term">
         {view.phase === "loading"
-          ? tx("ev.reading")
+          ? <Skeleton shape="line" label={tx("ev.reading")} />
           : view.phase === "error"
             ? (view.message ?? tx("ev.read_failed"))
             : lines.join("\n")}
@@ -199,11 +223,9 @@ function TranscriptThumb({ project, demo, onOpen }: ThumbProps) {
   );
 }
 
-/** Lines a diff thumbnail shows: the first shown hunk's opening rows. */
 const DIFF_THUMB_LINES = 5;
 const DIFF_MARK: Record<DiffLine["kind"], string> = { add: "+", del: "-", ctx: " ", note: "" };
 
-/** The rows around the first change: one line of context (unless blank), then the change. */
 export function thumbLines(lines: DiffLine[]): DiffLine[] {
   const change = lines.findIndex((line) => line.kind === "add" || line.kind === "del");
   const before = lines[change - 1];
@@ -213,12 +235,15 @@ export function thumbLines(lines: DiffLine[]): DiffLine[] {
 
 function DiffThumb({ project, demo, onOpen }: ThumbProps) {
   const body = diffBody(demo);
-  const view = useBlob(project, body?.blob);
+  const button = useRef<HTMLButtonElement | null>(null);
+  const near = useNearViewport(button);
+  const view = useBlob(project, body?.blob, 0, near);
   const first = body?.shown[0];
   const base = first ? splitPath(first.path)[1] : "";
   const lines = view.text === undefined ? [] : thumbLines(parseHunks(view.text)[0]?.lines ?? []);
   return (
     <button
+      ref={button}
       type="button"
       className="ev-thumb"
       aria-haspopup="dialog"
@@ -230,7 +255,7 @@ function DiffThumb({ project, demo, onOpen }: ThumbProps) {
         {!body ? (
           <span className="th-diff-note">{tx("demo.diff.failed")}</span>
         ) : view.phase === "loading" ? (
-          <span className="th-diff-note">{tx("demo.diff.reading")}</span>
+          <Skeleton shape="line" label={tx("demo.diff.reading")} />
         ) : view.phase === "error" || view.text === undefined ? (
           <span className="th-diff-note">{view.message ?? tx("demo.diff.failed")}</span>
         ) : (

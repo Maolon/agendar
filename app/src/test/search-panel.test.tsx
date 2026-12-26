@@ -10,7 +10,6 @@ function step(node: string, title: string, progress: FeatureState["progress"]): 
   return { ...makeProject("x").features["core/one"]!, node, title, progress, gate: "open" };
 }
 
-/** alpha gains steps, an answered decision, a report and an accepted delivery. */
 function richSnapshot(): Snapshot {
   const snapshot = makeSnapshot();
   const alpha = snapshot.state.projects.alpha!;
@@ -70,7 +69,7 @@ async function setup(snapshot: Snapshot = richSnapshot()) {
   });
   const store = new SnapshotStore(client);
   render(<App client={client} store={store} surface="main" />);
-  await screen.findByRole("heading", { name: /Since you last looked/ });
+  await screen.findByRole("heading", { name: "Now" });
   const user = userEvent.setup();
   const input = screen.getByRole("combobox", { name: "Search everything" });
   return { client, user, input };
@@ -102,7 +101,6 @@ describe("search panel", () => {
     expect(groupNames(list)).toEqual(["Steps", "Decisions", "Reports", "Deliveries"]);
     const steps = within(list).getByRole("group", { name: /Steps/ });
     const options = within(steps).getAllByRole("option");
-    // Open before finished.
     expect(options.map((option) => option.querySelector(".sr-title")?.textContent)).toEqual([
       "Review the docs",
       "Old review pass",
@@ -136,7 +134,6 @@ describe("search panel", () => {
     await user.keyboard("{Enter}");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "alpha", level: 2 })).toBeInTheDocument();
-    // The step is selected in the plan.
     await waitFor(() =>
       expect(document.querySelector('[data-graph-node="feature:docs/review"]')).toHaveClass("selected"),
     );
@@ -160,7 +157,7 @@ describe("search panel", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     expect(input).not.toHaveFocus();
-    expect(screen.getByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Now" })).toBeInTheDocument();
   });
 
   it("⌘/Ctrl-K focuses the field from anywhere and selects its text", async () => {
@@ -183,7 +180,9 @@ describe("search panel", () => {
   it("opens a project page", async () => {
     const { user, input } = await setup();
     const list = await search(user, input, "gamma");
-    await user.click(within(within(list).getByRole("group", { name: /Projects/ })).getByRole("option"));
+    const hit = within(within(list).getByRole("group", { name: /Projects/ })).getByRole("option");
+    expect(hit.querySelector(".av.sm")).not.toBeNull();
+    await user.click(hit);
     expect(await screen.findByRole("heading", { name: "gamma", level: 2 })).toBeInTheDocument();
   });
 
@@ -224,6 +223,33 @@ describe("search panel", () => {
     expect(
       screen.getByRole("heading", { name: "search-v2 is ready. Does it do what you asked?" }),
     ).toBeInTheDocument();
+  });
+
+  it("lists matching threads between Steps and Decisions and opens one in Threads", async () => {
+    const snapshot = richSnapshot();
+    snapshot.state.projects.alpha!.mail = {
+      th1: {
+        id: "th1",
+        subject: "Review copy tone",
+        status: "open",
+        created_at: "2026-02-10T14:00:00.000Z",
+        updated_at: "2026-02-10T14:10:00.000Z",
+        messages: [{ id: "th1", author: { role: "human" }, body: "Softer please", created_at: "2026-02-10T14:00:00.000Z" }],
+        needs_agent_ack: false,
+        needs_human_read: false,
+        tags: ["copy"],
+        tags_by: "human",
+        tagged_at: "2026-02-10T14:05:00.000Z",
+      },
+    };
+    const { user, input } = await setup(snapshot);
+    const list = await search(user, input, "review");
+    expect(groupNames(list)).toEqual(["Steps", "Threads", "Decisions", "Reports", "Deliveries"]);
+    const thread = within(list).getByRole("option", { name: /Review copy tone/ });
+    expect(thread).toHaveTextContent("alpha · copy · Open");
+    await user.click(thread);
+    expect(await screen.findByRole("heading", { name: "Threads", level: 1 })).toBeInTheDocument();
+    await waitFor(() => expect(document.querySelector('.tc[data-thread="th1"]')).toHaveAttribute("data-current", "true"));
   });
 
   it("caps a group at eight with an N more row that expands", async () => {

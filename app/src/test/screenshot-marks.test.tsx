@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Demo, ReviewAnchor, ReviewComment } from "../api/types";
 import { ClientContext } from "../api/store";
-import { DemoView } from "../components/Demo";
+import { DemoView, useScreenshotGallery } from "../components/Demo";
 import type { DemoComments } from "../state/comments";
 import { FakeClient, imageBlob, sha } from "./fixtures";
 
@@ -25,7 +25,6 @@ function setup({
   function Harness() {
     const [list, setList] = useState<ReviewComment[]>(existing);
     page.list = list;
-    // Page-wide numbers: two comments elsewhere come first (indexes 0 and 1).
     const comments: DemoComments = {
       demo: 2,
       enabled,
@@ -74,7 +73,6 @@ async function openViewer() {
   return { user, inline, viewer, image, stage };
 }
 
-/** Gives the stage and the image a size, as a real layout and load would. */
 function measure(stage: HTMLElement, image: HTMLElement, natural = { w: 1600, h: 800 }, box = { w: 800, h: 400 }) {
   vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(rect(0, 0, box.w, box.h));
   Object.defineProperty(image, "naturalWidth", { value: natural.w, configurable: true });
@@ -128,7 +126,6 @@ describe("screenshot viewer: marks", () => {
     const viewer = screen.getByRole("dialog", { name: "Search results" });
     const image = await within(viewer).findByRole("img", { name: "Search results" });
     expect(image.getAttribute("src")).toContain("token-shot");
-    // The stage has focus, so its keys work at once; Mark is the tool.
     expect(viewer.querySelector(".mv-port")).toHaveFocus();
     expect(tool(viewer, "Mark")).toHaveAttribute("aria-pressed", "true");
     expect(tool(viewer, "Mark")).toHaveAttribute("title", expect.stringMatching(/^Mark \((M)\)$/));
@@ -142,7 +139,6 @@ describe("screenshot viewer: marks", () => {
     drag(stage, [20, 10], [80, 30]);
     const box = within(viewer).getByRole("textbox", { name: "Comment on an area of Search results" });
     expect(box).toHaveFocus();
-    // Keys act on the box: arrows, tool letters and Enter do not reach the viewer.
     fireEvent.keyDown(box, { key: "ArrowLeft" });
     await user.type(box, "hm Clipped{Enter}");
 
@@ -161,7 +157,6 @@ describe("screenshot viewer: marks", () => {
     drag(stage, [20, 10], [80, 30]);
     await user.type(within(viewer).getByRole("textbox"), "Fit{Enter}");
 
-    // ⌘1: actual size, three times the fit.
     fireEvent.keyDown(stage, { key: "1", metaKey: true });
     expect(zoomText(viewer)).toBe("100%");
     const canvas = canvasOf(viewer);
@@ -190,13 +185,11 @@ describe("screenshot viewer: marks", () => {
 
     fireEvent.doubleClick(stage, { clientX: 200, clientY: 100 });
     expect(zoomText(viewer)).toBe("100%");
-    // The image point under the pointer stays there.
     expect(canvas.style).toMatchObject({ left: "-200px", top: "-100px", width: "1600px" });
     fireEvent.doubleClick(stage, { clientX: 600, clientY: 300 });
     expect(zoomText(viewer)).toBe("50%");
     expect(canvas.style).toMatchObject({ left: "0px", top: "0px", width: "800px" });
 
-    // Ctrl + wheel zooms at the pointer; the toolbar buttons step and reset.
     fireEvent.wheel(stage, { deltaY: -50, ctrlKey: true, clientX: 0, clientY: 0 });
     expect(zoomText(viewer)).toBe("82%");
     expect(canvas.style.left).toBe("0px");
@@ -206,10 +199,72 @@ describe("screenshot viewer: marks", () => {
     expect(zoomText(viewer)).toBe("63%");
     await userEvent.click(tool(viewer, "Actual size"));
     expect(zoomText(viewer)).toBe("100%");
-    // Plain wheel pans when zoomed; Shift+wheel pans across.
     fireEvent.wheel(stage, { deltaY: 40 });
     fireEvent.wheel(stage, { deltaY: 30, shiftKey: true });
     expect(canvas.style).toMatchObject({ left: "-430px", top: "-240px" });
+  });
+
+  it("moves and zooms the image with a transform while the gesture runs, then lays it out at the new scale once still", async () => {
+    setup();
+    const { viewer, image, stage } = await openViewer();
+    measure(stage, image);
+    const canvas = canvasOf(viewer);
+    expect(canvas.contains(image)).toBe(false);
+    expect(image.style).toMatchObject({ width: "800px", height: "400px", transform: "translate(0px, 0px)" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.wheel(stage, { deltaY: -30, ctrlKey: true, clientX: 0, clientY: 0 });
+      fireEvent.wheel(stage, { deltaY: -20, ctrlKey: true, clientX: 0, clientY: 0 });
+      const scale = 0.5 * Math.exp(0.3) * Math.exp(0.2);
+      expect(canvas.style.width).toBe(`${1600 * scale}px`);
+      expect(image).toHaveAttribute("data-moving", "true");
+      expect(image.style.width).toBe("800px");
+      expect(image.style.transform).toBe(`translate(0px, 0px) scale(${scale / 0.5})`);
+      fireEvent.wheel(stage, { deltaY: -50, ctrlKey: true, clientX: 0, clientY: 0 });
+      const far = scale * Math.exp(0.5);
+      expect(image.style.width).toBe(`${1600 * far}px`);
+      expect(image.style.transform).toBe("translate(0px, 0px)");
+      fireEvent.wheel(stage, { deltaY: 40 });
+      expect(image.style.width).toBe(`${1600 * far}px`);
+      expect(canvas.style.top).toBe("-40px");
+      expect(image.style.transform).toBe("translate(0px, -40px)");
+
+      act(() => vi.advanceTimersByTime(250));
+      expect(image).toHaveAttribute("data-moving", "false");
+      expect(image.style.width).toBe(canvas.style.width);
+      expect(image.style.transform).toBe("translate(0px, -40px)");
+
+      fireEvent.click(tool(viewer, "Fit to window"));
+      expect(canvas).toHaveAttribute("data-animate", "true");
+      expect(image).toHaveAttribute("data-animate", "true");
+      expect(image.style.width).toBe(`${1600 * far}px`);
+      expect(image.style.transform).toBe(`translate(0px, 0px) scale(${0.5 / far})`);
+      act(() => vi.advanceTimersByTime(250));
+      expect(canvas).toHaveAttribute("data-animate", "false");
+      expect(image.style).toMatchObject({ width: "800px", transform: "translate(0px, 0px)" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("paints a gesture without re-rendering the viewer, and commits it once still", async () => {
+    setup();
+    const { viewer, image, stage } = await openViewer();
+    measure(stage, image);
+    vi.useFakeTimers();
+    try {
+      const fit = tool(viewer, "Fit to window");
+      expect(fit).toHaveAttribute("aria-pressed", "true");
+      fireEvent.wheel(stage, { deltaY: -50, ctrlKey: true, clientX: 0, clientY: 0 });
+      expect(zoomText(viewer)).toBe("82%");
+      expect(stage).toHaveAttribute("data-fit", "false");
+      expect(fit).toHaveAttribute("aria-pressed", "true");
+      act(() => vi.advanceTimersByTime(250));
+      expect(fit).toHaveAttribute("aria-pressed", "false");
+      expect(zoomText(viewer)).toBe("82%");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("switches tools with M and H, pans with Hand or a held Space, and ignores the letters while typing", async () => {
@@ -228,7 +283,6 @@ describe("screenshot viewer: marks", () => {
     fireEvent.keyDown(stage, { key: "m" });
     expect(tool(viewer, "Mark")).toHaveAttribute("aria-pressed", "true");
 
-    // Space held: Hand until released, then Mark again.
     fireEvent.keyDown(stage, { key: " " });
     expect(tool(viewer, "Hand")).toHaveAttribute("aria-pressed", "true");
     drag(stage, [300, 200], [250, 200]);
@@ -237,7 +291,6 @@ describe("screenshot viewer: marks", () => {
     fireEvent.keyUp(stage, { key: " " });
     expect(tool(viewer, "Mark")).toHaveAttribute("aria-pressed", "true");
 
-    // The toolbar: a click picks the tool; ↓ moves between its buttons.
     await user.click(tool(viewer, "Hand"));
     expect(tool(viewer, "Hand")).toHaveAttribute("aria-pressed", "true");
     tool(viewer, "Hand").focus();
@@ -248,7 +301,6 @@ describe("screenshot viewer: marks", () => {
   it("selects a pin: popover, Backspace deletes, Escape deselects then closes", async () => {
     const { page } = setup({ existing: [EXISTING, { anchor: { ...OLD_AREA, x: 0, y: 0 }, text: "Top" }] });
     const { viewer, stage, inline } = await openViewer();
-    // A click inside an area selects it.
     tap(stage, [110, 55]);
     expect(within(viewer).getByRole("group", { name: "Comment 3" })).toHaveTextContent("Old");
     fireEvent.keyDown(stage, { key: "Escape" });
@@ -276,7 +328,6 @@ describe("screenshot viewer: marks", () => {
     expect(within(viewer).getByRole("group", { name: "Comment 4" })).toBeInTheDocument();
     await user.click(within(list).getByRole("button", { name: "Remove comment 3" }));
     expect(page.list.map((comment) => comment.text)).toEqual(["Twin"]);
-    // Numbers re-flow as on the page.
     expect(within(list).getAllByRole("listitem").map((row) => row.textContent)).toEqual(["3Twin"]);
 
     await user.click(within(list).getByRole("button", { name: "Hide comments" }));
@@ -293,7 +344,6 @@ describe("screenshot viewer: marks", () => {
     await user.type(within(viewer).getByRole("textbox"), "Two{Enter}");
     expect(page.list.map((comment) => comment.text)).toEqual(["Old", "One", "Two"]);
 
-    // ⌘Z in a comment box undoes typing, not a mark.
     drag(stage, [10, 10], [40, 40]);
     const box = within(viewer).getByRole("textbox");
     fireEvent.keyDown(box, { key: "z", metaKey: true });
@@ -307,7 +357,6 @@ describe("screenshot viewer: marks", () => {
     await user.click(tool(viewer, "Undo"));
     await user.click(tool(viewer, "Undo"));
     expect(page.list.map((comment) => comment.text)).toEqual(["Old"]);
-    // Marks from before the session stay.
     expect(tool(viewer, "Undo")).toBeDisabled();
   });
 
@@ -322,7 +371,6 @@ describe("screenshot viewer: marks", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(inline).toHaveFocus();
 
-    // The page's "Comment on image" opens the viewer with the box focused.
     await user.click(screen.getByRole("button", { name: "Comment on image" }));
     const box = within(screen.getByRole("dialog")).getByRole("textbox");
     expect(box).toHaveFocus();
@@ -360,7 +408,6 @@ describe("screenshot viewer: marks", () => {
     expect(tool(viewer, "Hand")).toHaveAttribute("aria-pressed", "true");
     drag(stage, [20, 10], [80, 30]);
     expect(within(viewer).queryByRole("textbox")).toBeNull();
-    // Removing still works at the limit.
     expect(within(viewer).getByRole("button", { name: "Remove comment 3" })).toBeInTheDocument();
   });
 
@@ -380,5 +427,108 @@ describe("screenshot viewer: marks", () => {
     tap(stage, [110, 55]);
     const popover = within(viewer).getByRole("group", { name: "Comment 3" });
     expect(within(popover).queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+});
+
+describe("screenshot viewer: every screenshot of a delivery", () => {
+  const SECOND = sha(0xe2);
+  const DEMOS: Demo[] = [
+    DEMO,
+    { kind: "preview_url", body: { url: "https://example.com" } },
+    { kind: "screenshot", body: { blob: imageBlob(SECOND), alt: "Empty state" } },
+  ];
+  const ON_SECOND: ReviewComment = { anchor: { kind: "region", demo: 2, x: 500, y: 500, w: 100, h: 100 }, text: "Old" };
+
+  function setupGallery() {
+    const client = new FakeClient();
+    client.reports.set(SHOT, { mime: "image/png", media_token: "token-shot", sha256: SHOT });
+    client.reports.set(SECOND, { mime: "image/png", media_token: "token-second", sha256: SECOND });
+    const page: { list: ReviewComment[] } = { list: [] };
+    function Harness() {
+      const [list, setList] = useState<ReviewComment[]>([ON_SECOND]);
+      page.list = list;
+      const commentsFor = (index: number): DemoComments => ({
+        demo: index,
+        enabled: true,
+        editable: true,
+        pins: list.map((comment, at) => ({ n: at + 1, comment })).filter(({ comment }) => comment.anchor.demo === index),
+        onAdd: (anchor, text) => setList((value) => [...value, { anchor, text }]),
+        onRemove: (index) => setList((value) => value.filter((_, at) => at !== index)),
+        onEdit: (index, text) =>
+          setList((value) => value.map((comment, at) => (at === index ? { ...comment, text } : comment))),
+      });
+      const shots = useScreenshotGallery("alpha", DEMOS, commentsFor);
+      return (
+        <ClientContext.Provider value={client}>
+          {DEMOS.map((demo, index) => (
+            <DemoView
+              key={index}
+              project="alpha"
+              demo={demo}
+              comments={commentsFor(index)}
+              onOpenScreenshot={shots.open(index)}
+            />
+          ))}
+          {shots.viewer}
+        </ClientContext.Provider>
+      );
+    }
+    render(<Harness />);
+    return page;
+  }
+
+  const counter = () => within(screen.getByRole("dialog")).getByText(/^\d+ \/ \d+$/).textContent;
+
+  async function stageOf(name: string) {
+    const viewer = screen.getByRole("dialog", { name });
+    const image = await within(viewer).findByRole("img", { name });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue(BOX);
+    return { viewer, stage: viewer.querySelector<HTMLElement>(".mv-port")! };
+  }
+
+  it("opens one viewer across the screenshots, each with its own comments and Undo history", async () => {
+    const page = setupGallery();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Open Search results full screen" }));
+    let { viewer, stage } = await stageOf("Search results");
+    expect(counter()).toBe("1 / 2");
+    expect(viewer.querySelector(".cm-area .cm-pin")).toBeNull();
+
+    drag(stage, [20, 10], [80, 30]);
+    await user.type(within(viewer).getByRole("textbox"), "One{Enter}");
+    expect(page.list.map((comment) => [comment.anchor.demo, comment.text])).toEqual([
+      [2, "Old"],
+      [0, "One"],
+    ]);
+    expect(tool(viewer, "Undo")).toBeEnabled();
+
+    fireEvent.keyDown(stage, { key: "ArrowRight" });
+    ({ viewer, stage } = await stageOf("Empty state"));
+    expect(counter()).toBe("2 / 2");
+    expect(within(viewer).getByText("1", { selector: ".cm-area .cm-pin" })).toBeInTheDocument();
+    expect(tool(viewer, "Undo")).toBeDisabled();
+    fireEvent.keyDown(stage, { key: "z", metaKey: true });
+    expect(page.list).toHaveLength(2);
+    drag(stage, [20, 10], [80, 30]);
+    await user.type(within(viewer).getByRole("textbox"), "Two{Enter}");
+    expect(page.list.at(-1)).toMatchObject({ anchor: { kind: "region", demo: 2 }, text: "Two" });
+
+    fireEvent.keyDown(stage, { key: "ArrowLeft" });
+    ({ viewer, stage } = await stageOf("Search results"));
+    expect(within(viewer).getByText("2", { selector: ".cm-area .cm-pin" })).toBeInTheDocument();
+    expect(tool(viewer, "Undo")).toBeDisabled();
+    fireEvent.keyDown(stage, { key: "z", metaKey: true });
+    expect(page.list.map((comment) => comment.text)).toEqual(["Old", "One", "Two"]);
+  });
+
+  it("opens the page's Comment on image at its own screenshot", async () => {
+    setupGallery();
+    const user = userEvent.setup();
+    const whole = await screen.findAllByRole("button", { name: "Comment on image" });
+    expect(whole).toHaveLength(2);
+    await user.click(whole[1]!);
+    expect(screen.getByRole("dialog", { name: "Empty state" })).toBeInTheDocument();
+    expect(counter()).toBe("2 / 2");
+    expect(within(screen.getByRole("dialog")).getByRole("textbox")).toHaveFocus();
   });
 });

@@ -1,7 +1,3 @@
-//! Derived settle: an accepted delivery closes its step with no agent action,
-//! and a step in review is never late. Built from explicit events in memory;
-//! the approved seeds stay untouched.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -54,7 +50,6 @@ struct World {
 }
 
 impl World {
-    /// A declared project with step `x` and its dependent `y`.
     fn new() -> Self {
         let mut world = Self {
             events: Vec::new(),
@@ -218,14 +213,12 @@ fn an_accept_with_no_later_agent_event_is_done_and_unblocks_dependents() {
     assert_eq!(eta.late_by_s, 0);
     assert_eq!(y(&state).gate, Gate::Open, "{:?}", y(&state).waits_on);
     assert!(y(&state).waits_on.is_empty());
-    // The finished step is no review row any more.
     assert!(
         project(&state)
             .needs_you
             .iter()
             .all(|row| row.source != id(delivery))
     );
-    // The serialized feature has no phase once it is done.
     let json = serde_json::to_value(x(&state)).expect("json");
     assert!(json.get("phase").is_none());
 }
@@ -308,12 +301,9 @@ fn a_send_back_is_open_and_its_review_wait_is_off_the_clock() {
     assert_eq!(x(&state).progress, Progress::Doing);
     assert_eq!(x(&state).phase, Some(Phase::SentBack));
     assert_ne!(y(&state).gate, Gate::Open);
-    // The review wait is taken out of the clock: anchored at the start, the
-    // ten-minute ETA bound moves by the five minutes in review.
     let eta = x(&state).eta.as_ref().expect("eta");
     assert_eq!(eta.paused_s, 300);
     assert!(!eta.paused);
-    // Back at work with a new estimate: plain doing again.
     world.pulse(attempt, true, 21);
     assert_eq!(x(&reduce_at(&world.events, 22)).phase, None);
 }
@@ -358,7 +348,6 @@ fn a_confirmation_after_the_accept_keeps_the_calibration_sample() {
 
 #[test]
 fn a_drop_after_the_accept_is_history_only_and_a_drop_before_stays() {
-    // An old CLI on another host drops after the owner accepted.
     let mut world = World::new();
     let attempt = world.start(1, &[]);
     let delivery = world.deliver(attempt, None, 5);
@@ -374,7 +363,6 @@ fn a_drop_after_the_accept_is_history_only_and_a_drop_before_stays() {
                 && diagnostic.code.as_deref() == Some("semantic_history"))
     );
 
-    // A drop before the verdict stays a drop, with no review row left.
     let mut world = World::new();
     let attempt = world.start(1, &[]);
     let delivery = world.deliver(attempt, None, 5);
@@ -392,7 +380,6 @@ fn a_drop_after_the_accept_is_history_only_and_a_drop_before_stays() {
     assert_eq!(x(&reduce_at(&world.events, 30)).progress, Progress::Dropped);
 }
 
-/// Every permutation of `tail` appended to `head` reduces to one state.
 fn converges(head: &[Event], tail: &[Event], minute: u64) -> State {
     let mut tail = tail.to_vec();
     let mut states = Vec::new();
@@ -424,7 +411,6 @@ fn a_drop_and_a_concurrent_accept_give_one_state_on_every_host() {
     let attempt = world.start(1, &[]);
     let delivery = world.deliver(attempt, None, 5);
     let head = world.events.clone();
-    // Same minute, two hosts, neither saw the other.
     world.status(attempt, "dropped", 10);
     world.review(OPERATOR2, delivery, "accept", &[], 10);
     let tail = world.events[head.len()..].to_vec();

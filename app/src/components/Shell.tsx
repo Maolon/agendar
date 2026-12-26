@@ -1,50 +1,48 @@
+import { Skeleton } from "./Skeleton";
 import { tx } from "../i18n";
 import { shortcut } from "../state/shortcut";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from "react";
 import type { ApiError } from "../api/client";
 import type { Snapshot, WindowChrome } from "../api/types";
 import { ClientContext } from "../api/store";
 import { useGlassRegions, useWindowActive } from "../hooks/useWindowChrome";
+import { viewTransitionKey } from "../motion";
 import type { SearchTarget } from "../state/search";
 import type { Selection } from "../state/ui";
 import { Icon } from "./Icon";
 import { Search } from "./Search";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, type NowSection } from "./Sidebar";
+import { shortProjectTitle } from "./TrayPopover";
 
 interface ShellProps {
   snapshot: Snapshot | null;
   phase: "loading" | "ready" | "stale" | "error";
   error: ApiError | null;
-  /** Text in the search field. */
   filter: string;
   selection: Selection | null;
   quietOpen: boolean;
   devFixture: boolean;
-  /** Motion is allowed right now; a pulse flashes a track segment. */
   motion: boolean;
-  /** `${project}/${node}` keys pulsed in the latest batch. */
   pulses: ReadonlySet<string>;
   searchRef: RefObject<HTMLInputElement | null>;
   onFilter: (text: string) => void;
-  /** Open one search result. */
   onSearchOpen?: (target: SearchTarget) => void;
-  onSelect: (selection: Selection) => void;
+  onSelect: (selection: Selection | null) => void;
+  onSelectStep?: (project: string, node: string) => void;
   onToggleQuiet: () => void;
   onOpenSettings?: () => void;
   settingsOpen?: boolean;
-  /** Flip the stored motion preference. */
   onRefresh: () => void;
-  /** How this window paints its chrome (overlay title bar, glass or solid). */
   chrome?: WindowChrome;
   children: ReactNode;
 }
 
 export const PANE_DEFAULT = 330;
 export const PANE_MIN = 200;
-/** Icon-only sidebar: dragging below halfway to PANE_MIN snaps here. */
 export const PANE_RAIL = 88;
 export const PANE_MAX = 520;
+export const NARROW_WIDTH = 900;
 const PANE_KEY = "agendar.pane.width";
 const COLLAPSED_KEY = "agendar.pane.collapsed";
 
@@ -61,7 +59,6 @@ function store(key: string, value: string): void {
   try {
     window.localStorage.setItem(key, value);
   } catch {
-    /* Private mode or a full store: the layout simply is not remembered. */
   }
 }
 
@@ -70,47 +67,58 @@ export function clampPane(width: number): number {
   return Math.round(Math.min(PANE_MAX, Math.max(PANE_MIN, width)));
 }
 
-/** One keyboard step; the rail and the narrowest full sidebar are one step apart. */
 function stepPane(width: number, wider: boolean): number {
   if (wider && width === PANE_RAIL) return PANE_MIN;
   if (!wider && width === PANE_MIN) return PANE_RAIL;
   return clampPane(width + (wider ? 16 : -16));
 }
 
-/**
- * The left pane's width and whether it is hidden, remembered on this
- * computer only (window layout, never shared state).
- */
+function isNarrow(): boolean {
+  return typeof window !== "undefined" && window.innerWidth <= NARROW_WIDTH;
+}
+
 function usePane() {
   const [width, setWidth] = useState(() => clampPane(storedNumber(PANE_KEY, PANE_DEFAULT)));
-  const [collapsed, setCollapsed] = useState(() => {
+  const [chosen, setChosen] = useState(() => {
     try {
       return window.localStorage.getItem(COLLAPSED_KEY) === "1";
     } catch {
       return false;
     }
   });
+  const [narrow, setNarrow] = useState(isNarrow);
+  const [peek, setPeek] = useState(false);
   useEffect(() => store(PANE_KEY, String(width)), [width]);
-  useEffect(() => store(COLLAPSED_KEY, collapsed ? "1" : "0"), [collapsed]);
+  useEffect(() => store(COLLAPSED_KEY, chosen ? "1" : "0"), [chosen]);
+  useEffect(() => {
+    function onResize() {
+      const next = isNarrow();
+      setNarrow(next);
+      if (!next) setPeek(false);
+    }
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const collapsed = narrow ? !peek : chosen;
+  const toggle = useCallback(() => {
+    if (isNarrow()) setPeek((value) => !value);
+    else setChosen((value) => !value);
+  }, []);
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.isComposing) return;
       if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
         event.preventDefault();
-        setCollapsed((value) => !value);
+        toggle();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
-  return { width, setWidth, collapsed, setCollapsed };
+  }, [toggle]);
+  const settle = useCallback(() => setPeek(false), []);
+  return { width, setWidth, collapsed, narrow, toggle, settle };
 }
 
-/**
- * Main window: a floating sidebar and one toolbar row. On macOS the traffic
- * lights sit inside the sidebar (overlay title bar) and, on macOS 26+, native
- * Liquid Glass shows through the sidebar and the toolbar capsules.
- */
 export function Shell({
   snapshot,
   phase,
@@ -125,6 +133,7 @@ export function Shell({
   onFilter,
   onSearchOpen,
   onSelect,
+  onSelectStep,
   onToggleQuiet,
   onOpenSettings,
   settingsOpen,
@@ -140,9 +149,29 @@ export function Shell({
   const windowActive = useWindowActive();
   useGlassRegions(client, rootRef, glass, `${pane.collapsed}:${snapshot ? 1 : 0}:${devFixture}`);
   const dragging = useRef(false);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const viewKey = viewTransitionKey(selection);
+  const shownView = useRef(viewKey);
+  useLayoutEffect(() => {
+    if (shownView.current === viewKey) return;
+    shownView.current = viewKey;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [viewKey]);
+  const crumbProject =
+    selection?.kind === "project" && snapshot ? snapshot.state.projects[selection.id]?.summary : undefined;
   const layout = {
     "--pane": pane.collapsed ? "0px" : `${pane.width}px`,
   } as CSSProperties;
+  function jumpTo(section: NowSection) {
+    const target = mainRef.current?.querySelector<HTMLElement>(`[data-dash="${section}"]`);
+    if (!target) return;
+    target.scrollIntoView?.({ block: "start", behavior: motion ? "smooth" : "auto" });
+    if (pane.narrow) pane.settle();
+  }
+  function pick(next: Selection | null) {
+    onSelect(next);
+    if (pane.narrow) pane.settle();
+  }
   function onGripDown(event: ReactPointerEvent<HTMLDivElement>) {
     dragging.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -160,10 +189,12 @@ export function Shell({
     <div
       ref={rootRef}
       className={`win${pane.collapsed ? " pane-collapsed" : ""}`}
+      data-narrow={pane.narrow ? "" : undefined}
       style={layout}
       data-material={glass ? "glass" : "solid"}
       data-overlay={chrome?.overlay_titlebar ? "true" : "false"}
       data-inactive={windowActive ? undefined : ""}
+      data-motion={motion ? "on" : "off"}
     >
       <div className="wbody">
         {snapshot ? (
@@ -173,20 +204,33 @@ export function Shell({
             quietOpen={quietOpen}
             motion={motion}
             pulses={pulses}
-            onSelect={onSelect}
+            onSelect={pick}
+            onJump={jumpTo}
+            {...(onSelectStep
+              ? {
+                  onSelectStep: (project: string, node: string) => {
+                    onSelectStep(project, node);
+                    if (pane.narrow) pane.settle();
+                  },
+                }
+              : {})}
             onToggleQuiet={onToggleQuiet}
             {...(onOpenSettings ? { onOpenSettings } : {})}
             settingsOpen={settingsOpen === true}
           />
         ) : (
           <aside className="side">
+            <div className="side-drag" data-tauri-drag-region="deep" aria-hidden="true" />
             <div className="side-scroll">
               <div className="gh">
-                Needs you <span className="n">…</span>
+                {tx("side.needs")} <span className="n">…</span>
               </div>
-              <div className="empty-row">{tx("shell.loading")}</div>
+              <Skeleton shape="list" label={tx("shell.loading")} />
             </div>
           </aside>
+        )}
+        {pane.collapsed ? null : (
+          <div className="side-top-gutter" data-tauri-drag-region="deep" aria-hidden="true" />
         )}
         {pane.collapsed ? null : (
           <div
@@ -211,17 +255,38 @@ export function Shell({
           />
         )}
         <div className="maincol">
-          <div className="toolbar" data-tauri-drag-region>
-            <button
-              type="button"
-              className="icon-btn cap"
-              aria-label={pane.collapsed ? tx("shell.show_sidebar") : tx("shell.hide_sidebar")}
-              aria-pressed={!pane.collapsed}
-              title={`${pane.collapsed ? tx("shell.show_sidebar") : tx("shell.hide_sidebar")} (${shortcut("mod+\\")})`}
-              onClick={() => pane.setCollapsed((value) => !value)}
-            >
-              <Icon name="columns-2" />
-            </button>
+          <div className="toolbar" data-tauri-drag-region="deep">
+            <div className="toolbar-lead">
+              <button
+                type="button"
+                className="icon-btn cap"
+                aria-label={pane.collapsed ? tx("shell.show_sidebar") : tx("shell.hide_sidebar")}
+                aria-pressed={!pane.collapsed}
+                title={`${pane.collapsed ? tx("shell.show_sidebar") : tx("shell.hide_sidebar")} (${shortcut("mod+\\")})`}
+                onClick={pane.toggle}
+              >
+                <Icon name="columns-2" />
+              </button>
+              {crumbProject || selection?.kind === "inbox" ? (
+                <nav className="crumbs" aria-label={tx("shell.breadcrumb")}>
+                  <button type="button" className="crumb-home" onClick={() => onSelect(null)}>
+                    {tx("side.overview")}
+                  </button>
+                  <span className="crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                  {crumbProject ? (
+                    <span className="crumb-here" aria-current="page" title={crumbProject.title}>
+                      {shortProjectTitle(crumbProject.title)}
+                    </span>
+                  ) : (
+                    <span className="crumb-here" aria-current="page">
+                      {tx("side.inbox")}
+                    </span>
+                  )}
+                </nav>
+              ) : null}
+            </div>
             <Search
               inputRef={searchRef}
               value={filter}
@@ -229,23 +294,22 @@ export function Shell({
               snapshot={snapshot}
               onOpen={(target) => onSearchOpen?.(target)}
             />
-            <div data-tauri-drag-region />
+            <div />
           </div>
           {devFixture ? (
             <div className="dev-banner" data-testid="fixture-banner" role="note">
-              Fixture data — development only. No Vault is connected.
+              {tx("shell.fixture")}
             </div>
           ) : null}
-        <main className="main">
+        <main className="main" ref={mainRef}>
           {stale ? (
             <div className="stale" role="status">
               <Icon name="alert-triangle" />
               <span className="grow">
-                Showing the last state{error ? ` — ${error.message}` : ""}. Actions are disabled
-                until this refreshes.
+                {error ? tx("shell.stale_error", { error: error.message }) : tx("shell.stale")}
               </span>
               <button type="button" className="link" onClick={onRefresh}>
-                Refresh
+                {tx("shell.refresh")}
               </button>
             </div>
           ) : null}

@@ -1,23 +1,15 @@
-//! Local data-root layout and Vault/data separation.
-//!
-//! The data root holds identity, config, preferences and the derived
-//! per-Vault state (index, runtime journal, locks, pending blobs, temporary
-//! staging). None of it may live inside the Vault; the checks here run before
-//! any local directory or database file is created and again after creation, so
-//! an alias or symlink cannot silently place derived state in the synced tree.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::VaultId;
+use crate::vault::paths::{Vault, validate_overlay_root};
 
 use super::local_state::ensure_dir;
 
-/// A path as people and agents read it: on Windows without the `\\?\`
-/// verbatim prefix that `canonicalize` adds (`\\?\C:\x` becomes `C:\x`,
-/// `\\?\UNC\host\share` becomes `\\host\share`). Other paths are unchanged.
+pub const OVERLAY_DIR_ENV: &str = "AGENDAR_OVERLAY_DIR";
+
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -31,16 +23,12 @@ pub fn display_path(path: &Path) -> String {
     text.into_owned()
 }
 
-/// Local data root plus every derived path used by the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPaths {
     data_root: PathBuf,
 }
 
 impl LocalPaths {
-    /// Resolve a user-selected data root. Existing path components (including
-    /// symlinks) are canonicalized; missing trailing components are appended
-    /// lexically after checking that they are ordinary names.
     pub fn new(data_root: impl AsRef<Path>) -> Result<Self> {
         let resolved =
             resolve_directory(data_root.as_ref(), "/data-dir", "The local data directory")?;
@@ -49,9 +37,6 @@ impl LocalPaths {
         })
     }
 
-    /// Default local data root: the OS data directory followed by the app
-    /// identifier The caller still decides whether
-    /// this path is usable and never assumes it is selected.
     pub fn default_data_root() -> Result<PathBuf> {
         let base = directories::BaseDirs::new().ok_or_else(|| {
             AgendarError::new(
@@ -69,10 +54,6 @@ impl LocalPaths {
 
     pub fn identity_path(&self) -> PathBuf {
         self.data_root.join("identity.json")
-    }
-
-    pub fn identity_lock_path(&self) -> PathBuf {
-        self.data_root.join("identity.lock")
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -100,32 +81,40 @@ impl LocalPaths {
     }
 
     pub fn runtime_path(&self, vault: &VaultId) -> PathBuf {
-        self.vault_local_dir(vault).join("runtime.json")
+        self.vault_local_dir(vault).join("runtime.sqlite")
     }
 
     pub fn index_path(&self, vault: &VaultId) -> PathBuf {
         self.vault_local_dir(vault).join("index.sqlite")
     }
 
-    /// Reject a Vault whose canonical root equals, contains or is contained by
-    /// the canonical data root (including the `<data>/vaults` ancestor case).
+    pub fn peer_cache_dir(&self, vault: &VaultId) -> PathBuf {
+        self.data_root.join("peer-cache").join(vault.as_str())
+    }
+
+    pub fn resolve_overlay_root(&self, vault: &Vault) -> Result<Option<PathBuf>> {
+        if let Some(env_path) = std::env::var_os(OVERLAY_DIR_ENV)
+            && !env_path.is_empty()
+        {
+            return Ok(Some(validate_overlay_root(
+                vault.root(),
+                Path::new(&env_path),
+            )?));
+        }
+        let default_dir = self.peer_cache_dir(vault.id());
+        Ok(Some(validate_overlay_root(vault.root(), &default_dir)?))
+    }
+
     pub fn validate_against_vault_root(&self, vault_root: &Path) -> Result<()> {
         let vault = canonical_existing_directory(vault_root, "Vault")?;
         self.check_separation(&vault)
     }
 
-    /// The same separation check for a selected Vault that does not exist yet.
-    /// `project link` runs before `init` creates the Vault, so the path gets
-    /// the data-root treatment: existing components are canonicalized and
-    /// missing trailing components are appended lexically.
     pub fn validate_against_vault_selection(&self, vault_root: &Path) -> Result<()> {
         let vault = resolve_directory(vault_root, "/vault", "The Vault")?;
         self.check_separation(&vault)
     }
 
-    /// Reject a data root that already holds a Vault manifest, even when the
-    /// invocation selected no Vault: local config would land in the synced
-    /// tree.
     pub fn validate_not_a_vault(&self) -> Result<()> {
         if crate::vault::contains_vault_manifest(&self.data_root) {
             return Err(separation_error(
@@ -135,7 +124,6 @@ impl LocalPaths {
         Ok(())
     }
 
-    /// Equality and both nesting directions, applied to one canonical Vault.
     fn check_separation(&self, vault: &Path) -> Result<()> {
         if self.data_root == vault {
             return Err(separation_error(
@@ -155,13 +143,9 @@ impl LocalPaths {
         Ok(())
     }
 
-    /// Validate separation, then create and re-verify the per-Vault local
-    /// directories before any lock, journal or database file is written.
     pub fn ensure_layout(&self, vault_root: &Path, vault_id: &VaultId) -> Result<LocalLayout> {
         self.validate_against_vault_root(vault_root)?;
         let vault_path = canonical_existing_directory(vault_root, "Vault")?;
-        // The data root may not exist yet. Create it once, then verify it still
-        // resolves to the canonical directory recorded at construction.
         ensure_dir(&self.data_root)?;
         if self.data_root.canonicalize()? != self.data_root {
             return Err(AgendarError::validation_at(
@@ -188,7 +172,6 @@ impl LocalPaths {
     }
 }
 
-/// Local directories that must exist before a Vault mutation is admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalLayout {
     pub vault_local: PathBuf,
@@ -225,9 +208,6 @@ fn canonical_existing_directory(path: &Path, what: &str) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-/// Resolve a possibly-not-yet-created directory: canonicalize the nearest
-/// existing ancestor, then append the remaining ordinary components. `field`
-/// and `what` name the user-selected path in errors (data root or Vault).
 fn resolve_directory(path: &Path, field: &str, what: &str) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(AgendarError::validation_at(
@@ -291,8 +271,6 @@ fn resolve_directory(path: &Path, field: &str, what: &str) -> Result<PathBuf> {
     }
 }
 
-/// Create `directory`, rejecting aliases that resolve outside the data root or
-/// into the Vault before and after creation.
 fn create_dir_checked(directory: &Path, data_root: &Path, vault: &Path) -> Result<()> {
     let existing = nearest_existing(directory)?;
     let canonical_existing = existing.canonicalize()?;
@@ -330,9 +308,6 @@ fn create_dir_checked(directory: &Path, data_root: &Path, vault: &Path) -> Resul
             "The local data directory resolves inside the Vault.",
         ));
     }
-    // `ensure_dir` fsyncs the parent entry of every component it creates and
-    // re-syncs the deepest already-visible one, so each new
-    // `<vaults>/<id>/<dir>` entry is durable without a second sync.
     Ok(())
 }
 

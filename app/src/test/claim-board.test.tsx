@@ -5,9 +5,7 @@ import { ClientContext } from "../api/store";
 import type { ClaimState, Correction, FeatureState, ProjectState, Snapshot } from "../api/types";
 import { Corrections } from "../components/Corrections";
 import { squareState } from "../components/PlanMap";
-import { workSplit } from "../components/ProjectOverview";
 import { nodeDisplay } from "../graph/display";
-import { statusWeight } from "../state/claim";
 import { nowBoard } from "../state/now";
 import { Brief } from "../views/Brief";
 import { EVALUATED_AT, FakeClient, makeDelivery, makeNeed, makeProject, makeSnapshot, ulid } from "./fixtures";
@@ -59,7 +57,6 @@ function snapshotOf(value: ProjectState): Snapshot {
 
 const SILENT: Correction = { rule: "silent", since: "2026-02-09T15:00:00.000Z", evidence: [ulid(1)] };
 
-/** One step in every place of the home-page mapping. */
 function mapped(): ProjectState {
   return project([
     feature("live", { liveness: "live", claim: claim("held", { last_word: "2026-02-10T14:58:00.000Z" }) }),
@@ -87,12 +84,13 @@ describe("home page mapping from the claim", () => {
     expect(quiet.lastWord).toBe("2026-02-10T14:20:00.000Z");
     expect(board.moving.find((item) => item.feature.node === "live")!.lastWord).toBeUndefined();
     const stalled = Object.fromEntries(board.stalled[0]!.steps.map((item) => [item.feature.node, item.agent]));
-    expect(stalled).toEqual({ stalled: "silent", free: "abandoned", back: "sent_back" });
-    // Held because its agent waits on its own question: under that question.
+    expect(stalled).toEqual({ stalled: "silent", back: "sent_back" });
+    expect(board.unattended[0]?.steps.map((step) => step.feature.node)).toEqual(["free"]);
     expect(board.needs[0]!.waiting).toEqual(["asking"]);
   });
 
-  it("says why, tersely, and marks a correction", () => {
+  it("says why, tersely, and marks a correction", async () => {
+    const user = userEvent.setup();
     const snapshot = snapshotOf(mapped());
     snapshot.needs = [makeNeed({ id: "decide-other", source: ASK, node: "elsewhere", unblocks: [] })];
     render(
@@ -101,7 +99,12 @@ describe("home page mapping from the claim", () => {
       </ClientContext.Provider>,
     );
     const row = (node: string) => document.querySelector<HTMLElement>(`[data-feat="alpha/${node}"]`)!;
-    expect(within(row("quiet")).getByText(/last word 40m ago/)).toBeInTheDocument();
+    await user.click(row("quiet"));
+    expect(screen.getByText(/last word 40m ago/)).toBeInTheDocument();
+    const fold = document.querySelector<HTMLDetailsElement>('[data-dash="unattended"]')!;
+    expect(fold.open).toBe(false);
+    await user.click(fold.querySelector("summary")!);
+    expect(fold.open).toBe(true);
     expect(within(row("quiet")).getByText(/host last heard 2d ago/)).toBeInTheDocument();
     expect(within(row("stalled")).getByText("no word for 3h")).toBeInTheDocument();
     expect(within(row("free")).getByText("abandoned 1d ago · open to any agent")).toBeInTheDocument();
@@ -127,28 +130,8 @@ describe("the same claim on the plan and the graph", () => {
     expect(nodeDisplay({ id: "feature:quiet", kind: "feature", label: "quiet", feature: "quiet" } as never, quiet).dot).toBe(
       "doing",
     );
-    expect(statusWeight(quiet)).toBe("muted");
-    expect(statusWeight(free)).toBe("marked");
-    expect(statusWeight(feature("live", { liveness: "live", claim: claim("held") }))).toBe("solid");
   });
 
-  it("splits the work left by who stands behind it", () => {
-    expect(
-      workSplit({
-        open_steps: 29,
-        in_progress: 2,
-        abandoned: 1,
-        not_started: 26,
-        agents: 1,
-        work_ms: [1, 2],
-        step_ms: [1, 2],
-        basis_steps: 3,
-      }),
-    ).toBe(" · 2 in progress · 1 abandoned · 26 not started");
-    expect(workSplit({ open_steps: 1, not_started: 1, agents: 0, work_ms: [1, 2], step_ms: [1, 2], basis_steps: 3 })).toBe(
-      " · 1 not started",
-    );
-  });
 });
 
 describe("N corrected", () => {

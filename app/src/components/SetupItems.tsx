@@ -1,8 +1,8 @@
+import { Skeleton } from "./Skeleton";
 import { tx } from "../i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { InstallPlan } from "../api/types";
 import {
-  SKILL_INSTALL_COMMAND,
   type ActionState,
   type LoadState,
   type NotificationChoice,
@@ -10,8 +10,13 @@ import {
 } from "../state/setup";
 import { Fold } from "./Fold";
 import { Icon } from "./Icon";
+import {
+  SkillInstallButton,
+  SkillNote,
+  StatusBadge,
+  type SkillStatus,
+} from "./SkillControl";
 
-/** The destination an action reported, or a plain fallback when it reported none. */
 function detailOf(action: ActionState, fallback: string): string {
   return action.status === "done" && action.detail ? action.detail : fallback;
 }
@@ -24,7 +29,6 @@ function FailureLine({
 }: {
   message: string;
   hint?: string;
-  /** User actions may move focus here. A plan that loads on its own must not. */
   focus?: boolean;
   children?: ReactNode;
 }) {
@@ -59,9 +63,7 @@ function PlanNote({
 }) {
   if (plan.status === "loading") {
     return (
-      <p className="setup-note" role="status">
-        {tx("si.checking")}
-      </p>
+      <Skeleton shape="line" label={tx("si.checking")} />
     );
   }
   if (plan.status === "error") {
@@ -80,10 +82,6 @@ function PlanNote({
   );
 }
 
-/**
- * Result of one explicit action. A success moves focus to its message so a
- * screen reader hears what changed; a failure keeps the item's own retry.
- */
 function ActionNote({
   action,
   done,
@@ -157,7 +155,6 @@ function CopyCommand({ command }: { command: string }) {
 
 type ItemMode = "choice" | "detected" | "connected" | "unverified";
 
-/** One optional connection: its own checkbox, review and explicit action. */
 function OptionalItem({
   id,
   title,
@@ -177,7 +174,6 @@ function OptionalItem({
   checked: boolean;
   onCheck: (checked: boolean) => void;
   mode: ItemMode;
-  /** Why a detected, just-connected, or unverified control cannot be toggled. */
   explanation?: string;
   busy?: boolean;
   children: ReactNode;
@@ -310,131 +306,24 @@ export function CommandLineItem({ tool }: { tool: ToolConnection }) {
   );
 }
 
-/**
- * Advanced: Claude Code hooks. The Skill already covers Claude Code; hooks add
- * automatic inbox delivery at session start, after tools and on stop. Same
- * review-then-consent contract as the command line.
- */
-interface HooksCopy {
-  id: string;
-  title: string;
-  description: string;
-  noun: string;
-  install: string;
-}
-
-function skillHooks(): HooksCopy {
-  return {
-    id: "setup-hooks",
-    title: tx("si.hooks.title"),
-    description: tx("si.hooks.desc"),
-    noun: "Claude Code hooks",
-    install: tx("si.hooks.install"),
-  };
-}
-
-function observeHooks(): HooksCopy {
-  return {
-    id: "setup-observe-hooks",
-    title: tx("agents.observe"),
-    description: tx("si.observe.desc"),
-    noun: tx("si.observe.noun"),
-    install: tx("agents.observe"),
-  };
-}
-
-export function HooksItem({ tool }: { tool: ToolConnection }) {
-  return <HookSetItem tool={tool} copy={skillHooks()} />;
-}
-
-export function ObserveHooksItem({ tool }: { tool: ToolConnection }) {
-  return <HookSetItem tool={tool} copy={observeHooks()} />;
-}
-
-function HookSetItem({ tool, copy }: { tool: ToolConnection; copy: HooksCopy }) {
-  const plan = tool.plan.status === "ready" ? tool.plan.value : undefined;
-  const reviewable = tool.checked && plan !== undefined && tool.detection === "absent";
-  const checkLabel =
-    tool.detection === "detected"
-      ? tx("si.hooks.installed", { noun: copy.noun })
-      : tool.detection === "connected"
-        ? tx("si.hooks.installed_now", { noun: copy.noun })
-        : tool.detection === "unverified"
-          ? tx("si.hooks.unverified", { noun: copy.noun })
-          : copy.install;
-  const explanation =
-    tool.detection === "detected"
-      ? tx("si.hooks.x_detected")
-      : tool.detection === "connected"
-        ? tx("si.hooks.x_connected")
-        : tool.detection === "unverified"
-          ? tx("si.hooks.x_unv")
-          : undefined;
+export function SkillItem({ skill }: { skill: SkillStatus }) {
   return (
-    <OptionalItem
-      id={copy.id}
-      title={copy.title}
-      description={copy.description}
-      checkLabel={checkLabel}
-      checked={tool.checked}
-      onCheck={tool.setChecked}
-      mode={itemMode(tool.detection)}
-      {...(explanation ? { explanation } : {})}
-      busy={tool.plan.status === "loading" || tool.action.status === "pending"}
+    <section
+      className="setup-item"
+      aria-labelledby="setup-agent-skill-title"
+      aria-busy={skill.busy ? true : undefined}
     >
-      <PlanNote plan={tool.plan} label={tx("si.settings_file")} value={plan?.settings_path} onRetry={tool.retry} />
-      {reviewable && plan ? (
-        <div className="setup-review">
-          <p>{tx("si.hooks.review")}</p>
-          <ul className="setup-points">
-            {plan.changes.map((change) => (
-              <li key={`${change.event}:${change.command}`}>
-                <b>{change.event}</b> · <code>{change.command}</code>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-      {reviewable ? (
-        <div className="acts">
-          <button
-            type="button"
-            className="btn"
-            disabled={!tool.canInstall}
-            onClick={() => void tool.install()}
-          >
-            {tx("si.hooks.button")}
-          </button>
-        </div>
-      ) : null}
-      <ActionNote
-        action={tool.action}
-        done={tx("si.hooks.done", { where: detailOf(tool.action, tx("si.cc_settings")) })}
-        onRetry={tool.retry}
-        retryLabel={tx("setup.check_again")}
-      />
-    </OptionalItem>
-  );
-}
-
-/**
- * The agent skill comes from the standard Agent Skills installer, not from
- * Agendar. This item only shows that command: it never writes, detects or
- * claims skill files.
- */
-export function SkillItem() {
-  return (
-    <section className="setup-item" aria-labelledby="setup-agent-skill-title">
       <div className="setup-item-head">
         <h2 id="setup-agent-skill-title">{tx("agents.skill")}</h2>
+        {skill.badge ? <StatusBadge tone={skill.tone}>{skill.badge}</StatusBadge> : null}
       </div>
-      <p className="setup-item-desc">
-        {tx("si.skill.desc")}
-      </p>
-      <CopyCommand command={SKILL_INSTALL_COMMAND} />
-      <p className="setup-note">
-        {tx("si.skill.node")}
-      </p>
+      <p className="setup-item-desc">{tx("agents.skill.hint")}</p>
+      {skill.canInstall ? (
+        <div className="acts">
+          <SkillInstallButton skill={skill} />
+        </div>
+      ) : null}
+      <SkillNote skill={skill} />
     </section>
   );
 }

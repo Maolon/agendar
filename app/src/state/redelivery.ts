@@ -1,9 +1,3 @@
-/**
- * A redelivery against the delivery it replaces: pure comparisons for the
- * "Since your send-back" section. Demos match by kind and bytes (a diff also
- * by commit); disclosure lines match by exact string, per column.
- */
-
 import { tx } from "../i18n";
 import type {
   DeliveryState,
@@ -17,7 +11,6 @@ import type {
 import { commentLabel, diffLineLabel } from "./comments";
 import { demoAlt, demoUrl } from "./delivery";
 
-/** The previous delivery and its send-back, when this one answers it. */
 export interface Redelivery {
   previous: DeliveryState;
   note: SentBackNote;
@@ -36,7 +29,6 @@ function sha(value: unknown): string {
   return typeof digest === "string" ? digest : "";
 }
 
-/** What makes two demos the same: kind, blob(s), and for a diff the commit. */
 export function demoKey(demo: Demo): string {
   const body = demo.body ?? {};
   const parts: string[] = [demo.kind];
@@ -48,13 +40,10 @@ export function demoKey(demo: Demo): string {
 }
 
 export interface DemoDelta {
-  /** Per current demo: unchanged from the previous delivery, or new. */
   marks: ("same" | "new")[];
-  /** Previous demos with no match in this delivery. */
   dropped: number;
 }
 
-/** Match demos one to one, so a repeated demo counts once per copy. */
 export function compareDemos(current: Demo[], previous: Demo[]): DemoDelta {
   const left = previous.map(demoKey);
   const marks = current.map((demo) => {
@@ -67,9 +56,7 @@ export function compareDemos(current: Demo[], previous: Demo[]): DemoDelta {
 }
 
 export interface ColumnDelta {
-  /** Indices of this column's lines not in the previous column. */
   added: number[];
-  /** Previous lines no longer present, in their old order. */
   removed: string[];
 }
 
@@ -95,13 +82,10 @@ export function compareDisclosure(current: Disclosure, previous: Disclosure): Di
   };
 }
 
-/** One row of the section: the reason, a comment, or an overall note. */
 export interface SinceRow {
   kind: "reason" | "comment" | "note";
-  /** The comment's 1-based number. */
   n?: number;
   comment?: ReviewComment;
-  /** What the human wrote; empty for an overall note. */
   text: string;
   reply?: string;
 }
@@ -126,7 +110,6 @@ export function sinceRows(note: SentBackNote, replies: DeliveryState["replies"])
   return rows;
 }
 
-/** "validate.rs:840", "Transcript 2, line 12", "Screenshot 1, area". */
 export function placeLabel(anchor: ReviewAnchor, demos: Demo[]): string {
   if (anchor.kind === "diff_line") return diffLineLabel(anchor.file, anchor.side, anchor.line);
   if (anchor.kind === "transcript_line") {
@@ -138,13 +121,10 @@ export function placeLabel(anchor: ReviewAnchor, demos: Demo[]): string {
   return commentLabel(anchor, demos);
 }
 
-/** The quoted line of a comment, if its anchor carries one. */
 export function anchorQuote(anchor: ReviewAnchor): string | undefined {
-  // The stored line keeps its code indentation; one line shows it bare.
   return anchor.kind === "region" ? undefined : anchor.quote.trim() || undefined;
 }
 
-/** A one-line name for a demo: its alt text, a kind, or a link. */
 export function demoLabel(demo: Demo): string {
   const body = demo.body ?? {};
   if (demo.kind === "screenshot") return demoAlt(demo);

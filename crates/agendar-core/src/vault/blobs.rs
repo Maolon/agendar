@@ -1,11 +1,3 @@
-//! Verified, create-only content-addressed blobs.
-//!
-//! Publication is serialized per `(vault, project, host, sha256, ext)` with an
-//! outside-Vault lock and one durable publication journal. Only the lock owner
-//! may finish a partial target; contenders wait briefly, verify the completed
-//! bytes and reuse them. A partial target without a journal is corruption and
-//! is never overwritten or truncated.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,16 +36,12 @@ struct PublicationJournal {
     sha256: Sha256,
     ext: BlobExt,
     bytes: u64,
-    /// Bare staging file name inside the local `tmp` directory. Never a path:
-    /// the resolved location is validated under exactly `layout.tmp` before any
-    /// read or cleanup, including completed-journal recovery.
     staged_name: String,
     target_path: String,
     published: u64,
     complete: bool,
 }
 
-/// Path of the shared publication lock for one blob target.
 pub fn blob_lock_path(
     local: &LocalPaths,
     vault: &Vault,
@@ -73,7 +61,6 @@ pub fn blob_lock_path(
         .join(format!("blob-{}.lock", key_hash(vault, &key)))
 }
 
-/// Path of the durable publication journal for one blob target.
 pub fn blob_journal_path(
     local: &LocalPaths,
     vault: &Vault,
@@ -105,9 +92,6 @@ fn key_hash(vault: &Vault, key: &PublicationKey) -> Sha256 {
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// Stream `input` into a staged local file and publish it as a create-only
-/// Vault blob. Existing identical bytes are reused; existing different bytes
-/// are never overwritten.
 pub fn put_blob(
     vault: &Vault,
     local: &LocalPaths,
@@ -174,7 +158,6 @@ pub fn put_blob(
         }
     })();
 
-    // Keep the staged file only while a journal references it.
     let staged_is_referenced = read_json_value(&journal_path)
         .ok()
         .flatten()
@@ -186,55 +169,152 @@ pub fn put_blob(
         })
         .is_some_and(|referenced| referenced == staged.name);
     if !staged_is_referenced {
-        // A leftover staged file is harmless local garbage; never turn a
-        // successful publication into an error because cleanup failed.
         let _ = remove_if_present(&staged.path);
     }
     result
 }
 
-/// Read and verify a blob. Missing or partially hydrated media is pending
-/// media, never Seen; only a publication or recovery path that establishes a
-/// conflicting local target calls the bytes corrupt.
 pub fn read_blob(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> Result<Vec<u8>> {
+    let overlay = vault.existing_overlay_root()?;
+    read_blob_and_path(vault, overlay, project, blob).map(|(bytes, _)| bytes)
+}
+
+pub fn read_blob_with_overlay(
+    vault: &Vault,
+    overlay_root: Option<&Path>,
+    project: &ProjectSlug,
+    blob: &BlobRef,
+) -> Result<Vec<u8>> {
+    let validated = overlay_root
+        .map(|root| crate::vault::paths::validate_overlay_root(vault.root(), root))
+        .transpose()?;
+    let existing = match validated.as_deref() {
+        Some(path) => match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(blob_corrupt("overlay root is not a regular directory"));
+                }
+                Some(path)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        },
+        None => None,
+    };
+    read_blob_and_path(vault, existing, project, blob).map(|(bytes, _)| bytes)
+}
+
+pub fn verified_blob_path(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> Result<PathBuf> {
+    let overlay = vault.existing_overlay_root()?;
+    read_blob_and_path(vault, overlay, project, blob).map(|(_, path)| path)
+}
+
+fn read_blob_and_path(
+    vault: &Vault,
+    overlay_root: Option<&Path>,
+    project: &ProjectSlug,
+    blob: &BlobRef,
+) -> Result<(Vec<u8>, PathBuf)> {
+    read_blob_and_path_with_bits(
+        vault,
+        overlay_root,
+        project,
+        blob,
+        crate::index::source_reads::placeholder_bits,
+    )
+}
+
+fn read_blob_and_path_with_bits(
+    vault: &Vault,
+    overlay_root: Option<&Path>,
+    project: &ProjectSlug,
+    blob: &BlobRef,
+    vault_bits: impl Fn(&fs::Metadata) -> crate::index::source_reads::PlaceholderBits,
+) -> Result<(Vec<u8>, PathBuf)> {
     blob.validate("/blob")?;
     let relative = blob_relative_path(project, &blob.host, &blob.sha256, blob.ext);
     let path = contained_path(vault.root(), &relative)
         .map_err(|_| blob_corrupt("blob path is not contained in the Vault"))?;
-    let metadata = match fs::symlink_metadata(&path) {
+    let pending_error = match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(blob_corrupt("blob is not a regular file"));
+            }
+            if crate::index::source_reads::content_not_local(vault_bits(&metadata))
+                && let Some(overlay) = overlay_root
+                && let Some(hit) = try_read_overlay_blob(overlay, &relative, blob)?
+            {
+                return Ok(hit);
+            }
+            if metadata.len() != blob.bytes {
+                media_pending("blob_pending_length")
+            } else {
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        if bytes.len() as u64 == blob.bytes
+                            && Sha256::from_bytes(&bytes) == blob.sha256
+                        {
+                            return Ok((bytes, path));
+                        }
+                        media_pending("blob_pending_digest")
+                    }
+                    Err(error) => {
+                        let mapped = AgendarError::from(error);
+                        if mapped.detail() == Some("icloud_not_downloaded") {
+                            if let Some(overlay) = overlay_root
+                                && let Some(hit) = try_read_overlay_blob(overlay, &relative, blob)?
+                            {
+                                return Ok(hit);
+                            }
+                            return Err(mapped);
+                        }
+                        return Err(mapped);
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => media_pending("blob_missing"),
+        Err(error) => return Err(error.into()),
+    };
+
+    if let Some(overlay) = overlay_root
+        && let Some(hit) = try_read_overlay_blob(overlay, &relative, blob)?
+    {
+        return Ok(hit);
+    }
+    Err(pending_error)
+}
+
+fn try_read_overlay_blob(
+    overlay: &Path,
+    relative: &str,
+    blob: &BlobRef,
+) -> Result<Option<(Vec<u8>, PathBuf)>> {
+    let overlay_path = contained_path(overlay, relative)
+        .map_err(|_| blob_corrupt("overlay blob path is not contained in the overlay root"))?;
+    let metadata = match fs::symlink_metadata(&overlay_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(media_pending("blob_missing"));
+            return Ok(None);
         }
         Err(error) => return Err(error.into()),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(blob_corrupt("blob is not a regular file"));
+        return Err(blob_corrupt("overlay blob is not a regular file"));
     }
     if metadata.len() != blob.bytes {
-        // A lock-free reader cannot distinguish a remote partial hydration from
-        // a damaged local file; it reports pending media and lets the
-        // publication paths decide corruption.
-        return Err(media_pending("blob_pending_length"));
+        return Err(blob_corrupt("overlay blob has a different length"));
     }
-    let bytes = fs::read(&path)?;
+    let bytes = fs::read(&overlay_path)?;
+    if bytes.len() as u64 != blob.bytes {
+        return Err(blob_corrupt("overlay blob has a different length"));
+    }
     if Sha256::from_bytes(&bytes) != blob.sha256 {
-        return Err(media_pending("blob_pending_digest"));
+        return Err(blob_corrupt("overlay blob digest does not match"));
     }
-    Ok(bytes)
+    Ok(Some((bytes, overlay_path)))
 }
 
-/// The Vault file of `blob`, after its length and digest are verified (a
-/// half-synced or altered file is never handed to another program).
-pub fn verified_blob_path(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> Result<PathBuf> {
-    read_blob(vault, project, blob)?;
-    let relative = blob_relative_path(project, &blob.host, &blob.sha256, blob.ext);
-    contained_path(vault.root(), &relative)
-        .map_err(|_| blob_corrupt("blob path is not contained in the Vault"))
-}
-
-/// One staged publication input: a local temporary file whose name is the only
-/// reference the durable journal stores.
 struct StagedBlob {
     path: PathBuf,
     name: String,
@@ -279,8 +359,6 @@ fn stage_blob(tmp_dir: &Path, input: &mut dyn Read) -> Result<StagedBlob> {
     let (_file, path) = temporary
         .keep()
         .map_err(|error| AgendarError::from(error.error))?;
-    // The staging file name must be a durable `tmp` entry before any journal
-    // can reference it, otherwise a crash loses the bytes a recovery needs.
     sync_dir(tmp_dir)?;
     let name = path
         .file_name()
@@ -368,9 +446,6 @@ fn recover_publication(
     if journal.bytes == 0 || journal.bytes > MAX_BLOB_BYTES {
         return Err(blob_corrupt("publication journal has an invalid length"));
     }
-    // Validate the staging reference before any read or cleanup, including the
-    // completed-journal path: a damaged local journal must never authorize
-    // deleting event truth or anything outside the staging directory.
     let staged_path = staged_file_path(layout, &journal.staged_name)?;
     let target = contained_path(vault.root(), &journal.target_path)?;
     if let Some(parent) = journal
@@ -402,9 +477,6 @@ fn recover_publication(
     }
     let mut journal = journal.clone();
     if target_size == journal.bytes {
-        // A full-length target is verified directly, but the bytes may only be
-        // in the page cache: flush the target and its entry before the recovery
-        // material is retired.
         verify_target(&target, &key)?;
         sync_published_target(&target)?;
         complete_publication(layout, journal_path, &journal, &staged_path)?;
@@ -451,10 +523,6 @@ fn recover_publication(
     Ok(())
 }
 
-/// Resolve a journal's staging reference inside exactly `layout.tmp`.
-///
-/// The journal stores a bare file name; separators, `.`/`..`, absolute paths
-/// and control bytes are rejected before anything is read or removed.
 fn staged_file_path(layout: &LocalLayout, name: &str) -> Result<PathBuf> {
     let invalid = || {
         AgendarError::validation_at(
@@ -479,7 +547,6 @@ fn staged_file_path(layout: &LocalLayout, name: &str) -> Result<PathBuf> {
     Ok(layout.tmp.join(name))
 }
 
-/// Resolve and verify a staging file that must be readable before publication.
 fn verified_staged_file(layout: &LocalLayout, name: &str) -> Result<PathBuf> {
     let path = staged_file_path(layout, name)?;
     let metadata = fs::symlink_metadata(&path)
@@ -542,7 +609,6 @@ fn complete_publication(
     Ok(())
 }
 
-/// Flush the directory entry that names a finished blob target.
 fn sync_target_entry(target: &Path) -> Result<()> {
     if let Some(parent) = target.parent() {
         sync_dir(parent)?;
@@ -550,8 +616,6 @@ fn sync_target_entry(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Flush a verified target before its publication journal is retired: readable
-/// bytes in the page cache are not a completed publication.
 fn sync_published_target(target: &Path) -> Result<()> {
     let file = OpenOptions::new().append(true).open(target)?;
     file.sync_all()?;
@@ -652,4 +716,71 @@ fn blob_corrupt(detail: &str) -> AgendarError {
     AgendarError::new(ErrorCode::BlobCorrupt, "Blob is incomplete or corrupt.")
         .with_detail(detail)
         .with_hint("Inspect the blob; never overwrite or truncate Vault bytes.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::source_reads::{PlaceholderBits, SF_DATALESS};
+    use crate::vault::{SystemClock, UlidIdSource};
+
+    #[test]
+    fn unmaterialized_vault_blob_falls_back_to_verified_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let vault_dir = temp.path().join("vault");
+        let overlay_dir = temp.path().join("overlay");
+        fs::create_dir_all(&overlay_dir).expect("overlay dir");
+
+        let mut ids = UlidIdSource;
+        let vault = Vault::init(&vault_dir, &SystemClock, &mut ids)
+            .expect("vault init")
+            .with_overlay_root(&overlay_dir)
+            .expect("attach overlay");
+
+        let project = ProjectSlug::parse("demo").expect("project");
+        let host = HostId::parse("h-01j00000000000000000000001").expect("host");
+        let payload = b"# Report\nfast-path overlay bytes\n";
+        let sha256 = Sha256::from_bytes(payload);
+        let blob = BlobRef {
+            host: host.clone(),
+            sha256: sha256.clone(),
+            ext: BlobExt::Md,
+            bytes: payload.len() as u64,
+        };
+        let rel = blob_relative_path(&project, &host, &sha256, BlobExt::Md);
+        let vault_blob = vault.root().join(&rel);
+        let overlay_blob = vault.overlay_root().expect("canonical overlay").join(&rel);
+
+        fs::create_dir_all(vault_blob.parent().expect("vault parent")).expect("vault parent");
+        fs::write(&vault_blob, vec![0_u8; payload.len()]).expect("write placeholder");
+        fs::create_dir_all(overlay_blob.parent().expect("overlay parent")).expect("overlay parent");
+        fs::write(&overlay_blob, payload).expect("write overlay blob");
+
+        let dataless = |_: &fs::Metadata| PlaceholderBits {
+            st_flags: SF_DATALESS,
+            file_attributes: 0,
+        };
+
+        let (bytes, resolved) =
+            read_blob_and_path_with_bits(&vault, vault.overlay_root(), &project, &blob, dataless)
+                .expect("overlay fallback on dataless vault blob");
+        assert_eq!(bytes, payload);
+        assert_eq!(resolved, overlay_blob);
+
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xff;
+        fs::write(&overlay_blob, &tampered).expect("write tampered overlay");
+        let err =
+            read_blob_and_path_with_bits(&vault, vault.overlay_root(), &project, &blob, dataless)
+                .expect_err("tampered overlay rejected");
+        assert_eq!(err.code(), ErrorCode::BlobCorrupt);
+
+        fs::remove_file(&overlay_blob).expect("remove overlay blob");
+        fs::write(&vault_blob, payload).expect("materialize vault blob");
+        let (bytes, resolved) =
+            read_blob_and_path_with_bits(&vault, vault.overlay_root(), &project, &blob, dataless)
+                .expect("fall through to vault read when missing from overlay");
+        assert_eq!(bytes, payload);
+        assert_eq!(resolved, vault_blob);
+    }
 }

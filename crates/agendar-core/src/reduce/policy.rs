@@ -1,10 +1,3 @@
-//! Policy defaults, risk floors, the conservative heuristic scan and the pure
-//! `evaluate_policy` / `validate_card` entry points.
-//!
-//! The locked risk floor and ask-only routing are enforced here; speculation
-//! budgets are derived from the policy. The reducer never mutates policy from
-//! agent input.
-
 use std::collections::BTreeMap;
 
 use crate::error::{AgendarError, Result};
@@ -13,14 +6,12 @@ use crate::model::event::{Budget, BudgetUsage, PolicyCells, PolicyEvaluation, Po
 use crate::model::ids::{EventId, Mode, Reach, Reversibility, UtcTime};
 use crate::model::state::ProjectState;
 
-/// Locked default budget
 pub const DEFAULT_BUDGET: Budget = Budget {
     max_speculative_features: 10,
     max_pending_slices: 2,
     max_demo_gap_s: 14_400,
 };
 
-/// Balanced preset cells.
 pub const BALANCED_CELLS: PolicyCells = PolicyCells {
     easy_local: Mode::Auto,
     easy_wide: Mode::Assume,
@@ -48,7 +39,6 @@ pub const AUTOPILOT_CELLS: PolicyCells = PolicyCells {
     irreversible_wide: Mode::Ask,
 };
 
-/// The initial policy when no eligible `policy.set` exists.
 pub fn default_policy() -> PolicySet {
     PolicySet {
         preset: Preset::Balanced,
@@ -60,7 +50,6 @@ pub fn default_policy() -> PolicySet {
     }
 }
 
-/// Preset table lookup: cells and `allow_timeouts` for a named preset.
 pub fn preset_values(preset: Preset) -> Option<(PolicyCells, bool)> {
     match preset {
         Preset::Balanced => Some((BALANCED_CELLS, true)),
@@ -70,11 +59,6 @@ pub fn preset_values(preset: Preset) -> Option<(PolicyCells, bool)> {
     }
 }
 
-/// Replicated semantic validation of a `policy.set` body.
-///
-/// A named preset must match the frozen table exactly (cells and timeout
-/// setting); `custom` carries explicit fields. Irreversible cells stay locked to
-/// `ask` for every preset, including a custom policy that loosens them.
 pub fn validate_policy(value: &PolicySet) -> Result<()> {
     if let Some((cells, allow_timeouts)) = preset_values(value.preset) {
         if value.cells != cells {
@@ -126,8 +110,6 @@ const HEURISTIC_WORDS: [&str; 6] = [
 
 const HEURISTIC_COMMANDS: [&str; 2] = ["push --force", "rm -rf"];
 
-/// Lowercased, whitespace-normalized scans of the question, why-now and option
-/// text. Any match is returned once, in lexical order.
 pub fn heuristic_hits(card: &DecisionCard) -> Vec<String> {
     let mut pieces = vec![card.question.clone(), card.why_now.clone()];
     for option in &card.options {
@@ -186,7 +168,6 @@ fn is_word_char(value: char) -> bool {
     value.is_alphanumeric() || value == '_'
 }
 
-/// Worst-case reversibility, external flag and heuristic hits for one card.
 pub fn risk_scan(card: &DecisionCard) -> (Reversibility, bool, Vec<String>) {
     let mut risk = card.reversibility;
     let mut external = card.external;
@@ -214,7 +195,6 @@ fn cell_for(policy: &PolicySet, risk: Reversibility, reach: Reach) -> Mode {
     }
 }
 
-/// Evaluate one card against a concrete policy value.
 pub fn evaluate_with_policy(
     card: &DecisionCard,
     requested: Mode,
@@ -252,10 +232,6 @@ pub fn evaluate_with_policy(
     }
 }
 
-/// Evaluate one card against the project's current policy.
-///
-/// `policy_event` is the winning `policy.set` event when the caller knows it;
-/// the reducer revalidation path supplies the causally observed policy source.
 pub fn evaluate_policy_with_event(
     card: &DecisionCard,
     requested: Mode,
@@ -266,8 +242,6 @@ pub fn evaluate_policy_with_event(
     evaluate_with_policy(card, requested, &project.policy.value, policy_event)
 }
 
-/// Evaluate one card against the project's current policy, without a policy
-/// source event (see [`evaluate_policy_with_event`]).
 pub fn evaluate_policy(
     card: &DecisionCard,
     requested: Mode,
@@ -277,11 +251,6 @@ pub fn evaluate_policy(
     evaluate_policy_with_event(card, requested, project, None, now)
 }
 
-/// Card validation against derived state.
-///
-/// Structural limits (options, labels, tables) are owned by the wire decoder.
-/// Seen facts need a real observation, so a card that claims one is refused as
-/// unimplemented instead of trusting a free-text badge.
 pub fn validate_card(card: &DecisionCard, _state: &ProjectState) -> Result<()> {
     if !card
         .options
@@ -309,9 +278,6 @@ pub fn validate_card(card: &DecisionCard, _state: &ProjectState) -> Result<()> {
     Ok(())
 }
 
-/// Speculative starts are refused with `E_NOT_IMPLEMENTED` instead of granting
-/// an unsafe free pass; the admission API calls this whenever a proposed start
-/// would carry an unconfirmed assumption.
 pub fn unsupported_speculation_error() -> AgendarError {
     AgendarError::new(
         crate::error::ErrorCode::NotImplemented,
@@ -321,7 +287,6 @@ pub fn unsupported_speculation_error() -> AgendarError {
     .with_hint("Work on a firm feature until assumptions and budgets exist.")
 }
 
-/// Effective weight for cost-of-delay ranking.
 pub fn weight_x2(risk: Reversibility, external: bool) -> u8 {
     match risk {
         Reversibility::Irreversible => 4,

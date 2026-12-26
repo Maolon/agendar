@@ -1,7 +1,3 @@
-//! The project page's activity, header numbers and deliveries, as the desktop
-//! project view gets them: the core's activity feed and statistics over the
-//! project's recent events, and the reduced deliveries. Nothing is derived
-//! here; the rows only rename what the core computed.
 #![forbid(unsafe_code)]
 
 use agendar_core::model::{
@@ -9,13 +5,14 @@ use agendar_core::model::{
 };
 use agendar_core::reduce::activity::{ActivityItem, ActorKind, harness_label};
 use agendar_core::reduce::stats::ProjectStats as CoreStats;
+use agendar_core::runtime::usage::{TokenUsage as CoreTokens, UsageCoverage as CoreCoverage};
 
 use super::shared::{count, harness_name, step_title};
-use super::{ActivityKind, ActivityRow, CalibrationRow, DeliveryRow, ProjectStats, ReviewState};
+use super::{
+    ActivityKind, ActivityRow, CalibrationRow, DeliveryRow, HarnessTokenUsage, ProjectStats,
+    ReviewState, TokenUsage, UsageCoverage,
+};
 
-/// Every harness, to read one back from the name an activity line gives its
-/// actor (`harness_label`). A harness missing here has no `harness` on its
-/// lines; `actor` still names it.
 const HARNESSES: [Harness; 10] = [
     Harness::ClaudeCode,
     Harness::Codex,
@@ -29,9 +26,10 @@ const HARNESSES: [Harness; 10] = [
     Harness::Gemini,
 ];
 
-/// The kind of a line, from the icon the core chose for it. Two kinds share
-/// the cross; the catalog key tells a withdrawn question from a dropped step.
 fn kind(item: &ActivityItem) -> ActivityKind {
+    if item.point.is_some() {
+        return ActivityKind::Other;
+    }
     let key = item.msg.as_ref().map(|msg| msg.key.as_str());
     match item.icon {
         "bot" => ActivityKind::SessionStarted,
@@ -76,6 +74,41 @@ pub(super) fn activity_row(project: &ProjectState, item: &ActivityItem) -> Activ
         by_owner: item.actor_kind == ActorKind::Human,
         events: item.count,
         has_report: item.report.is_some(),
+        point_id: item.point.as_ref().map(ToString::to_string),
+        attempt: item.attempt.as_ref().map(ToString::to_string),
+        delivery_id: item.delivery.as_ref().map(ToString::to_string),
+        proof: item
+            .evidence
+            .iter()
+            .map(|entry| {
+                use agendar_core::model::PulseEvidence::*;
+                let (label, passed, detail) = match entry {
+                    Check {
+                        label,
+                        passed,
+                        summary,
+                    } => (label.clone(), Some(*passed), summary.clone()),
+                    Ref {
+                        ref_kind,
+                        value,
+                        label,
+                    } => (
+                        label.clone().unwrap_or_else(|| ref_kind.clone()),
+                        None,
+                        Some(value.clone()),
+                    ),
+                    Snippet { title, text } => {
+                        (title.clone().unwrap_or_default(), None, Some(text.clone()))
+                    }
+                    Image { alt, .. } => (alt.clone(), None, None),
+                };
+                super::ActivityProof {
+                    label,
+                    passed,
+                    detail,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -89,6 +122,37 @@ pub(super) fn project_stats(stats: &CoreStats) -> ProjectStats {
         median_step_ms: stats.median_step_ms,
         timed_steps: stats.timed_steps,
         instant_excluded: stats.instant_excluded,
+        tokens: stats.tokens.as_ref().map(token_usage),
+    }
+}
+
+fn token_usage(usage: &CoreTokens) -> TokenUsage {
+    TokenUsage {
+        input: usage.input,
+        cache_write: usage.cache_write,
+        cache_read: usage.cache_read,
+        output: usage.output,
+        reasoning: usage.reasoning,
+        coverage: match usage.coverage {
+            CoreCoverage::Complete => UsageCoverage::Complete,
+            CoreCoverage::Partial => UsageCoverage::Partial,
+            CoreCoverage::Unavailable => UsageCoverage::Unavailable,
+        },
+        partial_reasons: usage.partial_reasons.clone(),
+        through: usage.through.map(|at| at.to_string()),
+        by_harness: usage
+            .by_harness
+            .iter()
+            .map(|row| HarnessTokenUsage {
+                harness: row.harness.clone(),
+                input: row.input,
+                cache_write: row.cache_write,
+                cache_read: row.cache_read,
+                output: row.output,
+                reasoning: row.reasoning,
+                requests: row.requests,
+            })
+            .collect(),
     }
 }
 
@@ -113,7 +177,6 @@ pub(super) const fn review_state(status: ReviewStatus) -> ReviewState {
     }
 }
 
-/// The Needs-you row that waits on a delivery, while one does.
 pub(super) fn review_need<'a>(
     project: &'a ProjectState,
     delivery: &DeliveryState,
@@ -124,22 +187,24 @@ pub(super) fn review_need<'a>(
         .find(|need| need.kind == NeedsKind::Review && need.source == delivery.id)
 }
 
-/// The deliveries the desktop's evidence cards list: those no newer delivery
-/// replaced, newest first (ids sort by time).
 pub(super) fn delivery_rows(project: &ProjectState) -> Vec<DeliveryRow> {
     project
         .deliveries
         .values()
         .rev()
         .filter(|delivery| delivery.superseded_by.is_none())
-        .map(|delivery| DeliveryRow {
-            delivery_id: delivery.id.as_str().to_owned(),
-            name: delivery.name.clone(),
-            node: delivery.node.as_str().to_owned(),
-            step_title: step_title(project, &delivery.node),
-            review: review_state(delivery.review),
-            need_id: review_need(project, delivery).map(|need| need.id.clone()),
-            demos: count(delivery.demos.len()),
-        })
+        .map(|delivery| delivery_row(project, delivery))
         .collect()
+}
+
+pub(super) fn delivery_row(project: &ProjectState, delivery: &DeliveryState) -> DeliveryRow {
+    DeliveryRow {
+        delivery_id: delivery.id.as_str().to_owned(),
+        name: delivery.name.clone(),
+        node: delivery.node.as_str().to_owned(),
+        step_title: step_title(project, &delivery.node),
+        review: review_state(delivery.review),
+        need_id: review_need(project, delivery).map(|need| need.id.clone()),
+        demos: count(delivery.demos.len()),
+    }
 }

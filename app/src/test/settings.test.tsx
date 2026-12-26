@@ -71,7 +71,6 @@ describe("settings page", () => {
     await user.keyboard("{ArrowRight}");
     expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "stab-agents");
-    // About lists the version, the bundled CLI and the protocol; the Codex override is not a setting here.
     await user.click(screen.getByRole("tab", { name: "About" }));
     expect(screen.getByRole("tabpanel").textContent).not.toMatch(/Codex/);
   });
@@ -92,7 +91,6 @@ describe("settings page", () => {
     expect(within(data).getByText("/srv/agendar-data")).toBeInTheDocument();
     const repos = screen.getByRole("region", { name: "Repositories" });
     expect(within(repos).getByText("/srv/code/alpha")).toBeInTheDocument();
-    // The project title, not the slug.
     expect(within(repos).getByText("Alpha project", { selector: ".srepo-project" })).toBeInTheDocument();
     expect(client.order).toContain("get_local_config");
     expect(client.order).not.toContain("set_preferences");
@@ -113,8 +111,94 @@ describe("settings page", () => {
       action: "bind",
     });
     expect(await within(connections).findByText("Restart Cursor to load it.")).toBeInTheDocument();
-    // Not installed on this computer: nothing to connect.
-    expect(within(connections).getByRole("button", { name: "Connect Gemini CLI" })).toBeDisabled();
+    expect(within(connections).getByRole("button", { name: "Connect Antigravity" })).toBeDisabled();
+  });
+
+  it("shows only Remove for a legacy Gemini CLI binding and drops the row once removed", async () => {
+    const client = new FakeClient();
+    client.bindings.push({
+      harness: "gemini",
+      kind: "mcp",
+      state: "stale",
+      found: false,
+      path: "/home/u/.gemini/settings.json",
+      detail: "old",
+    });
+    renderSettings(client);
+    const user = await openTab("Agents");
+    const connections = screen.getByRole("region", { name: "Connections" });
+    const row = (await within(connections).findByText("Gemini CLI")).closest(".srow2") as HTMLElement;
+    expect(within(row).queryByRole("button", { name: /Connect|Reconnect|Update path/ })).toBeNull();
+    const remove = within(row).getByRole("button", { name: "Remove Gemini CLI" });
+    await user.click(remove);
+    await waitFor(() => expect(within(connections).queryByText("Gemini CLI")).toBeNull());
+    expect(client.calls.find((call) => call.command === "set_binding")?.request).toEqual({
+      harness: "gemini",
+      action: "unbind",
+    });
+  });
+
+  it("installs the agent skill on one click and names another install it keeps", async () => {
+    const { client } = renderSettings();
+    const user = await openTab("Agents");
+    const tools = screen.getByRole("region", { name: "Tools" });
+    const row = (await within(tools).findByText("Agent skill")).closest(".srow2") as HTMLElement;
+    expect(await within(row).findByText("Kept another install at /home/u/.agents/skills/agendar.")).toBeInTheDocument();
+    expect(client.calls.filter((call) => call.command === "skill").map((call) => call.request)).toEqual([
+      { action: "status" },
+    ]);
+    await user.click(within(row).getByRole("button", { name: "Install Agent skill" }));
+    expect(await within(row).findByText("Installed")).toBeInTheDocument();
+    expect(client.calls.filter((call) => call.command === "skill").map((call) => call.request)).toEqual([
+      { action: "status" },
+      { action: "install" },
+      { action: "status" },
+    ]);
+    expect(within(row).queryByRole("button", { name: "Install Agent skill" })).toBeNull();
+  });
+
+  it("shows a failed skill entry message in the row note", async () => {
+    const client = new FakeClient();
+    const originalSkill = client.skill.bind(client);
+    client.skill = async (request) => {
+      if (request.action === "install") {
+        return {
+          skill: {
+            ...client.skillReport,
+            agents: [
+              { agent: "claude", path: "/home/u/.claude/skills/agendar", state: "absent", action: "link", error: "Permission denied" },
+              { agent: "agents", path: "/home/u/.agents/skills/agendar", state: "other_install", action: "skip" },
+              { agent: "agy", path: "/home/u/.gemini/config/skills/agendar", state: "no_agent" },
+            ],
+          },
+        };
+      }
+      return originalSkill(request);
+    };
+    renderSettings(client);
+    const user = await openTab("Agents");
+    const tools = screen.getByRole("region", { name: "Tools" });
+    const row = (await within(tools).findByText("Agent skill")).closest(".srow2") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Install Agent skill" }));
+    expect(await within(row).findByRole("alert")).toHaveTextContent("claude: Permission denied");
+  });
+
+  it("connects every found agent at once and offers moving an older path", async () => {
+    const client = new FakeClient();
+    client.bindings.find((binding) => binding.harness === "claude_code")!.older_path = true;
+    renderSettings(client);
+    const user = await openTab("Agents");
+    const connections = screen.getByRole("region", { name: "Connections" });
+    await user.click(await within(connections).findByRole("button", { name: "Update path Claude Code" }));
+    await waitFor(() => expect(client.order).toContain("set_binding"));
+    expect(client.calls.find((call) => call.command === "set_binding")?.request).toEqual({
+      harness: "claude_code",
+      action: "bind",
+    });
+    await user.click(within(connections).getByRole("button", { name: "Connect all" }));
+    expect(await within(connections).findByText("Restart Cursor to load it.")).toBeInTheDocument();
+    expect(client.calls.some((call) => JSON.stringify(call.request) === '{"action":"bind_all"}')).toBe(true);
+    expect(within(connections).queryByRole("button", { name: "Connect all" })).toBeNull();
   });
 
   it("calls an agent connected when it reports through the skill, without hooks", async () => {
@@ -134,7 +218,7 @@ describe("settings page", () => {
   it("only dry-runs the command line and observe hooks until a confirmed install", async () => {
     const { client } = renderSettings();
     await openTab("Agents");
-    expect(await screen.findByText("npx skills add Maolon/agendar -g")).toBeInTheDocument();
+    expect(await screen.findByText("Agent skill")).toBeInTheDocument();
     await waitFor(() =>
       expect(client.calls.filter((call) => call.command === "install_local").length).toBeGreaterThan(0),
     );
@@ -245,6 +329,38 @@ describe("settings page", () => {
     await user.click(screen.getByRole("button", { name: "Send a test notification" }));
     expect(client.order).toContain("test_notice");
     expect(await screen.findByText(/^Sent\. Nothing appeared\?/)).toBeInTheDocument();
+  });
+
+  it("plays the notification sound by default and saves the switch when turned off", async () => {
+    const client = new FakeClient();
+    const snapshot = makeSnapshot();
+    const onPreferences = vi.fn();
+    render(
+      <ClientContext.Provider value={client}>
+        <Settings snapshot={snapshot} onPreferences={onPreferences} onRefresh={vi.fn()} initialTab="notifications" />
+      </ClientContext.Provider>,
+    );
+    const sound = screen.getByRole("switch", { name: "Notification sound" });
+    expect(sound).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("Play the system sound when Agendar announces a notification.")).toBeInTheDocument();
+    await userEvent.setup().click(sound);
+    await waitFor(() => expect(prefCalls(client)).toHaveLength(1));
+    expect(prefCalls(client)[0]).toMatchObject({
+      notification_sound: false,
+      expected_revision: snapshot.preferences.revision,
+    });
+    expect(onPreferences).toHaveBeenCalledWith(expect.objectContaining({ notification_sound: false }));
+  });
+
+  it("shows a silenced notification sound as off", () => {
+    const snapshot = makeSnapshot();
+    snapshot.preferences.notification_sound = false;
+    render(
+      <ClientContext.Provider value={new FakeClient()}>
+        <Settings snapshot={snapshot} onPreferences={vi.fn()} onRefresh={vi.fn()} initialTab="notifications" />
+      </ClientContext.Provider>,
+    );
+    expect(screen.getByRole("switch", { name: "Notification sound" })).toHaveAttribute("aria-checked", "false");
   });
 
   it("opens with Cmd or Ctrl and comma", () => {

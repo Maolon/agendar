@@ -1,0 +1,97 @@
+.view.pradar {
+  gap: 0;
+}
+
+.pradar > .phead {
+  gap: 14px;
+}
+.pradar > .phead .av.lg {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+}
+.pradar > .phead .av.lg .ic {
+  width: 23px;
+  height: 23px;
+}
+.pradar > .phead h2 {
+  font-size: 22px;
+  line-height: 1.2;
+  letter-spacing: -0.012em;
+}
+.pradar > .phead p {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.pradar > .phead .goal {
+  margin-top: 6px;
+}
+.pradar > .phead .archive-toggle {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  color: var(--fg2);
+}
+.pradar > .phead .archive-toggle:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--fg);
+}
+
+.pradar > .ptabs {
+  margin: 14px 0 0;
+  border-bottom-color: color-mix(in srgb, var(--line) 75%, transparent);
+}
+
+.pband {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin-top: 18px;
+}
+.pband:empty {
+  display: none;
+}
+
+.pradar > .sec {
+  gap: 12px;
+  margin-top: 30px;
+  padding-top: 0;
+  border-top: 0;
+}
+.pradar > .pband + .sec {
+  margin-top: 26px;
+}
+.pradar .sec-h {
+  align-items: baseline;
+}
+.pradar .sec-h h3 {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+}
+.pradar .sec-h .sec-n {
+  font-size: 12px;
+}
+.pradar > .fold {
+  margin-top: 26px;
+}
+.pradar > .fold + .fold {
+  margin-top: 10px;
+}
+.pradar .fold-panel > .sec {
+  border-top-color: color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+.pradar .afeed {
+  border-left-color: color-mix(in srgb, var(--line) 80%, transparent);
+}
+.pradar .afeed time {
+  font-variant-numeric: tabular-nums;
+}
+
+.pradar .olegend .oforecast {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}

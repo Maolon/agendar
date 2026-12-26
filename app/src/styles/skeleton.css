@@ -1,0 +1,72 @@
+.skeleton {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  gap: 14px;
+  align-content: start;
+  overflow: hidden;
+  pointer-events: none;
+  --bone: color-mix(in srgb, var(--fg) 9%, transparent);
+}
+.skeleton-block {
+  display: block;
+  height: 108px;
+  border-radius: var(--radius-row);
+  background:
+    linear-gradient(var(--bone) 0 0) 16px 18px / 24% 13px no-repeat,
+    linear-gradient(var(--bone) 0 0) 16px 47px / 76% 10px no-repeat,
+    linear-gradient(var(--bone) 0 0) 16px 68px / 53% 10px no-repeat;
+}
+.skeleton-block:nth-child(even) {
+  background-size: 32% 13px, 64% 10px, 42% 10px;
+}
+.skeleton:is([data-shape="page"], [data-shape="cards"]) > .skeleton-block {
+  height: 172px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.skeleton[data-shape="page"] > .skeleton-block:first-of-type,
+.skeleton[data-shape="page"] > .sr-only + .skeleton-block {
+  height: 92px;
+  border: none;
+}
+.skeleton[data-shape="list"] {
+  gap: 2px;
+}
+.skeleton[data-shape="list"] > .skeleton-block {
+  height: 48px;
+  background-position: 12px 9px, 12px 29px, 0 100px;
+}
+.skeleton[data-shape="media"] {
+  height: 100%;
+  align-content: stretch;
+}
+.skeleton[data-shape="media"] > .skeleton-block {
+  height: 100%;
+  background: var(--bone);
+}
+.skeleton[data-shape="line"] > .skeleton-block {
+  height: 10px;
+  width: 70%;
+  background: var(--bone);
+}
+.thumb-empty:has(> .skeleton),
+.ag-video-state:has(> .skeleton) {
+  place-content: stretch;
+}
+.skeleton[data-shape="media"] {
+  min-height: 24px;
+}
+.skeleton[data-shape="composer"] {
+  margin-bottom: 14px;
+}
+.skeleton[data-shape="composer"] > .skeleton-block {
+  height: 102px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-strip);
+  background:
+    linear-gradient(var(--bone) 0 0) 14px 16px / 30% 12px no-repeat,
+    repeating-linear-gradient(90deg, var(--bone) 0 14px, transparent 14px 32px) left 14px bottom 16px / 24% 14px no-repeat,
+    linear-gradient(var(--bone) 0 0) right 10px bottom 10px / 92px 28px no-repeat;
+}

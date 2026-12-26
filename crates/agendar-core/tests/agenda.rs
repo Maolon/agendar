@@ -1,9 +1,3 @@
-//! Agenda edits, policy writes and speculation admission through the service.
-//!
-//! Every test uses a temporary Vault and data root. Raw session facts are
-//! appended through the test Vault helper only where this release has no
-//! supported command yet.
-
 mod support;
 
 use std::fs;
@@ -62,6 +56,7 @@ fn registration(scratch: &Scratch, id: &str) -> SessionRegistration {
         pid,
         process_start: process_identity(pid).expect("process identity"),
         repo_root: scratch.repo.clone(),
+        terminal_id: None,
     }
 }
 
@@ -69,12 +64,10 @@ fn card() -> DecisionCard {
     serde_json::from_value(support::card()).expect("decision card")
 }
 
-/// Append one encoded event line straight into the Vault writer stream.
 fn append(vault: &Vault, event: &Event) {
     support::append_event_to_vault(vault, event, 1).expect("append raw event");
 }
 
-/// Counter for deterministic raw event IDs in this test binary.
 struct Raw {
     next: u64,
     seq: u64,
@@ -152,7 +145,6 @@ fn update_project_guards_each_patched_field() {
     let state = service.export_state(now).expect("state");
     let revisions = project_revisions(&state.projects[&project()]);
 
-    // A stale goal token is refused before any event is written.
     let patch: ProjectDeclared =
         serde_json::from_value(json!({"goal": "New goal"})).expect("patch");
     let mut expected = std::collections::BTreeMap::new();
@@ -168,7 +160,6 @@ fn update_project_guards_each_patched_field() {
     assert_eq!(stale.code(), ErrorCode::StaleAnswer);
     assert_eq!(stale.detail(), Some("stale_field"));
 
-    // Missing or extra fields are validation errors, never silent writes.
     let mut missing = std::collections::BTreeMap::new();
     missing.insert("title".to_owned(), revisions["title"].clone());
     let error = service
@@ -179,7 +170,6 @@ fn update_project_guards_each_patched_field() {
 
     let state = service.export_state(SystemClock.now()).expect("state");
     assert_eq!(state.projects[&project()].summary.goal, "New goal");
-    // A human goal survives a later agent declaration.
     let agent_patch: ProjectDeclared =
         serde_json::from_value(json!({"goal": "Agent goal", "brief": "Agent brief"}))
             .expect("patch");
@@ -221,7 +211,6 @@ fn update_feature_guards_fields_graph_and_cycles() {
     let state = service.export_state(SystemClock.now()).expect("state");
     assert_eq!(state.projects[&project()].features[&node("b")].priority, 0);
 
-    // A dependency edit needs the graph revision and rejects a cycle.
     let state = service.export_state(SystemClock.now()).expect("state");
     let feature = &state.projects[&project()].features[&node("b")];
     let mut expected = std::collections::BTreeMap::new();
@@ -263,7 +252,6 @@ fn update_feature_guards_fields_graph_and_cycles() {
         vec![node("a")]
     );
 
-    // Closing a cycle is rejected before any append.
     let state = service.export_state(SystemClock.now()).expect("state");
     let feature_a = &state.projects[&project()].features[&node("a")];
     let mut expected = std::collections::BTreeMap::new();
@@ -303,7 +291,6 @@ fn set_policy_requires_a_current_revision_and_keeps_the_hard_floor() {
         .set_policy(&project(), policy.clone(), &current)
         .expect("strict policy");
 
-    // The same token is stale now.
     let error = service
         .set_policy(&project(), policy.clone(), &current)
         .expect_err("stale revision");
@@ -316,7 +303,6 @@ fn set_policy_requires_a_current_revision_and_keeps_the_hard_floor() {
     );
     assert!(!state.projects[&project()].policy.value.allow_timeouts);
 
-    // Irreversible cells can never be loosened, even by an operator write.
     let current = state.projects[&project()].policy.revision.clone();
     let mut loosened = state.projects[&project()].policy.value.clone();
     loosened.preset = agendar_core::model::Preset::Custom;
@@ -335,7 +321,6 @@ fn ask_refuses_speculation_over_the_budget() {
     let vault = Vault::open(&scratch.vault).expect("open vault");
     let mut raw = Raw::new();
     let ts = "2026-01-01T00:00:00.000Z";
-    // A declared project and one feature already built on an assumed choice.
     append(
         &vault,
         &raw.operator_event(
@@ -371,7 +356,6 @@ fn ask_refuses_speculation_over_the_budget() {
     append(&vault, &ask);
     append(&vault, &raw.event("decision.assumed", json!({"node": "a", "ask": ask.id, "attempt": attempt.id}), json!({"agent": {"session": session, "harness": "generic"}, "option": "a", "reason": "policy", "policy": assume_eval()}), agent, "2026-01-01T00:03:00.000Z"));
 
-    // Tighten the budget to one speculative feature.
     let state = service.export_state(SystemClock.now()).expect("state");
     let project_state = &state.projects[&project()];
     assert_eq!(project_state.summary.budget.speculative_features, 1);
@@ -394,7 +378,6 @@ fn ask_refuses_speculation_over_the_budget() {
     assert!(error.message().contains("limit 1"));
     assert_eq!(error.detail(), Some("budget_exceeded"));
 
-    // No ask event was written for b.
     let state = service.export_state(SystemClock.now()).expect("state");
     assert!(
         !state.projects[&project()]
@@ -403,14 +386,14 @@ fn ask_refuses_speculation_over_the_budget() {
             .any(|decision| decision.node == node("b"))
     );
 
-    // A sincere human ask is never refused by the speculation budget.
     let firm = service
         .ask(&project(), &asking, &node("b"), card(), Mode::Ask, None)
         .expect("ask stays available");
     assert_eq!(firm.effective_mode, Mode::Ask);
+    assert_eq!(firm.policy.budget.demo_gap_s, 0);
     assert!(
-        firm.policy.budget.blocked,
-        "the policy snapshot reports the overrun"
+        !firm.policy.budget.blocked,
+        "an abandoned step does not block the budget"
     );
 }
 
@@ -421,8 +404,6 @@ fn assume_eval() -> serde_json::Value {
     policy
 }
 
-// The projection helpers below mirror what the app adds to the wire DTO so the
-// service tests assert against the same tokens the frontend round-trips.
 fn project_revisions(
     project_state: &agendar_core::model::ProjectState,
 ) -> std::collections::BTreeMap<String, agendar_core::model::Sha256> {

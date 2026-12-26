@@ -1,4 +1,3 @@
-//! Shared CLI test harness: a scratch Vault, local data root and HOME.
 #![allow(dead_code)]
 
 use std::fs;
@@ -11,7 +10,6 @@ use tempfile::TempDir;
 use agendar_core::model::{EventId, OptionId, ProjectSlug};
 use agendar_core::service::Service;
 
-/// One isolated CLI environment.
 pub struct CliEnv {
     pub root: TempDir,
     pub vault: PathBuf,
@@ -24,7 +22,6 @@ pub struct CliEnv {
 }
 
 impl CliEnv {
-    /// Create the scratch directories; no Vault is initialized yet.
     pub fn new(project: &str) -> Self {
         let root = tempfile::tempdir().expect("temporary test root");
         let vault = root.path().join("vault");
@@ -33,8 +30,6 @@ impl CliEnv {
         let home = root.path().join("home");
         fs::create_dir_all(&repo).expect("repo");
         fs::create_dir_all(&home).expect("home");
-        // Windows resolves the app data folders from USERPROFILE and only when
-        // they exist, as they do on a real machine.
         for dir in ["AppData/Roaming", "AppData/Local"] {
             fs::create_dir_all(home.join(dir)).expect("app data dir");
         }
@@ -50,7 +45,6 @@ impl CliEnv {
         }
     }
 
-    /// Build a command with a clean environment and the explicit scratch paths.
     pub fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agendar"));
         for key in [
@@ -62,15 +56,14 @@ impl CliEnv {
             "AGENDAR_HOOK_BUDGET_MS",
             "AGENDAR_HARNESS_EXE",
             "CODEX_THREAD_ID",
-            // Never let a test reach the operator's real agent settings.
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "USERPROFILE",
             "CURSOR_VERSION",
             "XDG_CONFIG_HOME",
             "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
             "GEMINI_CLI_HOME",
-            // Harness markers: tests run inside a real agent's shell.
             "CLAUDECODE",
             "CLAUDE_CODE_ENTRYPOINT",
             "CURSOR_AGENT",
@@ -83,6 +76,11 @@ impl CliEnv {
             "OPENCODE_PID",
             "DSH_SHELL",
             "DSH_SESSION_ID",
+            "HC_TERMINAL_ID",
+            "AGENDAR_WAKE_ROLE",
+            "AGENDAR_PARENT_SESSION",
+            "AGENDAR_MODEL",
+            "AGENDAR_EFFORT",
         ] {
             command.env_remove(key);
         }
@@ -97,7 +95,6 @@ impl CliEnv {
         command
     }
 
-    /// Run one command with the standard context prefix.
     pub fn run(&self, args: &[&str]) -> Output {
         let mut command = self.command();
         command
@@ -114,7 +111,6 @@ impl CliEnv {
         command.output().expect("run agendar")
     }
 
-    /// Run with extra environment variables (hook tests, budget overrides).
     pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = self.command();
         command
@@ -134,7 +130,6 @@ impl CliEnv {
         command.output().expect("run agendar")
     }
 
-    /// Run one command as an explicit session (hook-registered sessions).
     pub fn run_as(&self, session: &str, args: &[&str]) -> Output {
         let mut command = self.command();
         command
@@ -150,9 +145,7 @@ impl CliEnv {
         command.output().expect("run agendar")
     }
 
-    /// Run init and register a generic harness session using this test process.
     pub fn init(&mut self) {
-        // A fresh registration: `init --session X` would keep session X.
         self.session.clear();
         let harness_session = format!("harness-{}", ulid::Ulid::generate());
         let pid = std::process::id().to_string();
@@ -179,20 +172,16 @@ impl CliEnv {
             .to_owned();
     }
 
-    /// Open the same Vault through the shared service (used to append a human
-    /// answer, which is an operator action and not an agent CLI command).
     pub fn service(&self) -> Service {
         Service::open(&self.vault, &self.data).expect("open scratch service")
     }
 
-    /// Every complete Vault event line, for no-write and duplicate assertions.
     pub fn event_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         collect_jsonl(&self.vault.join("projects"), &mut lines);
         lines
     }
 
-    /// Count events of one wire kind in the scratch Vault.
     pub fn count_kind(&self, kind: &str) -> usize {
         let needle = format!("\"kind\":\"{kind}\"");
         self.event_lines()
@@ -201,14 +190,12 @@ impl CliEnv {
             .count()
     }
 
-    /// Path to a committed test fixture.
     pub fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name)
     }
 
-    /// Append a human answer through the shared service.
     pub fn answer(&self, ask_id: &str, option: &str) -> String {
         let service = self.service();
         let project = ProjectSlug::parse(&self.project).expect("project");
@@ -241,7 +228,6 @@ fn collect_jsonl(directory: &Path, lines: &mut Vec<String>) {
     }
 }
 
-/// Assert exit 0, a success envelope and return the parsed stdout.
 pub fn expect_success(output: &Output, command: &str) -> Value {
     assert_eq!(
         output.status.code(),
@@ -267,7 +253,6 @@ pub fn expect_success(output: &Output, command: &str) -> Value {
     value
 }
 
-/// Assert a typed error envelope and its exit code.
 pub fn expect_error(output: &Output, code: &str, exit: i32) -> Value {
     assert_eq!(
         output.status.code(),
@@ -295,7 +280,6 @@ pub fn expect_error(output: &Output, code: &str, exit: i32) -> Value {
     value
 }
 
-/// Assert stdout is exactly one raw JSON document (`state export`).
 pub fn expect_raw_json(output: &Output) -> Value {
     assert_eq!(
         output.status.code(),

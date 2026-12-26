@@ -1,21 +1,3 @@
-//! What the Vault holds per project and what a cleanup could free.
-//!
-//! A read-only projection: events, the folded state, a listing of the files
-//! present and `now` go in, numbers and a blob list come out. Nothing here
-//! reads a blob, touches the filesystem or writes anything. The host passes
-//! the listing (`vault::listing`), so the CLI and the app share one result.
-//!
-//! The rule:
-//! - Reclaimable: a blob of an archived project that only deliveries
-//!   reference (demos, posters, criteria evidence).
-//! - Superseded (shown, never counted as reclaimable): in a project that is
-//!   not archived, a blob referenced only by deliveries that are all
-//!   superseded and all older than [`SUPERSEDED_AFTER_S`].
-//! - Unreferenced (shown, never counted as reclaimable): a file in a `blobs/`
-//!   folder that no event of the project cites.
-//! - Kept: everything else. One referrer that is not a delivery (a report, a
-//!   decision image, an icon, evidence outside a delivery) keeps the blob.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -24,30 +6,21 @@ use crate::model::event::{Event, EventPayload};
 use crate::model::ids::{BlobRef, EventId, HostId, ProjectSlug, UtcTime};
 use crate::model::state::State;
 
-/// A superseded delivery counts on the "superseded" line once it is older
-/// than this (30 days of event time).
 pub const SUPERSEDED_AFTER_S: i64 = 30 * 24 * 60 * 60;
 
-/// How one event field uses a blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlobUse {
-    /// A delivery demo: screenshot, transcript, diff, recording or its poster.
     DeliveryDemo,
-    /// Evidence attached to a criterion of a delivery.
     DeliveryEvidence,
-    /// The output of an `evidence.observed` check.
     Observation,
-    /// Evidence attached to a `work.progress` event.
     ProgressEvidence,
-    /// An option image of a decision card.
     OptionImage,
-    /// The report attached to a decision card.
     AskReport,
-    /// A published report.
     Report,
-    /// The project icon.
     Icon,
+    MailAttachment,
+    DeletedMail,
 }
 
 impl BlobUse {
@@ -55,14 +28,13 @@ impl BlobUse {
         matches!(self, Self::AskReport | Self::Report)
     }
 
-    pub const fn is_delivery(self) -> bool {
-        matches!(self, Self::DeliveryDemo | Self::DeliveryEvidence)
-    }
-
     pub const fn category(self) -> BlobCategory {
         match self {
             Self::DeliveryDemo | Self::DeliveryEvidence => BlobCategory::Delivery,
-            Self::Observation | Self::ProgressEvidence => BlobCategory::Evidence,
+            Self::Observation
+            | Self::ProgressEvidence
+            | Self::MailAttachment
+            | Self::DeletedMail => BlobCategory::Evidence,
             Self::OptionImage => BlobCategory::DecisionImage,
             Self::AskReport | Self::Report => BlobCategory::Report,
             Self::Icon => BlobCategory::Icon,
@@ -70,9 +42,6 @@ impl BlobUse {
     }
 }
 
-/// Every blob one event references, with how it uses it. The one list of
-/// blob-carrying event fields: `evidence::blob_referenced` and the usage
-/// listing both read it, so they cannot disagree.
 pub fn visit_event_blobs(event: &Event, visit: &mut dyn FnMut(BlobUse, &BlobRef)) {
     match &event.payload {
         EventPayload::Delivery(body) => {
@@ -104,19 +73,90 @@ pub fn visit_event_blobs(event: &Event, visit: &mut dyn FnMut(BlobUse, &BlobRef)
             if let Some(blob) = &body.card.report {
                 visit(BlobUse::AskReport, blob);
             }
+            for media in &body.card.media {
+                visit(BlobUse::OptionImage, &media.blob);
+                if let Some(poster) = &media.poster {
+                    visit(BlobUse::OptionImage, poster);
+                }
+            }
         }
         EventPayload::ProjectDeclared(body) => {
             if let Some(blob) = &body.icon {
                 visit(BlobUse::Icon, blob);
             }
         }
-        EventPayload::ReportPublished(body) => visit(BlobUse::Report, &body.report),
+        EventPayload::ReportPublished(body) => {
+            visit(BlobUse::Report, &body.report);
+            for asset in &body.assets {
+                visit(BlobUse::Report, &asset.blob);
+                if let Some(poster) = &asset.poster {
+                    visit(BlobUse::Report, poster);
+                }
+            }
+        }
+        EventPayload::Pulse(body) => {
+            for item in &body.evidence {
+                if let crate::model::event::PulseEvidence::Image { blob, .. } = item {
+                    visit(BlobUse::ProgressEvidence, blob);
+                }
+            }
+        }
+        EventPayload::MailPosted(body) => {
+            for attachment in &body.attachments {
+                visit(BlobUse::MailAttachment, &attachment.blob);
+            }
+            visit_mail_artifacts(&body.artifacts, visit);
+        }
+        EventPayload::MailEdited(body) => {
+            for attachment in body.attachments.iter().flatten() {
+                visit(BlobUse::MailAttachment, &attachment.blob);
+            }
+            if let Some(artifacts) = &body.artifacts {
+                visit_mail_artifacts(artifacts, visit);
+            }
+        }
         _ => {}
     }
 }
 
-/// What a blob is for. A blob with several kinds of referrer takes the last
-/// that applies in this order, so each blob counts in exactly one category.
+fn visit_mail_artifacts(
+    artifacts: &[crate::model::MailArtifact],
+    visit: &mut dyn FnMut(BlobUse, &BlobRef),
+) {
+    for artifact in artifacts {
+        match artifact {
+            crate::model::MailArtifact::Report { blob, assets, .. } => {
+                visit(BlobUse::Report, blob);
+                for asset in assets {
+                    visit(BlobUse::Report, &asset.blob);
+                    if let Some(poster) = &asset.poster {
+                        visit(BlobUse::Report, poster);
+                    }
+                }
+            }
+            crate::model::MailArtifact::Video { blob, poster, .. } => {
+                visit(BlobUse::MailAttachment, blob);
+                if let Some(poster) = poster {
+                    visit(BlobUse::MailAttachment, poster);
+                }
+            }
+            crate::model::MailArtifact::Annotations { doc: blob, .. } => {
+                visit(BlobUse::Report, blob);
+            }
+            crate::model::MailArtifact::File { blob, .. }
+            | crate::model::MailArtifact::Diff { blob, .. } => visit(BlobUse::MailAttachment, blob),
+            crate::model::MailArtifact::Evidence {
+                item: crate::model::event::PulseEvidence::Image { blob, .. },
+            } => visit(BlobUse::MailAttachment, blob),
+            crate::model::MailArtifact::Evidence { .. }
+            | crate::model::MailArtifact::Decision { .. }
+            | crate::model::MailArtifact::AnnotationReplies { .. }
+            | crate::model::MailArtifact::ThreadRef { .. }
+            | crate::model::MailArtifact::Handoff { .. } => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlobCategory {
@@ -137,33 +177,21 @@ pub enum BlobStatus {
     Kept,
 }
 
-/// Why a blob has its status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlobReason {
-    /// Reclaimable: only deliveries of an archived project reference it.
     ArchivedProjectDelivery,
-    /// Superseded line: every delivery that references it is superseded and
-    /// older than 30 days.
+    DeletedThread,
     SupersededDelivery,
-    /// Kept: a delivery that is not superseded references it.
     CurrentDelivery,
-    /// Kept: superseded, but a referring delivery is 30 days old or younger.
     SupersededRecently,
-    /// Kept: evidence outside a delivery references it.
     Evidence,
-    /// Kept: a decision option image.
     DecisionImage,
-    /// Kept: a report.
     Report,
-    /// Kept: a project icon.
     Icon,
-    /// No event of the project references this file.
     Unreferenced,
 }
 
-/// One file found in a `blobs/` folder. `bytes` is the size the filesystem
-/// reports; `local` is false when the content is not on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobFile {
     pub host: HostId,
@@ -172,12 +200,9 @@ pub struct BlobFile {
     pub local: bool,
 }
 
-/// The files of one project directory, as listed by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectFiles {
-    /// Every file beside the `blobs/` folders (the writer segments).
     pub event_bytes: u64,
-    /// The part of `event_bytes` whose content is on this computer.
     pub event_local_bytes: u64,
     pub blobs: Vec<BlobFile>,
 }
@@ -185,9 +210,7 @@ pub struct ProjectFiles {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Tally {
     pub count: u32,
-    /// Logical bytes: `BlobRef.bytes`, or the listed size of an unreferenced file.
     pub bytes: u64,
-    /// Bytes of the files present on this computer.
     pub local_bytes: u64,
 }
 
@@ -214,10 +237,8 @@ pub struct BlobReferrer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlobUsage {
-    /// Path below the Vault root.
     pub path: String,
     pub host: HostId,
-    /// `<sha256>.<ext>`.
     pub file: String,
     pub bytes: u64,
     pub local_bytes: u64,
@@ -227,23 +248,16 @@ pub struct BlobUsage {
     pub referrers: Vec<BlobReferrer>,
 }
 
-/// The numbers of one project, or of the whole Vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct UsageNumbers {
-    /// `event_bytes` plus every attachment.
     pub total_bytes: u64,
     pub total_local_bytes: u64,
     pub event_bytes: u64,
     pub event_local_bytes: u64,
-    /// Every blob: referenced ones once each, plus unreferenced files.
     pub attachments: Tally,
-    /// `attachments` split by category; the parts add up to it.
     pub categories: BTreeMap<BlobCategory, Tally>,
-    /// What the default rule could free.
     pub reclaimable: Tally,
-    /// Shown beside it; not part of `reclaimable`.
     pub superseded: Tally,
-    /// Shown beside it; not part of `reclaimable`.
     pub unreferenced: Tally,
 }
 
@@ -266,13 +280,11 @@ impl UsageNumbers {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectUsage {
     pub project: ProjectSlug,
-    /// Absent for a project folder no valid event declares.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub archived: bool,
     #[serde(flatten)]
     pub numbers: UsageNumbers,
-    /// Every blob with its status and reason: reclaimable first.
     pub blobs: Vec<BlobUsage>,
 }
 
@@ -281,17 +293,14 @@ pub struct StorageUsage {
     pub evaluated_at: UtcTime,
     pub superseded_after_days: u32,
     pub total: UsageNumbers,
-    /// Largest first.
     pub projects: Vec<ProjectUsage>,
 }
 
-/// One referenced blob while its referrers are collected.
 struct Referenced {
     bytes: u64,
     referrers: Vec<(EventId, UtcTime, BlobUse)>,
 }
 
-/// Measure every project (or only `only`).
 pub fn storage_usage(
     events: &[Event],
     state: &State,
@@ -307,7 +316,13 @@ pub fn storage_usage(
             continue;
         }
         let blobs = referenced.entry(event.project.clone()).or_default();
+        let deleted = deleted_thread(event, state);
         visit_event_blobs(event, &mut |usage, blob| {
+            let usage = if deleted && usage == BlobUse::MailAttachment {
+                BlobUse::DeletedMail
+            } else {
+                usage
+            };
             let key = (blob.host.clone(), blob_file_name(blob));
             let entry = blobs.entry(key).or_insert(Referenced {
                 bytes: 0,
@@ -358,6 +373,18 @@ fn blob_file_name(blob: &BlobRef) -> String {
     format!("{}.{}", blob.sha256, blob.ext.as_str())
 }
 
+fn deleted_thread(event: &Event, state: &State) -> bool {
+    let thread = match &event.payload {
+        EventPayload::MailPosted(body) => body.thread_id.as_ref().unwrap_or(&event.id),
+        EventPayload::MailEdited(body) => &body.thread_id,
+        _ => return false,
+    };
+    state
+        .projects
+        .get(&event.project)
+        .is_some_and(|project| project.mail_deleted.contains(thread))
+}
+
 fn project_usage(
     slug: &ProjectSlug,
     state: &State,
@@ -382,7 +409,12 @@ fn project_usage(
             .map(|(_, _, usage)| usage.category())
             .max()
             .unwrap_or(BlobCategory::Delivery);
+        let only_deleted = entry
+            .referrers
+            .iter()
+            .all(|(_, _, usage)| *usage == BlobUse::DeletedMail);
         let (status, reason) = match category {
+            _ if only_deleted => (BlobStatus::Reclaimable, BlobReason::DeletedThread),
             BlobCategory::Delivery if archived => {
                 (BlobStatus::Reclaimable, BlobReason::ArchivedProjectDelivery)
             }

@@ -85,7 +85,6 @@ describe("drop_steps on the dev fixture transport", () => {
     expect(dropped.untouched).toBeUndefined();
     expect(dropped.owner_drop).toMatchObject({ event: data.event_ids[0], note: "not this quarter" });
 
-    // The second node is fine, the first is closed: nothing is written.
     const error = await client
       .dropSteps({ request_id: ulid(9002), project: "ledger", nodes: [second, first] })
       .catch((cause: unknown) => cause);
@@ -126,7 +125,6 @@ describe("Drop on a step's row", () => {
     const { onRefresh, sent } = setup(feature("a/b", { title: "Export" }));
     fireEvent.click(screen.getByRole("button", { name: "Drop Export" }));
     expect(sent()).toHaveLength(0);
-    // A planned step has no holder to name.
     expect(screen.queryByText(/is working on this/)).toBeNull();
     fireEvent.change(screen.getByLabelText("Note (optional)"), { target: { value: " replaced by import " } });
     fireEvent.click(screen.getByRole("button", { name: "Drop step" }));
@@ -196,7 +194,7 @@ describe("Drop on a step's row", () => {
       </ClientContext.Provider>,
     );
     const detail = await waitFor(() => {
-      const found = view.container.querySelector('[data-graph-detail="a/live"]');
+      const found = view.baseElement.querySelector('[data-graph-detail="a/live"]');
       expect(found).not.toBeNull();
       return found!;
     });
@@ -207,7 +205,7 @@ describe("Drop on a step's row", () => {
         <Project {...projectProps(project, client, { selectedNode: "feature:a/gone" })} />
       </ClientContext.Provider>,
     );
-    const gone = view.container.querySelector('[data-graph-detail="a/gone"]')!;
+    const gone = view.baseElement.querySelector('[data-graph-detail="a/gone"]')!;
     expect(gone.querySelector(".gd-dropped")?.textContent).toBe("Dropped by you · merged into Live step");
     expect(gone.querySelector("button.step-drop")).toBeNull();
   });
@@ -277,7 +275,6 @@ describe("Tidy on the Untouched group", () => {
     expect(sent("update_feature")).toEqual([
       expect.objectContaining({ node: "a/old", patch: { priority: 2 }, expected_fields: { priority: "p-rev" } }),
     ]);
-    // Tidy is over: the rows are back to the plain Keep link.
     await waitFor(() => expect(screen.getByRole("button", { name: "Tidy" })).toBeInTheDocument());
   });
 
@@ -294,7 +291,6 @@ describe("Tidy on the Untouched group", () => {
     pick("a/old", "Keep");
     pick("b/old", "Drop");
     pick("c/old", "Drop");
-    // Rows follow the lanes, so the Drops go out as c/old, b/old: /nodes/1 is b/old.
     client.dropError = refusal(1);
     fireEvent.click(screen.getByRole("button", { name: "Drop 2, keep 1" }));
     const alert = await screen.findByRole("alert");
@@ -308,7 +304,6 @@ describe("Tidy on the Untouched group", () => {
     expect(sent("update_feature")).toHaveLength(0);
     expect(onRefresh).not.toHaveBeenCalled();
 
-    // Taking the refused row out clears its mark; the rest goes through.
     pick("b/old", "Drop");
     expect(screen.queryByRole("alert")).toBeNull();
     client.dropError = null;

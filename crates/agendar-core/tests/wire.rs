@@ -208,9 +208,12 @@ fn all_valid_fixture_kinds_accept() {
         "rule.set",
         "policy.set",
         "plan.dropped",
+        "plan.closed",
+        "plan.reopened",
         "need.snoozed",
         "session.lost",
         "session.continued",
+        "session.observed",
         "delivered.answer",
         "delivered.review",
     ] {
@@ -226,10 +229,6 @@ fn refs_are_omitted_when_empty() {
     let value = serde_json::to_value(&event).expect("event serializes");
     assert_eq!(value["refs"], json!({}));
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn expect_ok(value: &Value) -> Event {
     parse_value(value).unwrap_or_else(|error| panic!("expected valid event: {error}"))
@@ -267,7 +266,6 @@ fn body_mut(value: &mut Value) -> &mut serde_json::Map<String, Value> {
         .expect("fixture body object")
 }
 
-/// Insert a field that the base fixture does not declare.
 fn insert_field(object: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
     object.insert(key.to_owned(), value);
 }
@@ -283,10 +281,6 @@ fn remove_ref(value: &mut Value, name: &str) {
 fn retarget(value: &mut Value, writer: &str) {
     value["writer"] = json!(writer);
 }
-
-// ---------------------------------------------------------------------------
-// Fixed wire cases
-// ---------------------------------------------------------------------------
 
 fn base_ask() -> Value {
     serde_json::from_str(
@@ -403,10 +397,6 @@ fn fixed_wire_seen_fact_with_cause_is_structurally_accepted() {
     expect_ok(&value);
 }
 
-// ---------------------------------------------------------------------------
-// Complete allowed-ref matrix
-// ---------------------------------------------------------------------------
-
 const SCALAR_REFS: [&str; 7] = [
     "node",
     "ask",
@@ -424,7 +414,7 @@ struct MatrixCase {
     basis: bool,
 }
 
-const MATRIX: [MatrixCase; 25] = [
+const MATRIX: [MatrixCase; 28] = [
     MatrixCase {
         key: "project.declared",
         required: &[],
@@ -457,7 +447,6 @@ const MATRIX: [MatrixCase; 25] = [
     },
     MatrixCase {
         key: "work.progress.dropped",
-        // The attempt is optional: a never-started step is dropped without one.
         required: &["node"],
         allowed: &["node", "attempt"],
         basis: true,
@@ -512,7 +501,6 @@ const MATRIX: [MatrixCase; 25] = [
     },
     MatrixCase {
         key: "delivery",
-        // The receipt is optional; without one the delivery lists no criteria.
         required: &["node", "attempt"],
         allowed: &["node", "attempt", "receipt", "supersedes"],
         basis: false,
@@ -548,6 +536,18 @@ const MATRIX: [MatrixCase; 25] = [
         basis: false,
     },
     MatrixCase {
+        key: "plan.closed",
+        required: &["node"],
+        allowed: &["node"],
+        basis: false,
+    },
+    MatrixCase {
+        key: "plan.reopened",
+        required: &["node"],
+        allowed: &["node"],
+        basis: false,
+    },
+    MatrixCase {
         key: "need.snoozed",
         required: &[],
         allowed: &[],
@@ -561,6 +561,12 @@ const MATRIX: [MatrixCase; 25] = [
     },
     MatrixCase {
         key: "session.continued",
+        required: &[],
+        allowed: &[],
+        basis: false,
+    },
+    MatrixCase {
+        key: "session.observed",
         required: &[],
         allowed: &[],
         basis: false,
@@ -620,9 +626,12 @@ fn wire_kind(key: &str) -> &'static str {
             "rule.set" => "rule.set",
             "policy.set" => "policy.set",
             "plan.dropped" => "plan.dropped",
+            "plan.closed" => "plan.closed",
+            "plan.reopened" => "plan.reopened",
             "need.snoozed" => "need.snoozed",
             "session.lost" => "session.lost",
             "session.continued" => "session.continued",
+            "session.observed" => "session.observed",
             _ => panic!("unknown wire kind key {other}"),
         },
     }
@@ -715,10 +724,6 @@ fn pulse_node_and_attempt_must_be_paired() {
     insert_ref(&mut value, "attempt", REF_ID);
     assert_error_code(&value, "E_VALIDATION");
 }
-
-// ---------------------------------------------------------------------------
-// SourcePath grammar
-// ---------------------------------------------------------------------------
 
 #[test]
 fn source_path_accepts_exact_writer_grammar() {
@@ -813,10 +818,6 @@ fn source_path_reparse_uses_parsed_fields() {
     assert_eq!(error.detail(), Some("inconsistent_source_path"));
 }
 
-// ---------------------------------------------------------------------------
-// Roles and agent binding
-// ---------------------------------------------------------------------------
-
 const AGENT_ONLY: [&str; 12] = [
     "work.progress.started",
     "work.progress.done",
@@ -832,19 +833,22 @@ const AGENT_ONLY: [&str; 12] = [
     "delivery",
 ];
 
-const HUMAN_ONLY: [&str; 6] = [
+const HUMAN_ONLY: [&str; 8] = [
     "decision.answer",
     "review.result",
     "rule.set",
     "policy.set",
     "plan.dropped",
+    "plan.closed",
+    "plan.reopened",
     "need.snoozed",
 ];
 
-const STEWARD_ONLY: [&str; 5] = [
+const STEWARD_ONLY: [&str; 6] = [
     "evidence.observed",
     "session.lost",
     "session.continued",
+    "session.observed",
     "delivered.answer",
     "delivered.review",
 ];
@@ -937,7 +941,6 @@ fn human_or_agent_kinds_require_the_matching_agent_binding() {
 
 #[test]
 fn human_owned_plan_fields_reject_agent_writers() {
-    // Agents may archive a project; a human's value outranks theirs in the fold.
     let mut archived = valid_event("project.declared.agent");
     body_mut(&mut archived).insert("archived".to_owned(), json!(true));
     expect_ok(&archived);
@@ -962,10 +965,6 @@ fn human_owned_plan_fields_accept_operator_writers() {
     body_mut(&mut paused).insert("handoff".to_owned(), json!(false));
     expect_ok(&paused);
 }
-
-// ---------------------------------------------------------------------------
-// Envelope and JSON limits
-// ---------------------------------------------------------------------------
 
 fn raw_parse(line: &[u8], source: &agendar_core::model::SourcePath) -> agendar_core::Result<Event> {
     parse_event(line, source)
@@ -1117,10 +1116,6 @@ fn envelope_rejects_bad_project_writer_and_timestamps() {
     value["ts"] = json!("2026-01-01T00:00:00.123Z");
     expect_ok(&value);
 }
-
-// ---------------------------------------------------------------------------
-// Identifier and primitive limits
-// ---------------------------------------------------------------------------
 
 fn node_with_segments(count: usize, width: usize) -> String {
     (0..count)
@@ -1288,10 +1283,6 @@ fn duplicate_refs_and_self_references_are_rejected() {
     assert_error(&too_many, "/refs/causes", "refs_limit");
 }
 
-// ---------------------------------------------------------------------------
-// Text limits, trimming and control characters
-// ---------------------------------------------------------------------------
-
 fn set_project_title(value: &mut Value, title: &str) {
     body_mut(value)["title"] = json!(title);
 }
@@ -1409,10 +1400,6 @@ fn rule_and_review_reason_limits_are_enforced() {
     assert_error(&review, "/reason", "length");
 }
 
-// ---------------------------------------------------------------------------
-// Decision card shape and limits
-// ---------------------------------------------------------------------------
-
 fn ask_with_card(card: Value) -> Value {
     event(
         "decision.ask",
@@ -1485,7 +1472,6 @@ fn card_option_structure_and_text_limits_are_enforced() {
     icon["options"][0]["icon"] = json!("emoji");
     let unknown = ask_with_card(icon);
     assert_error(&unknown, "/card/options/0/icon", "unknown_icon");
-    // The rejection names the icons an agent may use instead.
     let hint = expect_err(&unknown).hint().unwrap_or_default().to_owned();
     assert!(
         hint.contains("git-branch") && hint.contains("circle-dot"),
@@ -1755,7 +1741,6 @@ fn card_timeout_and_report_are_validated() {
         "blob_size",
     );
 
-    // SVG is a project icon only.
     let mut svg_report = card();
     svg_report["report"] = json!({"host": HOST, "sha256": DIGEST, "ext": "svg", "bytes": 10});
     assert_error(
@@ -1772,10 +1757,6 @@ fn card_timeout_and_report_are_validated() {
     extra["extra"] = json!(true);
     assert_error_code(&ask_with_card(extra), "E_VALIDATION");
 }
-
-// ---------------------------------------------------------------------------
-// Delivery demos, criteria and disclosure
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_delivery_line_without_a_receipt_lists_no_criteria() {
@@ -1970,12 +1951,6 @@ fn delivery_demo_extensions_must_match_the_demo_kind() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Exact nested object shapes
-// ---------------------------------------------------------------------------
-
-/// Replace an object-shaped slot with a positional array of its field values,
-/// which a derived serde struct decoder would otherwise accept.
 fn positional(value: &Value) -> Value {
     Value::Array(
         value
@@ -2259,8 +2234,6 @@ fn semantic_arrays_still_accept() {
     assert_round_trip(&event);
 }
 
-/// The exact malformed inputs reported by review round 1, applied to the frozen
-/// seed events rather than to test fixtures.
 #[test]
 fn every_object_slot_in_frozen_seeds_rejects_positional_arrays() {
     let seeds = [
@@ -2448,15 +2421,11 @@ fn delivery_name_and_disclosure_are_validated() {
     assert_error(&blank, "/disclosure/proven/0", "blank_string");
 }
 
-// ---------------------------------------------------------------------------
-// Work progress and observations
-// ---------------------------------------------------------------------------
-
 #[test]
 fn work_progress_status_refs_and_evidence_are_validated() {
     let mut missing_eta = valid_event("work.progress.started");
     body_mut(&mut missing_eta).remove("eta");
-    assert_error(&missing_eta, "/eta", "started_requires_eta");
+    expect_ok(&missing_eta);
 
     let mut started_with_attempt = valid_event("work.progress.started");
     insert_ref(&mut started_with_attempt, "attempt", REF_ID);
@@ -2585,8 +2554,6 @@ fn evidence_observed_checks_times_digests_and_host() {
     let event = expect_ok(&blob_digest);
     assert_round_trip(&event);
 
-    // Only requires `digest == output.sha256`; the checked
-    // artifact digest may legitimately differ from the check-output digest.
     let mut distinct_method_digest = valid_event("evidence.observed");
     let method_digest = "b".repeat(64);
     body_mut(&mut distinct_method_digest)["method"] =
@@ -2623,10 +2590,6 @@ fn evidence_observed_checks_times_digests_and_host() {
     body_mut(&mut bad_time)["started_at"] = json!("2026-01-01T00:00:00Z");
     assert_error_code(&bad_time, "E_VALIDATION");
 }
-
-// ---------------------------------------------------------------------------
-// Reviews, rules, policy and policy evaluation
-// ---------------------------------------------------------------------------
 
 #[test]
 fn review_result_requires_reason_for_send_back_and_rule_only_then() {
@@ -2700,7 +2663,6 @@ fn review_comments_round_trip_and_are_validated() {
         {"anchor": {"kind": "transcript_line", "demo": 1, "line": 12, "quote": ""}, "text": "Missing output."},
         {"anchor": {"kind": "region", "demo": 2, "x": 100, "y": 50, "w": 300, "h": 150}, "text": "Clipped."},
     ]);
-    // A send-back with only comments needs no reason, and survives a round trip.
     let event = expect_ok(&send_back_with(comments.clone()));
     let EventPayload::ReviewResult(body) = &event.payload else {
         panic!("review.result");
@@ -2713,7 +2675,6 @@ fn review_comments_round_trip_and_are_validated() {
     let back: agendar_core::model::ReviewResult =
         serde_json::from_value(wire).expect("deserialize");
     assert_eq!(&back, body);
-    // No comments: the field is not written at all.
     let plain = agendar_core::model::ReviewResult {
         comments: Vec::new(),
         ..back
@@ -2749,7 +2710,6 @@ fn review_comments_round_trip_and_are_validated() {
         );
     }
     expect_ok(&send_back_with(region(0, 0, 1000, 1000)));
-    // Floats are not integers.
     assert_error_code(
         &send_back_with(
             json!([{"anchor": {"kind": "region", "demo": 0, "x": 0.5, "y": 0, "w": 10, "h": 10}, "text": "here"}]),
@@ -3000,10 +2960,6 @@ fn policy_event_and_observation_body_references_require_causes() {
     assert_error(&self_reference, "/refs/causes/0", "self_reference");
 }
 
-// ---------------------------------------------------------------------------
-// policy/rule wrapper isolation and literal hashes
-// ---------------------------------------------------------------------------
-
 const POLICY_REVISION_ABSENT: &str =
     "cc72a32077417c9f554f0a3b5a305c33331c767c36c79c9e2bafe1c038ab4cb5";
 const RULE_REVISION_ABSENT: &str =
@@ -3120,10 +3076,6 @@ fn revision_is_not_a_raw_policy_or_rule_body_field() {
     let value = event("rule.set", rule, json!({}), OPERATOR);
     assert_error_code(&value, "E_VALIDATION");
 }
-
-// ---------------------------------------------------------------------------
-// Remaining body shapes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn empty_patches_and_glyph_vocabulary_are_validated() {
@@ -3274,8 +3226,6 @@ fn session_lost_and_delivered_shapes_are_validated() {
     body_mut(&mut by).insert("agent".to_owned(), agent());
     assert_error_code(&by, "E_VALIDATION");
 
-    // A snooze: a row id, the row's revision and a time at most seven days
-    // after the event's own. A time at or before it is valid (it ends one).
     let seven_days = valid_event("need.snoozed");
     let ts = seven_days["ts"].as_str().expect("ts").to_owned();
     let after = |ms: i64| {
@@ -3326,6 +3276,35 @@ fn session_lost_and_delivered_shapes_are_validated() {
     let mut extra = valid_event("session.continued");
     body_mut(&mut extra).insert("harness".to_owned(), json!("claude_code"));
     assert_error_code(&extra, "E_VALIDATION");
+
+    for (field, value) in [
+        ("observer_key", json!("")),
+        ("observer_key", json!("k".repeat(65))),
+        ("observer_key", json!("has space")),
+        ("worktree", json!("/Users/someone/repo")),
+        ("worktree", json!("C:\\work")),
+        ("worktree", json!("../up")),
+        ("worktree", json!("w".repeat(65))),
+        ("worktree", json!("line\nbreak")),
+        ("context", json!("")),
+        ("context", json!("tab\there")),
+        ("state", json!("sleeping")),
+    ] {
+        let mut bad = valid_event("session.observed");
+        body_mut(&mut bad)[field] = value;
+        assert_error_code(&bad, "E_VALIDATION");
+    }
+    let mut extra = valid_event("session.observed");
+    body_mut(&mut extra).insert("cwd".to_owned(), json!("/Users/someone/repo"));
+    assert_error_code(&extra, "E_VALIDATION");
+    let mut on_a_step = valid_event("session.observed");
+    insert_ref(&mut on_a_step, "node", "x");
+    assert_error_code(&on_a_step, "E_VALIDATION");
+    let mut minimal = valid_event("session.observed");
+    for field in ["session", "worktree", "context"] {
+        body_mut(&mut minimal).remove(field);
+    }
+    expect_ok(&minimal);
 
     let mut bad_transport = valid_event("delivered.answer");
     body_mut(&mut bad_transport)["transport"] = json!("carrier-pigeon");
@@ -3541,7 +3520,6 @@ fn delivery_replies_need_supersedes_and_one_short_reply_per_target() {
         }
         value
     };
-    // A delivery without replies keeps its exact bytes: the field is skipped.
     let plain = expect_ok(&valid_event("delivery"));
     let bytes = serde_json::to_value(&plain).expect("json");
     assert!(bytes["body"].get("replies").is_none(), "{bytes}");
@@ -3594,6 +3572,150 @@ fn delivery_replies_need_supersedes_and_one_short_reply_per_target() {
     );
     assert_error_code(
         &with_replies(json!([{"comment": 1, "text": "a", "extra": true}]), true),
+        "E_VALIDATION",
+    );
+}
+
+#[test]
+fn an_owner_close_names_its_reason_and_never_supersedes_its_own_step() {
+    let mut completed = valid_event("plan.closed");
+    let body = body_mut(&mut completed);
+    body.insert("reason".to_owned(), json!("completed"));
+    body.remove("superseded_by");
+    body.remove("note");
+    expect_ok(&completed);
+
+    let mut itself = valid_event("plan.closed");
+    body_mut(&mut itself)["superseded_by"] = json!("x");
+    assert_error(&itself, "/superseded_by", "supersedes_itself");
+
+    let mut completed_by = valid_event("plan.closed");
+    body_mut(&mut completed_by)["reason"] = json!("completed");
+    assert_error(
+        &completed_by,
+        "/superseded_by",
+        "superseded_by_needs_superseded",
+    );
+
+    let mut no_reason = valid_event("plan.closed");
+    body_mut(&mut no_reason).remove("reason");
+    assert_error_code(&no_reason, "E_VALIDATION");
+
+    let mut unknown_reason = valid_event("plan.closed");
+    body_mut(&mut unknown_reason)["reason"] = json!("verified");
+    assert_error_code(&unknown_reason, "E_VALIDATION");
+
+    let mut long_note = valid_event("plan.closed");
+    body_mut(&mut long_note)["note"] = json!("n".repeat(400));
+    assert_error_code(&long_note, "E_VALIDATION");
+
+    let mut empty_reopen = valid_event("plan.reopened");
+    body_mut(&mut empty_reopen).remove("note");
+    expect_ok(&empty_reopen);
+
+    let mut control = valid_event("plan.reopened");
+    body_mut(&mut control)["note"] = json!("a\u{7}b");
+    assert_error_code(&control, "E_VALIDATION");
+
+    let mut by_agent = valid_event("plan.reopened");
+    body_mut(&mut by_agent).insert("agent".to_owned(), agent());
+    assert_error_code(&by_agent, "E_VALIDATION");
+}
+
+fn pulse_with(evidence: Value) -> Value {
+    let mut value = valid_event("pulse.work");
+    body_mut(&mut value).insert("evidence".to_owned(), evidence);
+    value
+}
+
+#[test]
+fn a_pulse_without_evidence_still_decodes_and_omits_it() {
+    let event = expect_ok(&valid_event("pulse.work"));
+    let EventPayload::Pulse(body) = &event.payload else {
+        panic!("a pulse");
+    };
+    assert!(body.evidence.is_empty());
+    let value = serde_json::to_value(&event).expect("serialize");
+    assert!(value["body"].get("evidence").is_none());
+    assert_round_trip(&event);
+}
+
+#[test]
+fn pulse_evidence_of_every_kind_round_trips() {
+    let image = json!({
+        "kind": "image",
+        "blob": {"host": "h-00000000000000000000000001", "sha256": DIGEST, "ext": "png", "bytes": 10},
+        "alt": "The settings page",
+    });
+    let event = expect_ok(&pulse_with(json!([
+        {"kind": "check", "label": "cargo test", "passed": true, "summary": "596 passed"},
+        {"kind": "ref", "ref_kind": "commit", "value": "2d71f756f", "label": "core"},
+        {"kind": "snippet", "title": "Output", "text": "line one\nline two"},
+    ])));
+    assert_round_trip(&event);
+    expect_ok(&pulse_with(json!([image])));
+    expect_ok(&pulse_with(
+        json!([{"kind": "ref", "ref_kind": "ticket", "value": "AG-12"}]),
+    ));
+}
+
+#[test]
+fn pulse_evidence_is_strictly_bounded() {
+    let check = |label: &str| json!({"kind": "check", "label": label, "passed": false});
+    assert_error(
+        &pulse_with(json!([check("a"), check("b"), check("c"), check("d")])),
+        "/evidence",
+        "pulse_evidence_count",
+    );
+    assert_error(
+        &pulse_with(json!([check(&"l".repeat(101))])),
+        "/evidence/0/label",
+        "length",
+    );
+    expect_ok(&pulse_with(json!([check(&"l".repeat(100))])));
+    assert_error(
+        &pulse_with(json!([check("a\nb")])),
+        "/evidence/0/label",
+        "control_character",
+    );
+    assert_error(
+        &pulse_with(json!([{"kind": "ref", "ref_kind": "Commit", "value": "x"}])),
+        "/evidence/0/ref_kind",
+        "pulse_evidence_ref_kind",
+    );
+    assert_error(
+        &pulse_with(json!([{"kind": "ref", "ref_kind": "commit", "value": "v".repeat(201)}])),
+        "/evidence/0/value",
+        "length",
+    );
+    let thirteen = vec!["line"; 13].join("\n");
+    assert_error(
+        &pulse_with(json!([{"kind": "snippet", "text": thirteen}])),
+        "/evidence/0/text",
+        "pulse_evidence_lines",
+    );
+    assert_error(
+        &pulse_with(json!([{"kind": "snippet", "text": "s".repeat(801)}])),
+        "/evidence/0/text",
+        "length",
+    );
+    assert_error(
+        &pulse_with(json!([{"kind": "snippet", "text": "a\u{0}b"}])),
+        "/evidence/0/text",
+        "control_character",
+    );
+    let svg = json!({
+        "kind": "image",
+        "blob": {"host": "h-00000000000000000000000001", "sha256": DIGEST, "ext": "txt", "bytes": 10},
+        "alt": "A page",
+    });
+    assert_error_code(&pulse_with(json!([svg])), "E_VALIDATION");
+    assert_error_code(
+        &pulse_with(json!([{"kind": "check", "label": "x", "passed": true, "extra": 1}])),
+        "E_VALIDATION",
+    );
+    assert_error_code(
+        &pulse_with(json!([{"kind": "video", "label": "x"}])),
         "E_VALIDATION",
     );
 }

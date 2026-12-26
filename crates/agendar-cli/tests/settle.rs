@@ -1,13 +1,3 @@
-//! `agendar settle` and the debt line, end to end against a temp Vault: a
-//! session holding a step past its ETA, a free step another agent abandoned,
-//! a question on a step it dropped, a step the owner handed off after its
-//! question was answered (continued with `--applies`), and planned steps
-//! offered five at a time.
-//!
-//! Past starts are written through the core with a clock in the past (as if a
-//! host's file synced late), so the test does not wait. Set
-//! `AGENDAR_SETTLE_TRANSCRIPT` to a file path to save the CLI transcript.
-
 mod support;
 
 use std::fmt::Write as _;
@@ -28,7 +18,6 @@ use agendar_core::vault::{
 };
 use support::{CliEnv, expect_success};
 
-/// A fixed clock for the backdated events.
 struct At(UtcTime);
 
 impl Clock for At {
@@ -91,7 +80,6 @@ fn append(env: &CliEnv, role: WriterRole, draft: EventDraft, secs_ago: i64) -> S
     .to_owned()
 }
 
-/// `progress started` by `session` on `node`, `secs_ago` in the past.
 fn backdated_start(env: &CliEnv, session: &str, node: &str, secs_ago: i64, note: &str) -> String {
     let session: SessionId = session.parse().expect("session");
     let draft = EventDraft {
@@ -116,7 +104,6 @@ fn backdated_start(env: &CliEnv, session: &str, node: &str, secs_ago: i64, note:
     append(env, WriterRole::Agent(session), draft, secs_ago)
 }
 
-/// The host reports `session` gone (what the steward writes).
 fn lost(env: &CliEnv, session: &str) -> String {
     let draft = EventDraft {
         refs: Refs::default(),
@@ -201,8 +188,6 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
         &env.run(&["project", "declare", "--json", &project]),
         "project declare",
     );
-    // 30 steps: four in play (declared by A), 26 planned in two milestones
-    // (declared by B).
     declare(&env, "core/held", Some("MVP"));
     declare(&env, "core/gone", Some("MVP"));
     declare(&env, "core/wake", Some("MVP"));
@@ -219,7 +204,7 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
     let mut log = Transcript(String::new());
     log.note("A started core/held 3 hours ago with an ETA of 30m..1h and said nothing since.");
     let held = backdated_start(&env, &a, "core/held", 3 * 60 * 60, "first pass");
-    log.note("B started core/wake two days ago and went silent: the step is free.");
+    log.note("B started core/wake two days ago (ETA up to 1h) and went silent: the step is free an hour after its ETA.");
     backdated_start(
         &env,
         &b,
@@ -313,7 +298,6 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
         data["open"],
         "open: 1 yours, 2 to take, 1 question on a closed step, 26 planned"
     );
-    // Its open question holds its steps for the owner (until it folds).
     assert_eq!(
         lines(&data["yours"]),
         [format!(
@@ -327,7 +311,7 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
             format!(
                 "you may continue core/handoff (handed off by the owner); apply its answer: progress started --node core/handoff --eta <range> --applies {answer}"
             ),
-            "you may take core/wake (abandoned 23h00m ago): progress started --node core/wake --eta <range>".to_owned(),
+            "free step core/wake (abandoned 1d22h ago) — adopt: progress started --node core/wake --eta <range>; already merged (verify git): progress done --node core/wake --note \"<commit/proof>\"; superseded: progress dropped --node core/wake --note \"<reason>\"".to_owned(),
         ]
     );
     let questions = lines(&data["questions"]);
@@ -340,7 +324,6 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
         questions[0]
     );
     assert_eq!(data["planned"], 26);
-    // All agent-written, no stronger signal separates them: the oldest touch first.
     assert_eq!(
         nodes(&data["candidates"]),
         ["plan/s01", "plan/s02", "plan/s03", "plan/s04", "plan/s05"]
@@ -360,7 +343,6 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
         settle_bytes * 2 < board_bytes,
         "settle {settle_bytes} vs board {board_bytes}"
     );
-    // reconcile names only what A may act on: no lost owner's step it cannot take.
     let reconcile: Vec<(String, String)> = board["data"]["reconcile"]
         .as_array()
         .expect("reconcile")
@@ -410,15 +392,14 @@ fn settle_says_what_a_session_owes_and_boundary_commands_carry_one_debt_line() {
     );
     let yours = lines(&data["yours"]);
     assert!(
-        (yours[0].starts_with("core/held: 2h00m past ETA, freed in 2")
-            || yours[0].starts_with("core/held: 1h59m past ETA, freed in 2"))
+        (yours[0].starts_with("core/held: 2h00m past ETA, freed in 3")
+            || yours[0].starts_with("core/held: 1h59m past ETA, freed in 4"))
             && yours[0].contains(" if no word: pulse --node core/held"),
         "{}",
         yours[0]
     );
     assert!(yours[0].contains(&format!("--attempt {held}")));
     assert!(data.get("questions").is_none());
-    // The five planned steps shown rest for a week; the next five come.
     assert_eq!(
         nodes(&data["candidates"]),
         ["plan/s06", "plan/s07", "plan/s08", "plan/s09", "plan/s10"]
@@ -524,7 +505,6 @@ fn the_debt_line_is_only_on_boundary_commands_and_only_when_something_is_owed() 
         .expect("attempt")
         .to_owned();
 
-    // Delivered: in review, nothing owed, so no line.
     let demo = env.repo.join("demo.txt");
     fs::write(&demo, b"demo transcript\n").expect("demo");
     let delivery = write_json(
@@ -557,8 +537,6 @@ fn the_debt_line_is_only_on_boundary_commands_and_only_when_something_is_owed() 
         json!({"open": "open: nothing", "in_review": {"n": 1, "say": "nothing to do: the owner holds it"}, "planned": 0})
     );
 
-    // A new planned step is something to look at once: inbox carries the line,
-    // reads do not.
     declare(&env, "core/b", None);
     let inbox = expect_success(&env.run(&["inbox"]), "inbox");
     assert_eq!(inbox["data"]["debt"], "open: 1 planned · agendar settle");
@@ -572,10 +550,8 @@ fn the_debt_line_is_only_on_boundary_commands_and_only_when_something_is_owed() 
     }
     let settle = expect_success(&env.run(&["settle"]), "settle");
     assert_eq!(nodes(&settle["data"]["candidates"]), ["core/b"]);
-    // Shown: nothing owed for a week.
     let inbox = expect_success(&env.run(&["inbox"]), "inbox");
     assert!(inbox["data"].get("debt").is_none(), "{inbox}");
-    // Dropping it is a boundary; nothing left, so no line.
     let dropped = expect_success(
         &env.run(&[
             "progress",

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agendar: manage your coding agents like a product manager</title>
-<meta name="description" content="A desktop app and CLI where your coding agents report their plan, ask for decisions and deliver work for review. It lists only what needs you. Works with Claude Code, Codex, Cursor, Gemini CLI and more.">
+<meta name="description" content="A desktop app and CLI where your coding agents report their plan, ask for decisions and deliver work for review. It lists only what needs you. Works with Claude Code, Codex, Cursor, Antigravity and more.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#eeeeeb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f0f0e" media="(prefers-color-scheme: dark)">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Agendar">
 <meta property="og:title" content="Agendar: manage your coding agents like a product manager">
-<meta property="og:description" content="An agenda for your AI coding agents. It lists only what needs you. Your answer wakes the agent session that asked.">
+<meta property="og:description" content="An agenda for your AI coding agents: plans, questions, and finished work in one place. You see only what needs you.">
 <meta property="og:url" content="https://mxlo.top/agendar/">
 <meta property="og:image" content="https://mxlo.top/agendar/images/og.png">
 <meta property="og:image:width" content="1200">
@@ -23,14 +23,14 @@
 <meta property="og:image:alt" content="Agendar: manage your coding agents like a product manager">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Agendar: manage your coding agents like a product manager">
-<meta name="twitter:description" content="An agenda for your AI coding agents. It lists only what needs you. Your answer wakes the agent session that asked.">
+<meta name="twitter:description" content="An agenda for your AI coding agents: plans, questions, and finished work in one place. You see only what needs you.">
 <meta name="twitter:image" content="https://mxlo.top/agendar/images/og.png">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Agendar",
-  "description": "A desktop app and CLI for managing AI coding agents like a product manager: agents report their plan, ask for decisions with a card and deliver work for review. It lists only what needs you, and your answer wakes the agent session that asked. Works with Claude Code, Codex, Cursor, Gemini CLI, Antigravity, opencode, pi and anything that runs a shell.",
+  "description": "A desktop app and CLI for managing AI coding agents like a product manager: agents report their plan, ask for decisions with a card and deliver work for review. It lists only what needs you, and your answer wakes the agent session that asked. Works with Claude Code, Codex, Cursor, Antigravity, opencode, pi and anything that runs a shell.",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Windows, Linux",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -70,7 +70,7 @@
       "name": "Does Agendar start agents or assign work to them?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "No. Agents declare the plan and take steps themselves. You answer, review, edit the goal, pause a step, or drop it. Agendar records that intent. It never starts, resumes, or stops a session."
+        "text": "It never assigns work. Agents declare the plan and take steps themselves. You answer, review, edit the goal, pause a step, or drop it. Agendar records that intent. Off by default, Agendar never starts a session unless you explicitly opt in and configure Wake per project. It never stops one."
       }
     },
     {
@@ -78,7 +78,7 @@
       "name": "Which coding agents does it work with?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Claude Code and Codex connect through hooks. Cursor, Gemini CLI, Antigravity, opencode, and pi connect through the MCP server (agendar mcp). Anything that runs a shell can use the agendar CLI and the Agent Skill."
+        "text": "Claude Code and Codex connect through hooks. Antigravity uses the MCP server and hooks. Cursor, opencode, and pi connect through the MCP server (agendar mcp). Anything that runs a shell can use the agendar CLI and the Agent Skill."
       }
     },
     {
@@ -86,7 +86,7 @@
       "name": "How does my answer reach the agent?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "In Claude Code, a background hook waits for the answer and wakes the idle session with it. Codex gets it through its hooks at the thread's next turn. MCP agents call the wait tool. Any other agent runs agendar wait or reads agendar inbox. The agent applies the receipt and acknowledges it."
+        "text": "In Claude Code, a background hook waits for the answer and wakes the idle session with it. Codex gets it through its hooks at the thread's next turn. MCP agents call the wait tool. Any other agent runs agendar wait or reads agendar inbox. The agent applies the receipt and acknowledges it. With Wake on, a waiting Thread or answer can also reach a project with no agent running."
       }
     },
     {
@@ -102,7 +102,7 @@
       "name": "Does it need a server? Where is my data kept?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "No server and no account. Each machine appends to its own plain files in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or a local folder. The app works offline, sends no telemetry, and lets several machines share one agenda."
+        "text": "No server and no account. Each machine appends to its own plain files in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or a local folder. The app works offline, sends no telemetry, and lets several machines share one agenda. Update checks (on by default, can be turned off) contact GitHub. If you opt in to Peer Fast-Sync, the app also listens on your LAN or Tailscale for your paired devices."
       }
     },
     {
@@ -174,7 +174,6 @@ svg.i { width: 1em; height: 1em; flex: none; fill: none; stroke: currentColor; s
 
 .wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 
-/* Header */
 .top { display: flex; align-items: center; justify-content: space-between; height: 72px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 650; font-size: 17px; letter-spacing: -0.01em; text-decoration: none; }
 .brand img { width: 30px; height: 30px; }
@@ -182,17 +181,6 @@ svg.i { width: 1em; height: 1em; flex: none; fill: none; stroke: currentColor; s
 .top nav a { text-decoration: none; color: var(--fg2); }
 .top nav a:hover { color: var(--fg); }
 
-/* Hero */
-.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 470px); gap: 64px; align-items: center; padding: 56px 24px 96px; }
-.hero h1 {
-  font-family: var(--display);
-  font-size: clamp(2.4rem, 5vw, 3.9rem);
-  font-weight: 700;
-  line-height: 1.02;
-  letter-spacing: -0.04em;
-  margin: 0 0 24px;
-  max-width: 14ch;
-}
 .lede { font-size: clamp(1.1rem, 1.6vw, 1.3rem); line-height: 1.45; color: var(--fg2); margin: 0 0 32px; max-width: 34ch; }
 .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 .btn {
@@ -206,58 +194,6 @@ svg.i { width: 1em; height: 1em; flex: none; fill: none; stroke: currentColor; s
 .btn-primary:hover { opacity: 0.88; border-color: var(--fg); }
 .fine { margin: 18px 0 0; font-size: 14px; color: var(--fg2); }
 
-/* Live agenda demo */
-.demo {
-  background: var(--side);
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  box-shadow: var(--shadow);
-  padding: 20px 14px 14px;
-  font-size: 14px;
-  line-height: 1.35;
-}
-.demo-h { display: flex; align-items: baseline; gap: 7px; margin: 0 10px 10px; font-size: 15px; font-weight: 650; }
-.demo-h .n { color: var(--fg2); font-weight: 500; }
-.demo-h .count { color: var(--count); }
-.demo-h .count.zero { color: var(--fg3); }
-.demo-sec + .demo-sec { margin-top: 22px; }
-.ask { background: var(--fill); border-radius: 12px; padding: 14px 12px 12px; }
-.ask-q { display: flex; gap: 10px; font-weight: 600; font-size: 15px; line-height: 1.3; }
-.ask-q svg { margin-top: 2px; color: var(--fg2); }
-.ask-meta { display: flex; align-items: center; gap: 6px; margin: 6px 0 12px 26px; color: var(--fg2); font-size: 13px; }
-.opts { display: grid; gap: 8px; }
-.opt {
-  display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: baseline;
-  text-align: left; width: 100%;
-  padding: 10px 12px; border-radius: 10px;
-  background: var(--win); color: var(--fg);
-  border: 1px solid var(--line);
-  font: inherit; cursor: pointer;
-}
-.opt:hover { border-color: var(--fg3); }
-.opt.rec { border: 1.5px solid var(--fg); padding: 9.5px 11.5px; }
-.opt-l { font-weight: 600; }
-.opt-r { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--fg2); white-space: nowrap; }
-.opt-c { grid-column: 1 / -1; color: var(--fg2); font-size: 13px; }
-.done-note { padding: 14px 12px 12px; border-radius: 12px; background: var(--fill); }
-.done-note[hidden], .ask[hidden] { display: none; }
-.done-note .t { margin: 0 0 4px; font-weight: 600; font-size: 15px; }
-.done-note .r { margin: 0 0 10px; color: var(--fg2); font-size: 13px; }
-.linkbtn { background: none; border: 0; padding: 0; font: inherit; font-size: 13px; color: var(--fg); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-
-.projects { list-style: none; margin: 0; padding: 0; }
-.projects li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 10px; border-radius: 8px; font-weight: 550; }
-.steps { display: inline-flex; gap: 5px; }
-.s { width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid var(--fg3); background: transparent; transition: background-color .35s, border-color .35s; }
-.s.done { background: var(--green); border-color: var(--green); }
-.s.need { background: var(--amber); border-color: var(--amber); }
-.s.doing { background: var(--fg); border-color: var(--fg); animation: breathe 2.4s ease-in-out infinite; }
-@keyframes breathe { 50% { opacity: 0.45; } }
-
-.demo-foot { display: flex; align-items: center; gap: 8px; margin: 18px 10px 2px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--fg2); font-size: 13px; }
-.live { width: 8px; height: 8px; border-radius: 50%; background: var(--green); animation: breathe 2.4s ease-in-out infinite; }
-
-/* Sections */
 .band { padding-top: 104px; }
 .band h2 {
   font-family: var(--display);
@@ -282,22 +218,12 @@ svg.i { width: 1em; height: 1em; flex: none; fill: none; stroke: currentColor; s
 }
 .pitch strong { color: var(--fg); font-weight: 600; }
 
-.shot { margin: 40px 0 0; background: var(--win); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden; }
-.shot img { width: 100%; }
-.shots { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(0, 1fr); gap: 20px; align-items: start; margin-top: 40px; }
-.shots .shot { margin: 0; }
-
-/* Feature list */
 .feats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 40px; margin: 48px 0 0; }
 .feats dt { font-weight: 650; margin-bottom: 4px; }
 .feats dd { margin: 0; color: var(--fg2); font-size: 15.5px; }
 
 .fine.names { margin-top: 6px; }
-.role { display: block; margin-bottom: 6px; font-size: 12.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--fg3); }
 
-/* The agent's side: terminal transcripts, and the review it leads to */
-.duo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 20px; align-items: start; margin-top: 40px; }
-.duo .shot { margin: 0; }
 .term { margin: 0; background: var(--win); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden; }
 .term figcaption { padding: 11px 18px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 600; color: var(--fg2); }
 .term pre, .card pre { margin: 0; overflow-x: auto; font: 13.5px/1.6 var(--mono); }
@@ -306,24 +232,13 @@ svg.i { width: 1em; height: 1em; flex: none; fill: none; stroke: currentColor; s
 .term .p { color: var(--fg3); user-select: none; }
 .term .o, .term .c { color: var(--fg2); }
 .term .cap { margin: 0; padding: 11px 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--fg2); }
-.review { background: var(--side); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 22px 20px 20px; font-size: 14.5px; }
-.review-t { margin: 0 0 16px; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
-.claims { list-style: none; margin: 0 0 20px; padding: 0; display: grid; gap: 8px; }
-.claims li { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; background: var(--win); border: 1px solid var(--line); border-radius: 10px; }
-.tag { flex: none; min-width: 104px; font-size: 12px; font-weight: 600; color: var(--fg2); }
-.tag.t-seen { color: var(--green); }
-.tag.t-not { color: var(--count); }
-.review-a { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
-.btn-sm { height: 36px; padding: 0 14px; border-radius: 9px; font-size: 14px; }
 
-/* Ways in for agents */
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 32px; }
 .card { display: flex; flex-direction: column; background: var(--win); border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 16px; min-width: 0; }
 .card h3 { margin: 0 0 6px; font-size: 17px; font-weight: 650; }
 .card p { margin: 0 0 14px; color: var(--fg2); font-size: 14.5px; }
 .card pre { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12.5px; }
 
-/* Tables */
 .table-wrap { margin-top: 32px; overflow-x: auto; max-width: 760px; }
 table { width: 100%; border-collapse: collapse; font-size: 15.5px; }
 th, td { text-align: left; padding: 13px 16px 13px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -351,7 +266,6 @@ td a { font-family: var(--mono); font-size: 14px; }
 .note p:last-child { margin: 0; }
 .note strong { color: var(--fg); }
 
-/* Questions */
 .faq { max-width: 760px; margin: 32px 0 0; border-top: 1px solid var(--line); }
 .faq details { border-bottom: 1px solid var(--line); }
 .faq summary {
@@ -369,7 +283,6 @@ td a { font-family: var(--mono); font-size: 14px; }
 .faq summary:hover::after { border-color: var(--fg); }
 .faq details p { margin: -4px 0 18px; max-width: 62ch; color: var(--fg2); font-size: 15.5px; }
 
-/* Footer */
 .foot { margin-top: 120px; padding: 32px 0 48px; border-top: 1px solid var(--line); }
 .foot .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; align-items: center; font-size: 14px; color: var(--fg2); }
 .foot .brand { color: var(--fg); font-size: 15px; }
@@ -378,32 +291,71 @@ td a { font-family: var(--mono); font-size: 14px; }
 .foot nav a { text-decoration: none; }
 .foot nav a:hover { color: var(--fg); }
 
+.hero { padding: 48px 24px 0; }
+.hero h1 { font-family: var(--display); font-size: clamp(2.4rem, 5.6vw, 4rem); font-weight: 700; line-height: 1.04; letter-spacing: -0.04em; margin: 0 0 18px; max-width: 24ch; text-wrap: balance; }
+.hero .lede { max-width: none; }
+
+.day { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 20px; align-items: stretch; margin-top: 40px; }
+.agenda { display: flex; flex-direction: column; background: var(--side); border: 1px solid var(--line); border-radius: 18px; padding: 14px 10px 10px; }
+.agenda-h { display: flex; align-items: center; justify-content: space-between; padding: 0 10px 8px; font-size: 13px; font-weight: 600; color: var(--fg2); }
+.agenda [role="tablist"] { display: flex; flex-direction: column; flex: 1; gap: 2px; }
+.slot { position: relative; display: grid; grid-template-columns: 48px minmax(0, 1fr); flex: 1 0 auto; align-content: center; gap: 0 8px; width: 100%; padding: 9px 10px; border: 0; border-radius: 11px; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; overflow: hidden; }
+.slot:hover { background: var(--fill); }
+.slot time { font: 500 13px/1.7 var(--mono); color: var(--fg3); }
+.slot b { font-size: 15.5px; font-weight: 600; letter-spacing: -0.01em; }
+.slot span { grid-column: 2; font-size: 13.5px; line-height: 1.4; color: var(--fg2); }
+.slot[aria-selected="false"] span { display: none; }
+.slot[aria-selected="true"] { background: var(--win); box-shadow: 0 0 0 1px var(--line); }
+.slot[aria-selected="true"] time { color: var(--count); }
+.slot::after { content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: var(--amber); transform: scaleX(0); transform-origin: left; }
+.playing .slot[aria-selected="true"]::after { animation: run var(--len, 10s) linear forwards; }
+.held .slot::after { animation-play-state: paused !important; }
+@keyframes run { to { transform: scaleX(1); } }
+.pause { display: inline-flex; align-items: center; height: 26px; padding: 0 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--win); color: var(--fg2); font: 500 12.5px/1 var(--ui); cursor: pointer; }
+.pause:hover { color: var(--fg); border-color: var(--fg3); }
+.window { margin: 0; background: var(--win); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow); overflow: hidden; }
+.window img { width: 100%; }
+.stage { position: relative; aspect-ratio: 1280 / 800; min-height: 100%; }
+.stage picture, .stage img { position: absolute; inset: 0; width: 100%; height: 100%; }
+.stage img { object-fit: contain; }
+.stage picture[hidden] { display: none; }
+.stage .desk { background: var(--fill); }
+.stage .desk img { inset: 7% 0 auto; margin: 0 auto; width: 42%; height: auto; border-radius: 14px; box-shadow: var(--shadow); }
+
+.row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr); gap: 48px; align-items: center; margin-top: 72px; }
+.row h3 { margin: 0 0 10px; font-family: var(--display); font-size: 1.5rem; line-height: 1.2; letter-spacing: -0.02em; }
+.row p { margin: 0; color: var(--fg2); }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-top: 36px; }
+
 @media (max-width: 960px) {
-  .hero { grid-template-columns: 1fr; gap: 48px; padding-top: 32px; }
-  .hero h1 { max-width: 16ch; }
-  .duo { grid-template-columns: 1fr; }
+  .hero { padding-top: 40px; }
+  .day { grid-template-columns: minmax(0, 1fr); }
+  .day .window { order: -1; }
+  .agenda { min-height: 372px; }
+  .slot { flex: none; }
+  .row { grid-template-columns: minmax(0, 1fr); gap: 24px; margin-top: 56px; }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .demo { max-width: 520px; }
   .feats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
   body { font-size: 16px; }
   .wrap, .hero { padding-left: 16px; padding-right: 16px; }
   .top { height: 60px; }
-  .hero { padding-bottom: 64px; }
+  .top nav { gap: 16px; font-size: 14px; }
+  .top nav a:first-child { display: none; }
   .band { padding-top: 76px; }
-  .shots { grid-template-columns: 1fr; }
-  .shots .shot:last-child { max-width: 320px; }
-  .feats { grid-template-columns: 1fr; gap: 28px; }
-  .cards { grid-template-columns: 1fr; }
+  .day { margin-top: 40px; }
+  .window, .agenda { border-radius: 13px; }
+  .feats, .cards, .pair { grid-template-columns: minmax(0, 1fr); }
+  .feats { gap: 26px; }
   .term pre { font-size: 12.5px; }
   .cmd code { font-size: 13.5px; }
   .copy span { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .s.doing, .live { animation: none; }
-  .s, .faq summary::after { transition: none; }
+  .slot::after, .pause { display: none; }
+  .faq summary::after { transition: none; }
 }
 </style>
 </head>
@@ -422,289 +374,131 @@ td a { font-family: var(--mono); font-size: 14px; }
 
 <main id="main">
   <section class="wrap hero">
-    <div>
-      <h1>Manage your coding agents like a product manager</h1>
-      <p class="lede">An agenda for your AI coding agents. It lists only what needs you. Your answer wakes the agent session that asked.</p>
-      <div class="actions">
-        <a class="btn btn-primary" id="dl" href="https://github.com/Maolon/agendar/releases/latest">Download</a>
-        <a class="btn" href="https://github.com/Maolon/agendar">View on GitHub</a>
-      </div>
-      <p class="fine" id="dl-fine">Free and open source. macOS, Windows and Linux.</p>
-      <p class="fine names">Works with Claude Code, Codex, Cursor, Gemini CLI, Antigravity, opencode and pi.</p>
+    <h1>Manage your coding agents like a product manager</h1>
+    <p class="lede">An agenda for your AI coding agents: plans, questions, and finished work in one place. You see only what needs you.</p>
+    <div class="actions">
+      <a class="btn btn-primary" id="dl" href="https://github.com/Maolon/agendar/releases/latest">Download</a>
+      <a class="btn" href="https://github.com/Maolon/agendar">View on GitHub</a>
     </div>
+    <p class="fine" id="dl-fine">Free and open source. macOS, Windows and Linux.</p>
+    <p class="fine names">Works with Claude Code, Codex, Cursor, Antigravity, opencode and pi.</p>
 
-    <div class="demo" role="group" aria-label="Example: an agenda with one open question">
-      <div class="demo-sec">
-        <div class="demo-h"><span>Needs you</span><span class="count" id="count">1</span></div>
-        <div class="ask" id="ask">
-          <div class="ask-q">
-            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
-            <span>How should two devices settle an edit conflict?</span>
-          </div>
-          <div class="ask-meta">
-            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
-            <span>Lantern has 1 agent waiting, 12m</span>
-          </div>
-          <div class="opts" role="group" aria-label="Answer">
-            <button class="opt rec" type="button" data-label="Merge by paragraph">
-              <span class="opt-l">Merge by paragraph</span>
-              <span class="opt-r"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>Recommended</span>
-              <span class="opt-c">Keeps both edits unless they touch the same paragraph</span>
-            </button>
-            <button class="opt" type="button" data-label="Latest edit wins">
-              <span class="opt-l">Latest edit wins</span>
-              <span class="opt-c">Simplest; an older edit can be lost</span>
-            </button>
-            <button class="opt" type="button" data-label="Ask the reader">
-              <span class="opt-l">Ask the reader</span>
-              <span class="opt-c">Shows both versions side by side</span>
-            </button>
-          </div>
-        </div>
-        <div class="done-note" id="done" hidden>
-          <p class="t">All clear</p>
-          <p class="r" id="receipt" aria-live="polite"></p>
-          <button class="linkbtn" type="button" id="again">Ask again</button>
+    <div class="day" id="day">
+      <div class="agenda">
+        <div class="agenda-h"><span>One day with a sample app</span><button class="pause" type="button" id="pause" hidden>Pause</button></div>
+        <div role="tablist" aria-label="A day with Agendar" aria-orientation="vertical">
+          <button class="slot" type="button" role="tab" id="tab-plan" aria-controls="stage" aria-selected="true" data-shot="plan" data-len="11.4"><time>9:00</time><b>Read the plan</b><span>Every step, what it waits on, and when the agents expect to finish.</span></button>
+          <button class="slot" type="button" role="tab" id="tab-decide" aria-controls="stage" aria-selected="false" tabindex="-1" data-shot="decide" data-len="11.1"><time>9:20</time><b>Make the call</b><span>One question, its options, and what each costs. Your answer goes back to the session that asked.</span></button>
+          <button class="slot" type="button" role="tab" id="tab-review" aria-controls="stage" aria-selected="false" tabindex="-1" data-shot="review" data-len="11.4"><time>9:40</time><b>Check the work</b><span>See the demo and what is not proven yet. Accept it, or send it back.</span></button>
+          <button class="slot" type="button" role="tab" id="tab-threads" aria-controls="stage" aria-selected="false" tabindex="-1" data-shot="threads" data-len="9"><time>10:30</time><b>Talk it through</b><span>Comment on a report line by line. The agent answers each comment.</span></button>
+          <button class="slot" type="button" role="tab" id="tab-agents" aria-controls="stage" aria-selected="false" tabindex="-1" data-shot="agents" data-len="10"><time>14:00</time><b>See who did what</b><span>Which agent works for which, step times, and what tokens would cost at API prices.</span></button>
+          <button class="slot" type="button" role="tab" id="tab-tray" aria-controls="stage" aria-selected="false" tabindex="-1" data-shot="tray" data-len="7"><time>18:00</time><b>Step away</b><span>The menu bar holds the top question. Approve recommended choices right there.</span></button>
         </div>
       </div>
-
-      <div class="demo-sec">
-        <div class="demo-h"><span>Projects</span><span class="n">3</span></div>
-        <ul class="projects">
-          <li>Lantern
-            <span class="steps">
-              <i class="s done" role="img" aria-label="Sync data model: done" title="Sync data model: done"></i>
-              <i class="s need" id="s-sync" role="img" aria-label="Sync conflicts: needs you" title="Sync conflicts: needs you"></i>
-              <i class="s doing" role="img" aria-label="Reading typography: in progress" title="Reading typography: in progress"></i>
-              <i class="s" id="s-hl" role="img" aria-label="Highlights: not started" title="Highlights: not started"></i>
-            </span>
-          </li>
-          <li>Harbor
-            <span class="steps">
-              <i class="s done" role="img" aria-label="Carrier rates: done" title="Carrier rates: done"></i>
-              <i class="s doing" role="img" aria-label="Rate cache: in progress" title="Rate cache: in progress"></i>
-              <i class="s" role="img" aria-label="Checkout widget: not started" title="Checkout widget: not started"></i>
-            </span>
-          </li>
-          <li>Field notes
-            <span class="steps">
-              <i class="s done" role="img" aria-label="Photo capture: done" title="Photo capture: done"></i>
-              <i class="s done" role="img" aria-label="Team sharing: done" title="Team sharing: done"></i>
-            </span>
-          </li>
-        </ul>
-      </div>
-      <div class="demo-foot"><span class="live" aria-hidden="true"></span><span id="working">2 agents working</span></div>
+      <figure class="window">
+        <div class="stage" id="stage" role="tabpanel" aria-labelledby="tab-plan">
+          <picture data-shot="plan"><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/plan-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset="images/plan-still-light.webp"><source media="(prefers-color-scheme: dark)" srcset="images/plan-dark.webp"><img src="images/plan-light.webp" width="1280" height="800" alt="The Lantern project: agents at work with their expected finish, then the plan as a graph of steps"></picture>
+          <picture data-shot="decide" hidden><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/decide-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset="images/decide-still-light.webp"><source media="(prefers-color-scheme: dark)" srcset="images/decide-dark.webp"><img src="images/decide-light.webp" width="1280" height="800" alt="Answering a question: three options with consequences, the recommended one chosen, and the receipt" loading="lazy"></picture>
+          <picture data-shot="review" hidden><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/review-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset="images/review-still-light.webp"><source media="(prefers-color-scheme: dark)" srcset="images/review-dark.webp"><img src="images/review-light.webp" width="1280" height="800" alt="Reviewing a delivery: the diff, the test transcript, what is proven and what is not, then Accept" loading="lazy"></picture>
+          <picture data-shot="threads" hidden><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/threads-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset="images/threads-still-light.webp"><source media="(prefers-color-scheme: dark)" srcset="images/threads-dark.webp"><img src="images/threads-light.webp" width="1280" height="800" alt="A Thread with an agent: a report, two annotations and the answers to them" loading="lazy"></picture>
+          <picture data-shot="agents" hidden><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/agents-still-dark.webp"><source media="(prefers-reduced-motion: reduce)" srcset="images/agents-still-light.webp"><source media="(prefers-color-scheme: dark)" srcset="images/agents-dark.webp"><img src="images/agents-light.webp" width="1280" height="800" alt="The Agents tab: sessions, finished steps and token usage with the equivalent API price" loading="lazy"></picture>
+          <picture data-shot="tray" class="desk" hidden><source media="(prefers-color-scheme: dark)" srcset="images/tray-dark.webp"><img src="images/tray-light.webp" width="404" height="470" alt="The menu bar panel with the top question and Approve recommended" loading="lazy"></picture>
+        </div>
+      </figure>
     </div>
   </section>
 
-  <section class="wrap" aria-label="Why">
-    <p class="pitch">A product manager does not watch the team type. They agree on the plan, answer the questions no one else can, review the demo, and accept it or send it back. With coding agents, you do that job by reading a wall of terminals. <strong>Agendar is the desk for it: agents report, ask, and deliver in one place, and you see only what needs you.</strong></p>
-  </section>
-
-  <section class="band" id="job">
+  <section class="band" aria-label="Why">
     <div class="wrap">
-      <h2>The job, part by part</h2>
-      <p>Run your agents wherever you like. Agendar does not start them or assign their work. Agents declare the plan and report on it. You decide and review.</p>
+      <p class="pitch">A product manager does not watch the team type. They agree on the plan, answer the questions no one else can, and review the demo. With coding agents, you do that across a wall of terminals. <strong>Agendar is your desk.</strong></p>
+    </div>
+  </section>
+
+  <section class="band" id="desk">
+    <div class="wrap">
+      <h2>What is on the desk</h2>
+      <p>Run your agents wherever you like. They post their plan and report progress. You decide and review. Agendar never assigns work.</p>
       <dl class="feats">
-        <div>
-          <dt><span class="role">Roadmap</span>The plan</dt>
-          <dd>Agents declare the project and its steps, with dependencies. You see one square per step, a plan graph, and a finish forecast adjusted by how long past steps took.</dd>
-        </div>
-        <div>
-          <dt><span class="role">Standup</span>The board</dt>
-          <dd>Shows what is moving, stalled, or untouched. If a session stops, its step is freed for another agent. You never chase updates.</dd>
-        </div>
-        <div>
-          <dt><span class="role">Your desk</span>Decision cards</dt>
-          <dd>Each card shows the question, two to four options with what each costs, a recommendation, and what your answer unblocks. Ranked by cost of delay.</dd>
-        </div>
-        <div>
-          <dt><span class="role">Sign-off</span>Deliveries</dt>
-          <dd>Finished work arrives with demos and a disclosure of what is proven. Accept it, or send it back with comments on the demo.</dd>
-        </div>
-        <div>
-          <dt><span class="role">Reading</span>Reports</dt>
-          <dd>Proposals to read before a choice, or findings from a test or an audit. Read the summary in the app and the full document in your browser.</dd>
-        </div>
-        <div>
-          <dt><span class="role">Guardrails</span>Budgets and policy</dt>
-          <dd>Work with no demo after four hours is flagged. A policy sets which questions reach you and which an agent may assume.</dd>
-        </div>
+        <div><dt>Cards, ranked by cost of delay</dt><dd>Two to four options, what each costs, a recommendation, and what it unblocks. Write your own answer if none fits, or change it later.</dd></div>
+        <div><dt>Deliveries with evidence</dt><dd>A screenshot, a transcript, or the diffs that matter, beside what is proven, not proven yet, or faked for now.</dd></div>
+        <div><dt>Decision points</dt><dd>Agents list choices they make on their own. Hold, stop, or undo one before more work builds on it.</dd></div>
+        <div><dt>A board that corrects itself</dt><dd>A dropped session frees its step at once. A quiet session keeps it for a grace period. Nobody chases updates.</dd></div>
+        <div><dt>Standing watches</dt><dd>Ongoing steps, like watching a feed or waiting for a failure, sit apart and never count as late.</dd></div>
+        <div><dt>Budgets and policy</dt><dd>Work with no demo after four hours shows as <em>Unverified</em>. A policy sets which questions reach you and where an agent may proceed on assumptions.</dd></div>
       </dl>
+
+      <div class="row">
+        <div><h3>Shared limits, in plain sight</h3><p>Projects often share one subscription. Register it once and set each project's plan and limit. Agents report what they use. No provider is polled.</p></div>
+        <figure class="window"><picture><source media="(prefers-color-scheme: dark)" srcset="images/resources-dark.webp"><img src="images/resources-light.webp" width="1280" height="800" alt="Resources: a weekly subscription with 61% left that resets in 3 days, and an image API with 32.6 USD left" loading="lazy"></picture></figure>
+      </div>
     </div>
   </section>
 
   <section class="band" id="how">
     <div class="wrap">
-      <h2>A question reaches your desk</h2>
-      <p>The agent asks with one command. It first does the steps that do not depend on the answer, then waits. You get a card. Pick an option or write your own. The session that asked gets a receipt with <em>done when</em> criteria and continues.</p>
-      <div class="duo">
-        <figure class="term" aria-label="Terminal: an agent asks and waits">
-          <figcaption>The agent's terminal</figcaption>
-<pre><code><span class="p">$</span> agendar ask --question "Delete the build cache?" \
+      <h2>What the agent does</h2>
+      <p>You use the app. Agents run the <code>agendar</code> CLI or its MCP tools. The <a href="https://github.com/Maolon/agendar/blob/main/skills/agendar/SKILL.md">Agent Skill</a> teaches them the loop, so you never type these.</p>
+      <div class="pair">
+        <figure class="term">
+          <figcaption>Ask, and wait for you</figcaption>
+<pre><code><span class="p">$ </span>agendar ask --question "Delete the build cache?" \
     --option "Delete: frees 49 GB" \
     --option "Keep: next build is fast" --recommend 1
-<span class="o">{"ok":true,"command":"ask","data":{"ask_id":"01K9…",
- "should_wait":false,"runnable_nodes":["core/retry"],…}}</span>
-
-<span class="p">$</span> agendar wait 01K9…
-<span class="c"># run when nothing else is runnable; blocks until
-# you answer, then prints the receipt:
-# the option you chose, what you ruled out, done when</span>
-
-<span class="p">$</span> agendar ack &lt;answer-id&gt;</code></pre>
-          <p class="cap">Output shortened. Agents learn these commands from the Agent Skill.</p>
+<span class="p">$ </span>agendar wait &lt;ask-id&gt;
+<span class="p">$ </span>agendar ack &lt;answer-id&gt;</code></pre>
+          <p class="cap">The agent first works on steps that do not need the answer.</p>
         </figure>
-        <div class="shot">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="images/decision-dark.webp">
-            <img src="images/decision-light.webp" width="1600" height="814" alt="A decision card in Agendar: the question, three options with consequences and expected finish times, the recommended one marked, and the answer button">
-          </picture>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="band" id="review">
-    <div class="wrap">
-      <h2>Done means you saw the demo</h2>
-      <p>An agent's "done" is a claim. A delivery shows the work: a screenshot, a CLI transcript, the few diff hunks that matter, and what is not proven yet. Accept closes the step. Send back reopens it and sends your comments to the same session.</p>
-      <div class="duo">
-        <figure class="term" aria-label="Terminal: an agent delivers and waits for the verdict">
-          <figcaption>The agent's terminal</figcaption>
-<pre><code><span class="p">$</span> agendar deliver --node sync/conflicts \
+        <figure class="term">
+          <figcaption>Deliver, and wait for review</figcaption>
+<pre><code><span class="p">$ </span>agendar deliver --node sync/conflicts \
     --attempt &lt;attempt-id&gt; --json delivery.json
-<span class="c"># uploads the demos, then appends one delivery</span>
-
-<span class="p">$</span> agendar wait --delivery &lt;delivery-id&gt;
-<span class="c"># blocks until you accept or send back</span>
-
-<span class="p">$</span> agendar settle
-<span class="c"># what this session still owes the board</span></code></pre>
+<span class="p">$ </span>agendar wait --delivery &lt;delivery-id&gt;
+<span class="p">$ </span>agendar settle</code></pre>
+          <p class="cap">Send back reopens the step and sends your comments to the same session.</p>
         </figure>
-        <div class="review" role="img" aria-label="Illustration of a delivery review: three claims marked Seen, Agent says and Not proven yet, with Send back and Accept buttons">
-          <p class="review-t">Sync conflicts is ready for review.</p>
-          <ul class="claims">
-            <li><span class="tag t-seen">Seen</span>Edits to different paragraphs both survive</li>
-            <li><span class="tag">Agent says</span>Same-paragraph edits show both versions</li>
-            <li><span class="tag t-not">Not proven yet</span>Three devices editing at once</li>
-          </ul>
-          <div class="review-a">
-            <span class="btn btn-sm">Send back…</span>
-            <span class="btn btn-sm btn-primary">Accept Sync conflicts</span>
-          </div>
-        </div>
       </div>
-    </div>
-  </section>
-
-  <section class="band" id="see">
-    <div class="wrap">
-      <h2>Step away from the terminals</h2>
-      <p>The menu bar shows what is waiting for you. Notifications bring questions and finished milestones. Approve the recommendation in one click. Choices that are hard to undo require confirmation in the main window.</p>
-      <div class="shots">
-        <div class="shot">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="images/project-dark.webp">
-            <img src="images/project-light.webp" width="1600" height="885" loading="lazy" alt="A project page: progress by step, what waits for you, and each agent's expected finish">
-          </picture>
-        </div>
-        <div class="shot">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="images/tray-dark.webp">
-            <img src="images/tray-light.webp" width="570" height="840" loading="lazy" alt="The menu bar popover: projects, the top question and Approve recommended">
-          </picture>
-        </div>
-      </div>
+      <p class="after" id="threads"><strong>Cards block. Threads do not.</strong> Decisions only you can make arrive as cards. Drafts, side findings, and open questions go in a Thread and never block a step. When a Thread turns into a choice, the agent puts it on a card and links it.</p>
     </div>
   </section>
 
   <section class="band" id="agents">
     <div class="wrap">
-      <h2>Works with your agents</h2>
-      <p>Agent environments like Paseo and Conductor, or the Claude and Codex desktop apps, are the workshop where agents run. Agendar is the desk beside them, and it works with any of them.</p>
+      <h2>Works with the agents you have</h2>
+      <p>Agent environments like Paseo and Conductor, or the Claude and Codex desktop apps, are where agents run. Agendar works beside any of them.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th scope="col">Agent</th><th scope="col">How it connects</th></tr></thead>
           <tbody>
-            <tr><td>Claude Code</td><td>Hooks. A background hook wakes the idle session with your answer or verdict</td></tr>
+            <tr><td>Claude Code</td><td>Hooks. A background hook wakes the idle session with your answer or review</td></tr>
             <tr><td>Codex</td><td>Hooks. The thread gets your answer at its next turn</td></tr>
-            <tr><td>Cursor, Gemini CLI, Antigravity, opencode, pi</td><td>MCP server (<code>agendar mcp</code>)</td></tr>
+            <tr><td>Antigravity</td><td>MCP server and hooks</td></tr>
+            <tr><td>Cursor, opencode, pi</td><td>MCP server (<code>agendar mcp</code>)</td></tr>
             <tr><td>Anything that runs a shell</td><td>The <code>agendar</code> CLI and the Agent Skill</td></tr>
           </tbody>
         </table>
       </div>
+      <div class="cmd"><code id="skill-cmd">npx skills add Maolon/agendar -g</code><button class="copy" id="copy" type="button" aria-label="Copy command"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.100 0-2-.9-2-2V4c0-1.100.9-2 2-2h10c1.100 0 2 .9 2 2"/></svg><span id="copy-t">Copy</span></button></div>
     </div>
   </section>
 
-  <section class="band" id="automation">
+  <section class="band" id="optional">
     <div class="wrap">
-      <h2>Built for agents to drive</h2>
-      <p>You use the app. Agents use one of these.</p>
-      <div class="cards">
-        <div class="card">
-          <h3>CLI</h3>
-          <p>Output is JSON, one envelope per command. A repeated <code>--request-id</code> replays instead of writing twice.</p>
-<pre><code>agendar board
-agendar progress started --node core/wake \
-  --eta 30m..1h30m</code></pre>
-        </div>
-        <div class="card">
-          <h3>MCP</h3>
-          <p>The same commands as typed tools: <code>board</code>, <code>start</code>, <code>pulse</code>, <code>ask</code>, <code>wait</code>, <code>ack</code>, <code>report</code>, <code>settle</code>.</p>
-<pre><code>agendar mcp
-agendar install-mcp --harness cursor</code></pre>
-        </div>
-        <div class="card">
-          <h3>Hooks</h3>
-          <p>For Claude Code and Codex. Answers and verdicts reach the session without the agent polling.</p>
-<pre><code>agendar bind
-agendar bindings</code></pre>
-        </div>
-        <div class="card">
-          <h3>Skill</h3>
-          <p>The <a href="https://github.com/Maolon/agendar/blob/main/skills/agendar/SKILL.md">Agent Skill</a> teaches the loop: read the board, report, ask, deliver, settle.</p>
-<pre><code>agendar skill print</code></pre>
-        </div>
-      </div>
-      <div class="cmd">
-        <code id="skill-cmd">npx skills add Maolon/agendar -g</code>
-        <button class="copy" type="button" id="copy" aria-label="Copy command">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span id="copy-t">Copy</span>
-        </button>
-      </div>
+      <h2>Off until you turn it on</h2>
+      <dl class="feats">
+        <div><dt>Wake</dt><dd>Reach a quiet project. Signal an agent already in a terminal, start a session when a Thread waits, or wake one only when you click. Set per project and computer.</dd></div>
+        <div><dt>Peer Fast-Sync</dt><dd>A direct path between your devices over LAN or Tailscale, using mutual TLS. The synced folder stays the durable copy.</dd></div>
+        <div><dt>iPhone and Apple Watch</dt><dd>Not released yet. Answer and review on your iPhone. Approve low-risk recommendations on your Apple Watch.</dd></div>
+      </dl>
     </div>
   </section>
 
   <section class="band" id="principles">
     <div class="wrap">
-      <h2>Principles</h2>
+      <h2>Your agenda stays yours</h2>
       <dl class="feats">
-        <div>
-          <dt>Local</dt>
-          <dd>Records are plain files in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or one disk. No server, no account.</dd>
-        </div>
-        <div>
-          <dt>Private</dt>
-          <dd>No telemetry. The only network request checks the GitHub releases API for updates, and you can turn it off.</dd>
-        </div>
-        <div>
-          <dt>Independent</dt>
-          <dd>Not tied to one model or one agent tool. Seven harnesses connect today, and anything with a shell can use the CLI.</dd>
-        </div>
-        <div>
-          <dt>Honest</dt>
-          <dd>What an agent claims is labeled <em>Agent says</em>. Only what the app observed is labeled <em>Seen</em>.</dd>
-        </div>
-        <div>
-          <dt>Quiet</dt>
-          <dd>Agents that make progress stay out of your way. The list holds only what needs you.</dd>
-        </div>
-        <div>
-          <dt>Open</dt>
-          <dd>MIT license. Setup installs nothing until you click its button.</dd>
-        </div>
+        <div><dt>Plain files</dt><dd>Records live in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or one disk. No server, no account.</dd></div>
+        <div><dt>No telemetry</dt><dd>Update checks contact the GitHub releases API. You can turn them off.</dd></div>
+        <div><dt>Honest status</dt><dd>What an agent claims is labeled <em>Agent says</em>. Only what the app observed is labeled <em>Seen</em>.</dd></div>
       </dl>
     </div>
   </section>
@@ -724,11 +518,12 @@ agendar bindings</code></pre>
           </tbody>
         </table>
       </div>
-      <p class="after">Then connect your agents in <strong>Settings &gt; Agents</strong>, or let an agent run <code>agendar bind</code>. Each <a href="https://github.com/Maolon/agendar/releases/latest">release</a> also includes the standalone <code>agendar</code> CLI for machines that only run agents, and a <code>.sha256</code> checksum for every file.</p>
+      <p class="after">Then connect your agents in <strong>Settings &gt; Agents</strong>, or let an agent run <code>agendar bind</code> (it shows the plan) and <code>agendar bind --yes</code> (it writes it). An agent that is not connected through hooks registers its session with <code>agendar init</code> and runs every command with the <code>data.context_prefix</code> it prints. Each <a href="https://github.com/Maolon/agendar/releases/latest">release</a> also includes the standalone <code>agendar</code> CLI for machines that only run agents, and a <code>.sha256</code> checksum for every file.</p>
       <div class="note">
-        <p><strong>macOS:</strong> The app is not notarized yet. On first launch, open it, then go to System Settings &gt; Privacy &amp; Security and choose Open Anyway. Or run <code>xattr -dr com.apple.quarantine /Applications/Agendar.app</code> once.</p>
+        <p><strong>macOS:</strong> The app is not notarized yet. On first launch, open it, then go to System Settings &gt; Privacy &amp; Security and choose Open Anyway. Or run <code>xattr -dr com.apple.quarantine /Applications/Agendar.app</code> once. Builds are ad-hoc signed, not signed with a Developer ID, so macOS sees each update as a new app and may ask again for notification or folder access, or turn notifications off. Check System Settings &gt; Notifications after updating.</p>
         <p><strong>Windows:</strong> SmartScreen may warn about an unknown publisher. Choose More info &gt; Run anyway.</p>
-        <p><strong>Status:</strong> Agendar is young and used every day to track its own development. macOS is the platform it is tested on. Windows and Linux build and pass the tests in CI, but have seen little real use.</p>
+        <p><strong>Status:</strong> Agendar is young. macOS is the platform it is tested on. Windows and Linux build and pass the tests in CI, but have seen little real use.</p>
+        <p><strong>Newer than 0.2.0:</strong> Threads, decision points, Resources, the Agents tab, standing watches, Wake and Peer Fast-Sync came after that version. Until the next release, <a href="https://github.com/Maolon/agendar#build-from-source">build from source</a> to use them.</p>
       </div>
     </div>
   </section>
@@ -747,15 +542,15 @@ agendar bindings</code></pre>
         </details>
         <details>
           <summary>Does Agendar start agents or assign work to them?</summary>
-          <p>No. Agents declare the plan and take steps themselves. You answer, review, edit the goal, pause a step, or drop it. Agendar records that intent. It never starts, resumes, or stops a session.</p>
+          <p>It never assigns work. Agents declare the plan and take steps themselves. You answer, review, edit the goal, pause a step, or drop it. Agendar records that intent. Off by default, Agendar never starts a session unless you explicitly opt in and configure Wake per project. It never stops one.</p>
         </details>
         <details>
           <summary>Which coding agents does it work with?</summary>
-          <p>Claude Code and Codex connect through hooks. Cursor, Gemini CLI, Antigravity, opencode, and pi connect through the MCP server (<code>agendar mcp</code>). Anything that runs a shell can use the <code>agendar</code> CLI and the Agent Skill.</p>
+          <p>Claude Code and Codex connect through hooks. Antigravity uses the MCP server and hooks. Cursor, opencode, and pi connect through the MCP server (<code>agendar mcp</code>). Anything that runs a shell can use the <code>agendar</code> CLI and the Agent Skill.</p>
         </details>
         <details>
           <summary>How does my answer reach the agent?</summary>
-          <p>In Claude Code, a background hook waits for the answer and wakes the idle session with it. Codex gets it through its hooks at the thread's next turn. MCP agents call the <code>wait</code> tool. Any other agent runs <code>agendar wait</code> or reads <code>agendar inbox</code>. The agent applies the receipt and acknowledges it.</p>
+          <p>In Claude Code, a background hook waits for the answer and wakes the idle session with it. Codex gets it through its hooks at the thread's next turn. MCP agents call the <code>wait</code> tool. Any other agent runs <code>agendar wait</code> or reads <code>agendar inbox</code>. The agent applies the receipt and acknowledges it. With Wake on, a waiting Thread or answer can also reach a project with no agent running.</p>
         </details>
         <details>
           <summary>What happens if I do not answer?</summary>
@@ -763,7 +558,7 @@ agendar bindings</code></pre>
         </details>
         <details>
           <summary>Does it need a server? Where is my data kept?</summary>
-          <p>No server and no account. Each machine appends to its own plain files in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or a local folder. The app works offline, sends no telemetry, and lets several machines share one agenda.</p>
+          <p>No server and no account. Each machine appends to its own plain files in a folder you choose: iCloud Drive, OneDrive, Dropbox, Syncthing, or a local folder. The app works offline, sends no telemetry, and lets several machines share one agenda. Update checks (on by default, can be turned off) contact GitHub. If you opt in to Peer Fast-Sync, the app also listens on your LAN or Tailscale for your paired devices.</p>
         </details>
         <details>
           <summary>Which platforms does it run on, and what does it cost?</summary>
@@ -790,57 +585,84 @@ agendar bindings</code></pre>
 
 <script>
 (function () {
-  // The demo: answer the question and watch the step it blocked continue.
-  var ask = document.getElementById("ask");
-  var done = document.getElementById("done");
-  var count = document.getElementById("count");
-  var receipt = document.getElementById("receipt");
-  var working = document.getElementById("working");
-  var sync = document.getElementById("s-sync");
-  var highlights = document.getElementById("s-hl");
+  var day = document.getElementById("day");
+  var stage = document.getElementById("stage");
+  var pause = document.getElementById("pause");
+  var tabs = Array.prototype.slice.call(day.querySelectorAll(".slot"));
+  var shots = Array.prototype.slice.call(stage.querySelectorAll("picture"));
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var playing = !still && "IntersectionObserver" in window;
+  var seen = false;
+  var current = 0;
   var timer = 0;
+  var loaded = {};
 
-  function setStep(el, state, label) {
-    el.className = "s" + (state ? " " + state : "");
-    el.setAttribute("aria-label", label);
-    el.title = label;
+  function restart(picture) {
+    var img = picture.querySelector("img");
+    if (still || !window.fetch) return;
+    var url = img.currentSrc || img.src;
+    if (!url || url.indexOf("blob:") === 0) url = img.dataset.url;
+    if (!url) return;
+    img.dataset.url = url;
+    loaded[url] = loaded[url] || fetch(url).then(function (r) { return r.ok ? r.blob() : Promise.reject(r.status); });
+    loaded[url].then(function (blob) {
+      if (picture.hidden) return;
+      var old = img.src;
+      Array.prototype.forEach.call(picture.querySelectorAll("source"), function (s) { s.remove(); });
+      img.src = URL.createObjectURL(blob);
+      if (old.indexOf("blob:") === 0) URL.revokeObjectURL(old);
+    }, function () {});
   }
-  function countWorking() {
-    var n = document.querySelectorAll(".projects .s.doing").length;
-    working.textContent = n + (n === 1 ? " agent working" : " agents working");
+  function show(index) {
+    current = (index + tabs.length) % tabs.length;
+    tabs.forEach(function (tab, i) {
+      var on = i === current;
+      tab.setAttribute("aria-selected", String(on));
+      tab.tabIndex = on ? 0 : -1;
+      shots[i].hidden = !on;
+    });
+    stage.setAttribute("aria-labelledby", tabs[current].id);
+    restart(shots[current]);
+    schedule();
   }
-  function answer(label) {
-    ask.hidden = true;
-    done.hidden = false;
-    count.textContent = "0";
-    count.classList.add("zero");
-    receipt.textContent = "You chose " + label + ". The Lantern agent picks up where it stopped.";
-    setStep(sync, "doing", "Sync conflicts: in progress");
-    countWorking();
-    document.getElementById("again").focus({ preventScroll: true });
-    timer = setTimeout(function () {
-      setStep(sync, "done", "Sync conflicts: done");
-      setStep(highlights, "doing", "Highlights: in progress");
-      countWorking();
-    }, 2600);
-  }
-  function reset() {
+  function schedule() {
     clearTimeout(timer);
-    ask.hidden = false;
-    done.hidden = true;
-    count.textContent = "1";
-    count.classList.remove("zero");
-    setStep(sync, "need", "Sync conflicts: needs you");
-    setStep(highlights, "", "Highlights: not started");
-    countWorking();
-    ask.querySelector(".opt").focus({ preventScroll: true });
+    var run = playing && seen;
+    day.classList.remove("playing");
+    if (!run) return;
+    var length = Number(tabs[current].dataset.len);
+    day.style.setProperty("--len", length + "s");
+    void day.offsetWidth;
+    day.classList.add("playing");
+    timer = setTimeout(function () { show(current + 1); }, length * 1000);
   }
-  Array.prototype.forEach.call(document.querySelectorAll(".opt"), function (b) {
-    b.addEventListener("click", function () { answer(b.getAttribute("data-label")); });
+  function setPlaying(on) {
+    playing = on;
+    pause.textContent = on ? "Pause" : "Play";
+    schedule();
+  }
+  tabs.forEach(function (tab, i) {
+    tab.addEventListener("click", function () { setPlaying(false); show(i); });
+    tab.addEventListener("keydown", function (e) {
+      var to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      setPlaying(false);
+      show(to);
+      tabs[current].focus();
+    });
   });
-  document.getElementById("again").addEventListener("click", reset);
+  if (playing) {
+    pause.hidden = false;
+    pause.addEventListener("click", function () { setPlaying(!playing); });
+    new IntersectionObserver(function (entries) {
+      var now = entries[0].isIntersecting;
+      if (now === seen) return;
+      seen = now;
+      if (seen && playing) show(current); else schedule();
+    }, { threshold: 0.35 }).observe(stage);
+  }
 
-  // Copy the skill command.
   var copy = document.getElementById("copy");
   var copyT = document.getElementById("copy-t");
   copy.addEventListener("click", function () {
@@ -854,15 +676,11 @@ agendar bindings</code></pre>
       navigator.clipboard.writeText(text).then(shown, function () {});
     }
   });
-
-  // Point the download links at the files of the latest release.
   var ua = navigator.userAgent;
   var platform = /Mac/.test(ua) && !/iPhone|iPad/.test(ua) ? "mac"
     : /Windows/.test(ua) ? "win"
     : /Linux/.test(ua) && !/Android/.test(ua) ? "linux" : "";
   var dl = document.getElementById("dl");
-  // A Mac goes to the file table unless the browser says which chip it has
-  // (only Chromium-based browsers do), so an Intel Mac never gets the arm build.
   if (platform === "linux" || platform === "mac") dl.href = "#install";
   var names = { mac: "macOS", win: "Windows", linux: "Linux" };
   if (platform) dl.textContent = "Download for " + names[platform];

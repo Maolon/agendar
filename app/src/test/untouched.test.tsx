@@ -62,12 +62,10 @@ describe("Untouched steps on the plan", () => {
     expect(last.querySelector(".plane-count")?.textContent).toBe("2");
     expect(last.querySelector(".plane-h")?.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector("[data-untouched]")).toBeNull();
-    // Beta still counts both its steps; only the live one is drawn.
     const beta = container.querySelector('[data-lane="Beta"]')!;
     expect(beta.querySelector(".plane-count")?.textContent).toBe("0/2");
     expect(beta.textContent).toContain("a/live");
     expect(beta.textContent).not.toContain("a/old");
-    // Later has nothing to draw: it stays a row of squares.
     expect(container.querySelector('[data-lane="Later"] .plane-squares')).not.toBeNull();
   });
 

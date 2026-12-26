@@ -1,9 +1,3 @@
-//! Locally persisted host identity.
-//!
-//! The host ID is randomly generated on this machine, never derived from a
-//! hostname, user name or network address, and lives in `<data>/identity.json`
-//! outside every Vault.
-
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -30,7 +24,6 @@ struct IdentityFile {
 }
 
 impl HostIdentity {
-    /// Load an existing identity without creating anything.
     pub fn load(data_root: &Path) -> Result<Option<Self>> {
         let path = data_root.join("identity.json");
         let Some(value) = read_json_value(&path)? else {
@@ -67,9 +60,6 @@ impl HostIdentity {
         }))
     }
 
-    /// Load the persisted host identity, creating it exactly once under the
-    /// local identity lock. The caller validates Vault/data separation before
-    /// invoking this function.
     pub fn load_or_create(data_root: &Path, now: UtcTime) -> Result<Self> {
         ensure_dir(data_root)?;
         let lock_path = data_root.join("identity.lock");

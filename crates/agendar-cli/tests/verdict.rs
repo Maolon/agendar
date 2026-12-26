@@ -1,7 +1,3 @@
-//! A review verdict wakes the session that delivered, like an answer: the
-//! Claude Code rewake wakes it once, a send-back holds Stop until the agent
-//! acts, and `wait --delivery` returns the verdict for harnesses without hooks.
-
 mod support;
 
 use std::fs;
@@ -71,7 +67,6 @@ fn rewake(env: &CliEnv, harness_session: &str, ms: u64) -> Child {
     child
 }
 
-/// SessionStart registers the harness session; returns its Agendar id.
 fn start(env: &CliEnv, harness_session: &str) -> String {
     let output = hook(env, "session-start", harness_session, None);
     let value: Value = serde_json::from_slice(&output.stdout).expect("session start json");
@@ -115,7 +110,6 @@ fn declare(env: &CliEnv, session: &str, nodes: &[&str]) {
     }
 }
 
-/// Start the step and deliver it; returns the delivery id.
 fn deliver(env: &CliEnv, session: &str, node: &str) -> String {
     let started = expect_success(
         &env.run_as(
@@ -160,8 +154,6 @@ fn deliver(env: &CliEnv, session: &str, node: &str) -> String {
         .to_owned()
 }
 
-/// The operator's review, through the service (the CLI has no review command;
-/// the app calls the same service method).
 fn review(env: &CliEnv, node: &str, delivery: &str, verdict: ReviewVerdict) {
     let comments = if verdict == ReviewVerdict::SendBack {
         vec![ReviewComment {
@@ -230,7 +222,6 @@ fn an_accept_wakes_the_idle_session_once_and_never_holds_a_stop() {
     let session = start(&env, "harness-a");
     declare(&env, &session, &["core/wake"]);
     let delivery = deliver(&env, &session, "core/wake");
-    // The turn ends with the delivery in review: Stop passes, rewake waits.
     assert_eq!(
         stop_reason(&hook(&env, "stop", "harness-a", Some(false))),
         None
@@ -244,12 +235,29 @@ fn an_accept_wakes_the_idle_session_once_and_never_holds_a_stop() {
     assert!(stderr.contains("reviewed your delivery"), "{stderr}");
     assert!(stderr.contains("review on core/wake: accepted"), "{stderr}");
     assert!(stderr.contains("nothing to do"), "{stderr}");
-    // The woken turn ends: an accept never holds, and never wakes again.
     assert_eq!(
         stop_reason(&hook(&env, "stop", "harness-a", Some(false))),
         None
     );
     quiet(rewake(&env, "harness-a", 3_000));
+}
+
+#[test]
+fn a_verdict_already_waiting_when_rewake_starts_still_wakes_without_a_poll() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let session = start(&env, "harness-a");
+    declare(&env, &session, &["core/wake"]);
+    let delivery = deliver(&env, &session, "core/wake");
+    review(&env, "core/wake", &delivery, ReviewVerdict::Accept);
+
+    let output = rewake(&env, "harness-a", 15_000)
+        .wait_with_output()
+        .expect("initial verdict");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("reviewed your delivery"), "{stderr}");
+    assert!(stderr.contains("review on core/wake: accepted"), "{stderr}");
 }
 
 #[test]
@@ -279,7 +287,6 @@ fn a_send_back_wakes_with_the_comment_and_holds_until_the_agent_acts() {
     );
     assert!(stderr.contains("Start the rework"), "{stderr}");
 
-    // Until it acts, every turn's first Stop is held (once), like runnable work.
     for _ in 0..2 {
         let reason = stop_reason(&hook(&env, "stop", "harness-a", Some(false))).expect("held");
         assert!(reason.contains("Name the constant"), "{reason}");
@@ -288,10 +295,8 @@ fn a_send_back_wakes_with_the_comment_and_holds_until_the_agent_acts() {
             None
         );
     }
-    // Seen once: the next idle period does not wake for it again.
     quiet(rewake(&env, "harness-a", 3_000));
 
-    // Starting the rework releases the hold.
     expect_success(
         &env.run_as(
             &session,
@@ -321,7 +326,6 @@ fn a_verdict_on_another_sessions_delivery_wakes_nobody_else() {
     assert_ne!(mine, other);
     declare(&env, &mine, &["core/wake", "core/other"]);
     let delivery = deliver(&env, &mine, "core/wake");
-    // The other session waits on its own delivery.
     let _own = deliver(&env, &other, "core/other");
     let bystander = rewake(&env, "harness-b", 4_000);
     let owner = rewake(&env, "harness-a", 15_000);
@@ -336,8 +340,6 @@ fn a_verdict_on_another_sessions_delivery_wakes_nobody_else() {
     );
 }
 
-/// `deliver` → the operator reviews → `inbox` shows the packet → `wait
-/// --delivery` returns it. Set AGENDAR_DEMO_OUT to save the transcript.
 #[test]
 fn wait_for_a_delivery_returns_its_verdict_cli_transcript() {
     let mut env = CliEnv::new("demo");
@@ -362,7 +364,6 @@ fn wait_for_a_delivery_returns_its_verdict_cli_transcript() {
     log(&mut transcript, &args, &pending);
     assert_ne!(pending.status.code(), Some(0), "no verdict yet: timeout");
 
-    // A blocked wait returns as soon as the operator sends it back.
     let mut command = env.command();
     command
         .arg("--vault")

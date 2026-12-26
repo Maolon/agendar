@@ -1,8 +1,3 @@
-//! Anchored send-back comments: parse them from the review request. The
-//! check against the delivery and the quoted line (always re-read from the
-//! demo blob; the frontend's quote is never trusted) are the core's
-//! `anchors::resolve_comments`, shared with the mobile facade.
-
 use serde_json::Value;
 
 use agendar_core::anchors::{AnchorDenial, AnchorError};
@@ -10,8 +5,6 @@ use agendar_core::model::{MAX_REVIEW_COMMENTS, ReviewComment, validate_review_co
 
 use crate::error::{ApiResult, AppError};
 
-/// The optional `comments` array of a review request, each checked on its own.
-/// A line anchor may omit `quote`: the host fills it in from the blob.
 pub fn parse_comments(value: Option<&Value>) -> ApiResult<Vec<ReviewComment>> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(Vec::new());
@@ -49,7 +42,6 @@ pub fn parse_comments(value: Option<&Value>) -> ApiResult<Vec<ReviewComment>> {
     Ok(comments)
 }
 
-/// The core's refusal of one comment, as this host has always reported it.
 pub fn anchor_error(error: AnchorError) -> AppError {
     let field = error.field();
     let message = error.message().to_owned();

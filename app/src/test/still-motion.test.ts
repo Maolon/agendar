@@ -12,8 +12,6 @@ const BASE = path.resolve(
 describe("motion preference stylesheet", () => {
   it("disables transitions as well as keyframes under the still root", async () => {
     const css = await readFile(BASE, "utf8");
-    // `.gnode` keeps a 0.15 s opacity transition; turning the preference off
-    // must stop that movement too, including on pseudo-elements.
     const selector = css.match(/:root\.still[^{]*\{/)?.[0] ?? "";
     expect(selector).toContain("*::before");
     expect(selector).toContain("*::after");

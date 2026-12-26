@@ -1,9 +1,3 @@
-//! The six-section Brief projection.
-//!
-//! Rows are projections, never events. `since` is the local "last looked"
-//! watermark: only deliveries newer than it appear under Delivered, so the
-//! section really is "since you last looked". Everything else is current state.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -35,12 +29,10 @@ pub struct BriefTarget {
 pub struct BriefRow {
     pub id: String,
     pub text: String,
-    /// `text` as a catalog message when the core wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg: Option<Msg>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// `detail` as a catalog message when the core wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_msg: Option<Msg>,
     pub target: BriefTarget,
@@ -104,7 +96,6 @@ impl BriefRow {
     }
 }
 
-/// The six sections in their frozen order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BriefData {
@@ -142,7 +133,6 @@ fn plural(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-/// Project every brief row from converged state plus the "last looked" mark.
 pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefData {
     let times = event_times(events);
     let mut needs: Vec<NeedsYouItem> = state
@@ -162,7 +152,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
 
     let mut brief = BriefData::default();
 
-    // Delivered: accepted, non-superseded deliveries after the watermark.
     let mut delivered: Vec<(UtcTime, BriefRow)> = Vec::new();
     for slug in &slugs {
         let project = &state.projects[slug];
@@ -200,7 +189,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
     });
     brief.delivered = delivered.into_iter().map(|(_, row)| row).collect();
 
-    // Coming up: features with a live attempt and its ETA.
     let mut coming: Vec<((usize, i64, String), BriefRow)> = Vec::new();
     for (index, slug) in slugs.iter().enumerate() {
         let project = &state.projects[slug];
@@ -233,7 +221,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
     coming.sort_by(|left, right| left.0.cmp(&right.0));
     brief.coming_up = coming.into_iter().map(|(_, row)| row).collect();
 
-    // Needs you: the same ranked rows the sidebar shows.
     brief.needs_you = needs
         .iter()
         .map(|need| {
@@ -249,7 +236,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
         })
         .collect();
 
-    // If you wait: blocked steps downstream of the top decision.
     if let Some(top) = needs.iter().find(|row| row.kind == NeedsKind::Decide)
         && let Some(node) = &top.node
         && let Some(project) = state.projects.get(&top.project)
@@ -274,7 +260,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
         }
     }
 
-    // By default: open human asks that will proceed on their own.
     let mut defaults: Vec<((UtcTime, EventId), BriefRow)> = Vec::new();
     for slug in &slugs {
         let project = &state.projects[slug];
@@ -329,7 +314,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
     defaults.sort_by(|left, right| left.0.cmp(&right.0));
     brief.by_default = defaults.into_iter().map(|(_, row)| row).collect();
 
-    // At risk: budget pressure and late features.
     for slug in &slugs {
         let project = &state.projects[slug];
         let usage = &project.summary.budget;
@@ -405,7 +389,6 @@ pub fn build(state: &State, events: &[Event], since: Option<UtcTime>) -> BriefDa
     brief
 }
 
-/// The budget's blocking reasons (`reduce::budget::usage`) as one message.
 fn over_budget_msg(
     usage: &crate::model::event::BudgetUsage,
     budget: &crate::model::Budget,
@@ -427,7 +410,6 @@ fn over_budget_msg(
         );
     }
     if usage.demo_gap_s >= u64::from(budget.max_demo_gap_s) {
-        // Named with the step the clock runs for; plain when none is in progress.
         let step = usage
             .demo_gap_node
             .as_ref()
@@ -449,7 +431,6 @@ fn is_blocked(feature: &FeatureState) -> bool {
     !matches!(feature.progress, Progress::Verified | Progress::Dropped)
 }
 
-/// A count is near its cap at four fifths of the limit (`0` usage never is).
 fn near_limit(used: u32, limit: u32) -> bool {
     used > 0 && limit > 0 && u64::from(used) * 5 >= u64::from(limit) * 4
 }

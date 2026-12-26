@@ -1,15 +1,5 @@
 #![forbid(unsafe_code)]
-// The IPC error is a small owned payload (code/message/hint); boxing it in every
-// `Result` would add an allocation and obscure the wire shape. The lint only
-// measures the enum size, not a correctness or ownership issue.
 #![allow(clippy::result_large_err)]
-
-//! Agendar desktop shell (Tauri 2).
-//!
-//! The shell owns windows, the tray, native notification dispatch and the local
-//! watcher/steward loops. Every Vault mutation goes through `agendar-core`'s
-//! `Service` with this host's operator writer; the IPC wrappers never accept a
-//! writer, host or caller role from JavaScript.
 
 pub mod anchors;
 pub mod commands;
@@ -19,9 +9,12 @@ pub mod host;
 pub mod media;
 pub mod native;
 pub mod notifications;
+pub mod plugins;
 pub mod preferences;
 pub mod projection;
 pub mod setup_locations;
+pub mod theme_layout;
+pub mod themes;
 pub mod tray;
 pub mod ui;
 pub mod uploads;
@@ -40,12 +33,10 @@ use agendar_core::runtime::LocalPaths;
 use crate::host::{Host, Origin, SystemWallClock};
 use crate::native::{NativeSink, TauriUi, action_of};
 
-/// Launch the native app.
 pub fn run() {
-    let application = tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .manage(plugins::serve::MountTable::default())
         .plugin(tauri_plugin_positioner::init())
-        // Asynchronous: the webview calls a protocol handler on the GUI
-        // thread, and a media request reads the Vault.
         .register_asynchronous_uri_scheme_protocol("agendar-media", |ctx, request, responder| {
             match ctx.app_handle().try_state::<commands::HostHandle>() {
                 Some(state) => media::serve(Arc::clone(&state.host), request, move |response| {
@@ -53,6 +44,17 @@ pub fn run() {
                 }),
                 None => responder.respond(media::not_found()),
             }
+        })
+        .register_asynchronous_uri_scheme_protocol("agendar-plugin", |ctx, request, responder| {
+            let response = match ctx.app_handle().try_state::<plugins::serve::MountTable>() {
+                Some(table) => plugins::serve::respond(
+                    &table,
+                    &request,
+                    plugins::serve::current_policy_platform(),
+                ),
+                None => plugins::serve::not_found(),
+            };
+            responder.respond(response);
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -65,6 +67,9 @@ pub fn run() {
             commands::update_project,
             commands::update_feature,
             commands::drop_steps,
+            commands::close_steps,
+            commands::reopen_steps,
+            commands::track_window,
             commands::set_policy,
             commands::set_rule,
             commands::read_report,
@@ -81,6 +86,7 @@ pub fn run() {
             commands::open_report,
             commands::get_bindings,
             commands::set_binding,
+            commands::skill,
             commands::unlink_repo,
             commands::install_local,
             commands::link_repo,
@@ -91,7 +97,42 @@ pub fn run() {
             commands::open_preview,
             commands::check_updates,
             commands::open_release,
-        ])
+            commands::open_url,
+            commands::mail_file,
+            commands::adjust_resource,
+            commands::request_point,
+            commands::mail_post,
+            commands::mail_edit,
+            commands::mail_react,
+            commands::mail_set_status,
+            commands::mail_archive,
+            commands::mail_delete,
+            commands::mail_mark_read,
+            commands::mail_set_tags,
+            commands::mail_merge_tags,
+            commands::mail_handoff_action,
+            commands::report_annotations,
+            commands::request_wake,
+            commands::get_wake_config,
+            commands::list_theme_packs,
+            commands::list_standalone_plugins,
+            commands::set_plugin_attachment,
+            commands::remove_standalone_plugin,
+            plugins::mount::mount_theme_plugin,
+            plugins::mount::dispose_plugin_mount,
+            commands::set_wake_config,
+            #[cfg(debug_assertions)]
+            plugins::serve::mount_dev_plugin_fixture,
+            #[cfg(debug_assertions)]
+            plugins::serve::dispose_dev_plugin_fixture,
+            #[cfg(debug_assertions)]
+            plugins::serve::probe_dev_plugin_ipc,
+            #[cfg(debug_assertions)]
+            plugins::serve::read_dev_plugin_ipc,
+            #[cfg(debug_assertions)]
+            plugins::serve::write_dev_plugin_gate,
+        ]);
+    let application = builder
         .setup(|app| {
             let data_root = resolve_data_root()?;
             let (sender, receiver) = mpsc::channel();
@@ -112,6 +153,9 @@ pub fn run() {
                 host: Arc::clone(&host),
             });
             install_tray(app)?;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = agendar_chrome::prefer_display_rate(&window);
+            }
             #[cfg(target_os = "macos")]
             {
                 let motion_host = Arc::clone(&host);
@@ -120,14 +164,22 @@ pub fn run() {
             spawn_watcher(Arc::clone(&host));
             spawn_publisher(Arc::clone(&host));
             spawn_steward(Arc::clone(&host));
+            spawn_wake(Arc::clone(&host));
+            spawn_peer_sync(Arc::clone(&host));
+            #[cfg(target_os = "macos")]
+            spawn_icloud_nudge(Arc::clone(&host));
             spawn_notifications(Arc::clone(&host), receiver);
             spawn_update_checker(Arc::clone(&host));
+            if let (Ok(cli), Ok(home)) = (
+                host::bundled_cli_path(),
+                agendar_core::runtime::install::home_dir(),
+            ) {
+                let _ = agendar_core::runtime::install::refresh_path_copy(&cli, &home);
+                let _ = agendar_core::runtime::install::repair_path_link(&cli, &home);
+            }
             if host.uploads_supported() {
                 spawn_uploads(Arc::clone(&host));
             }
-            // One early refresh after the notification backend has had a chance
-            // to start on the main thread; it also paints the first real state
-            // even before the frontend subscribes.
             let early = Arc::clone(&host);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(1));
@@ -137,9 +189,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
-                // Closing the main window keeps the process in the menu bar
-                // only: on macOS it also leaves the Dock and the app switcher.
                 api.prevent_close();
+                if let Some(table) = window.try_state::<plugins::serve::MountTable>() {
+                    table.clear();
+                }
+                let _ = window.emit("agendar:plugin-dispose", ());
                 hide_main(window);
             }
             WindowEvent::Focused(false) if window.label() == "popover" => {
@@ -152,11 +206,13 @@ pub fn run() {
 
     application.run(|app_handle, event| match event {
         tauri::RunEvent::Exit => {
+            if let Some(table) = app_handle.try_state::<plugins::serve::MountTable>() {
+                table.clear();
+            }
             if let Some(state) = app_handle.try_state::<commands::HostHandle>() {
                 state.host.cancel();
             }
         }
-        // Launching Agendar again while it lives in the menu bar opens the window.
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => show_main(app_handle),
         _ => {}
@@ -183,13 +239,14 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "Open Agendar", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = MenuBuilder::new(app).item(&open).item(&quit).build()?;
-    // Start idle; the host switches the glyph once it has read the Vault.
     let mut builder = TrayIconBuilder::with_id(tray::TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip(tray::tooltip(0, 0));
-    if let Some(icon) = tray::icon(0, 1).or_else(|| app.default_window_icon().cloned()) {
-        builder = builder.icon(icon).icon_as_template(tray::TEMPLATE);
+    let first =
+        tray::first_icon().or_else(|| app.default_window_icon().cloned().map(|icon| (icon, false)));
+    if let Some((icon, template)) = first {
+        builder = builder.icon(icon).icon_as_template(template);
     }
     let tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -204,7 +261,6 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_tray_icon_event(|tray, event| {
             let app = tray.app_handle();
-            // Every event reaches the positioner before dispatch.
             tauri_plugin_positioner::on_tray_event(app, &event);
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -216,14 +272,10 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .build(app)?;
-    // The tray icon is removed when its handle drops, so keep it for the whole
-    // process lifetime.
     app.manage(tray);
     Ok(())
 }
 
-/// Show and focus the main window. On macOS the app returns to the Dock first.
-/// Call on the main thread.
 pub(crate) fn show_main(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -232,10 +284,9 @@ pub(crate) fn show_main(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+    crate::tray::sync_dock_badge(app);
 }
 
-/// Hide the main window. On macOS the app then lives in the menu bar only: no
-/// Dock icon and no app-switcher entry until the window opens again.
 fn hide_main(window: &tauri::Window) {
     let _ = window.hide();
     #[cfg(target_os = "macos")]
@@ -253,8 +304,6 @@ fn toggle_popover(app: &tauri::AppHandle) {
         return;
     }
     if popover.move_window(Position::TrayCenter).is_err() {
-        // Missing tray geometry on some Linux desktops: fall back to the main
-        // window instead of opening unreachable controls.
         show_main(app);
         return;
     }
@@ -302,8 +351,6 @@ fn spawn_watcher(host: Arc<Host>) {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            // Short wakes let a Vault switch replace the watch without waiting
-            // for the 60 s reconciliation interval.
             let (outcome, changes) = watch.wait_changes(Duration::from_secs(5));
             match outcome {
                 agendar_core::runtime::WaitOutcome::Changed => {
@@ -322,10 +369,6 @@ fn spawn_watcher(host: Arc<Host>) {
     });
 }
 
-/// Publish committed writes off the command path: a command replies as soon as
-/// its Vault append is durable and wakes this thread, which converges the index
-/// and emits the change. A refresh that cannot get the index lock (an agent CLI
-/// or another process holds it) is retried shortly; it never fails the command.
 fn spawn_publisher(host: Arc<Host>) {
     std::thread::spawn(move || {
         while !host.is_shutdown() {
@@ -339,8 +382,6 @@ fn spawn_publisher(host: Arc<Host>) {
     });
 }
 
-/// Whether this computer's own writes are uploaded: woken by a Vault change
-/// or by the next due re-read, idle otherwise (see `uploads`).
 fn spawn_uploads(host: Arc<Host>) {
     std::thread::spawn(move || {
         while !host.is_shutdown() {
@@ -359,14 +400,87 @@ fn spawn_steward(host: Arc<Host>) {
     });
 }
 
-/// Look for a newer release shortly after launch, then every six hours, only
-/// while the person allows it. Nothing is installed.
+fn spawn_wake(host: Arc<Host>) {
+    std::thread::spawn(move || {
+        while !host.is_shutdown() {
+            host.wake_tick();
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+const PEER_RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
+
+fn spawn_peer_sync(host: Arc<Host>) {
+    std::thread::spawn(move || {
+        let mut active: Option<(String, agendar_peer::daemon::PeerDaemon)> = None;
+        let mut retry_after: Option<std::time::Instant> = None;
+        while !host.is_shutdown() {
+            if let Some(service) = host.service_snapshot() {
+                let vault_id = service.vault().id().as_str().to_owned();
+                let should_run = agendar_peer::config::PeerConfig::load(service.local())
+                    .map(|cfg| cfg.enabled)
+                    .unwrap_or(false)
+                    && agendar_peer::config::PeerStore::load(service.local())
+                        .map(|store| !store.is_empty())
+                        .unwrap_or(false);
+                let waiting = retry_after.is_some_and(|at| std::time::Instant::now() < at);
+                if !should_run {
+                    active = None;
+                    retry_after = None;
+                } else if !waiting
+                    && active.as_ref().map(|(id, _)| id.as_str()) != Some(vault_id.as_str())
+                {
+                    active = None;
+                    match agendar_peer::daemon::PeerDaemon::start_if_enabled(
+                        service.local(),
+                        service.vault().clone(),
+                        service.host().clone(),
+                    ) {
+                        Ok(Some(daemon)) => {
+                            active = Some((vault_id, daemon));
+                            retry_after = None;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            retry_after =
+                                Some(std::time::Instant::now() + PEER_RETRY_AFTER_FAILURE);
+                        }
+                    }
+                }
+            } else {
+                active = None;
+            }
+            host.set_peer_dirty(active.as_ref().map(|(_, daemon)| daemon.dirty_handle()));
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        host.set_peer_dirty(None);
+        drop(active);
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_icloud_nudge(host: Arc<Host>) {
+    std::thread::spawn(move || {
+        let mut next = std::time::Instant::now() + crate::host::icloud::NUDGE_INTERVAL;
+        while !host.is_shutdown() {
+            std::thread::sleep(Duration::from_secs(1));
+            if std::time::Instant::now() < next {
+                continue;
+            }
+            let _ = host.icloud_nudge_tick();
+            next = std::time::Instant::now() + crate::host::icloud::NUDGE_INTERVAL;
+        }
+    });
+}
+
 fn spawn_update_checker(host: Arc<Host>) {
     std::thread::spawn(move || {
         let mut next = std::time::Instant::now() + Duration::from_secs(15);
         while !host.is_shutdown() {
             if std::time::Instant::now() >= next {
                 host.background_update_check();
+                host.background_price_refresh();
                 next = std::time::Instant::now() + agendar_core::update::CHECK_INTERVAL;
             }
             std::thread::sleep(Duration::from_secs(5));
@@ -385,7 +499,6 @@ fn spawn_notifications(host: Arc<Host>, receiver: mpsc::Receiver<agendar_notify:
     });
 }
 
-/// Emit the health event used by the shell when the local service degrades.
 pub fn emit_health(app: &tauri::AppHandle, health: &str, diagnostics: serde_json::Value) {
     let _ = app.emit(
         "agendar://health",

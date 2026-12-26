@@ -1,11 +1,3 @@
-//! Contract tests for the safe notification API.
-//!
-//! Everything here runs against the in-memory fake transport: no notification
-//! centre, no D-Bus and no WinRT apartment is touched. The tests pin the rules
-//! the app relies on — identifier/argument validation, the bounded ingress and
-//! its degraded state, ignore-after-shutdown, and the rule that an approve
-//! action only exists when a notice asks for it.
-
 use std::sync::mpsc::TryRecvError;
 
 use agendar_notify::{
@@ -164,7 +156,6 @@ fn notices_are_bounded_and_validated_again_on_show() {
     );
     assert!(notice().with_choices(["JSON lines", "SQLite"]).is_ok());
 
-    // The fields are public, so `show` must not trust the caller.
     let (notifier, _receiver, backend) = start_fake(APP_ID).unwrap();
     let mut unchecked = notice();
     unchecked.title = "bad\ntitle".to_owned();
@@ -268,6 +259,37 @@ fn choice_buttons_exist_only_when_the_notice_carries_them() {
             notice: with_choices,
             choices: vec!["JSON lines".to_owned(), "SQLite".to_owned()]
         })
+    );
+}
+
+#[test]
+fn notices_play_the_default_sound_unless_silenced() {
+    assert!(notice().sound, "a new notice plays the platform sound");
+    let silent = notice().with_sound(false);
+    assert!(!silent.sound);
+    assert!(silent.clone().with_sound(true).sound);
+    let with_choices = silent.clone().with_choices(["JSON lines"]).unwrap();
+    assert!(
+        !with_choices.sound,
+        "adding choices keeps the sound setting"
+    );
+
+    let (notifier, _receiver, backend) = start_fake(APP_ID).unwrap();
+    notifier.show(notice()).unwrap();
+    notifier.withdraw(&id()).unwrap();
+    notifier.show(silent).unwrap();
+    let sounds: Vec<bool> = backend
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            FakeCall::Show { notice, .. } => Some(notice.sound),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sounds, vec![true, false]);
+    assert_eq!(
+        backend.shown().first().map(|shown| shown.sound),
+        Some(false)
     );
 }
 

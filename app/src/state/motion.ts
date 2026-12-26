@@ -1,12 +1,3 @@
-/**
- * Motion wiring.
- *
- * `layout.ts`/`motion.ts` decide *what* may move; these hooks decide *when* the
- * environment allows moving at all and turn one committed change batch into
- * exactly one animation batch. Nothing here polls: the input is the store's
- * last `agendar://changed` event.
- */
-
 import { useEffect, useRef, useState } from "react";
 import type { ChangedEvent, Snapshot } from "../api/types";
 import {
@@ -17,7 +8,6 @@ import {
 } from "../graph/motion";
 import { pulseEligible } from "./graph";
 
-/** Tracks `prefers-reduced-motion` and window visibility without polling. */
 export function useEnvironment(): { reduced: boolean; visible: boolean } {
   const [state, setState] = useState(() => readEnvironment());
 
@@ -60,29 +50,14 @@ export function useMotionAllowed(preference: boolean, fresh: boolean): boolean {
 }
 
 export interface PulseFeed {
-  /** Increments once per consumed batch; a graph animates on token change. */
   token: number;
-  /** Eligible pulses of the latest batch, in arrival order. */
   pulses: MotionPulse[];
-  /** `${project}/${node}` keys the sidebar flashes for one pulse. */
   flashes: ReadonlySet<string>;
-  /**
-   * Latest pulse time per `${project}/${node}`, including ineligible entries: a
-   * sync batch shows the event's own timestamp, never “just now”.
-   */
   ages: Readonly<Record<string, string>>;
 }
 
 const EMPTY_FEED: PulseFeed = { token: 0, pulses: [], flashes: new Set(), ages: {} };
 
-/**
- * Turn the store's last change batch into motion, once.
- *
- * A batch is evaluated only after the projection reflects it, so a pulse on a
- * feature that just started is judged against its new axes, not the old ones.
- * While motion is off the ids are still consumed, so re-enabling it never
- * replays history.
- */
 export function usePulseFeed(
   change: { event: ChangedEvent; seq: number } | null,
   snapshot: Snapshot | null,
@@ -112,7 +87,6 @@ export function usePulseFeed(
     }
     setPending(null);
     if (!allowed) {
-      // Consume the ids with no motion so a later enable cannot replay them.
       setFeed((current) => ({
         token: current.token + 1,
         pulses: [],

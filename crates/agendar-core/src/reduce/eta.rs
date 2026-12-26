@@ -1,35 +1,16 @@
-//! ETA projection and human-wait interval arithmetic.
-//!
-//! The projection replays causal transitions instead of consulting final
-//! progress: an ask on the attempt's own node holds it for its whole
-//! human-wait interval, while an ask on an upstream feature holds it only while
-//! the accepted dependency edge is live and that upstream attempt is still
-//! pending. Restarts, completions, answers and later agenda edits therefore
-//! close or keep open the intervals they actually caused; a historical wait is
-//! never erased by a later projection. Late is measured against
-//! the calibrated upper bound when the project has one, otherwise against the
-//! agent's own bound.
-
 use crate::model::event::WorkStatus;
 use crate::model::ids::{EventId, NodePath, UtcTime};
 use crate::model::state::{EtaState, TimeRange};
 use crate::reduce::plan::{AttemptFold, FeatureFold};
 
-/// One human-wait interval contributed by a decision, replayed from the fold.
 #[derive(Debug, Clone)]
 pub struct WaitAsk {
     pub node: NodePath,
     pub source: EventId,
     pub start: UtcTime,
-    /// `None` while the ask still awaits a human.
     pub end: Option<UtcTime>,
 }
 
-/// Was the upstream feature satisfied at `at`?
-///
-/// The latest attempt started at or before `at` decides: a completed attempt
-/// means the downstream was not blocked by this prerequisite, while a restart
-/// that has not finished yet reopens the hold.
 pub(crate) fn satisfied_at(feature: &FeatureFold, at: UtcTime) -> bool {
     let latest = feature
         .attempts
@@ -47,10 +28,6 @@ pub(crate) fn satisfied_at(feature: &FeatureFold, at: UtcTime) -> bool {
     }
 }
 
-/// First successful completion of the upstream at or after `at`.
-///
-/// This is the transition that closes a prerequisite hold; completions before
-/// the ask cannot resolve it, and a dropped attempt never does.
 pub(crate) fn completion_after(feature: &FeatureFold, at: UtcTime) -> Option<UtcTime> {
     feature
         .attempts
@@ -61,18 +38,14 @@ pub(crate) fn completion_after(feature: &FeatureFold, at: UtcTime) -> Option<Utc
         .min()
 }
 
-/// Project the ETA of one attempt.
-///
-/// `ratio` is the project's calibrated median for the attempt's harness, if the
-/// project is eligible. `None` keeps the agent's original range.
 pub fn compute(
     attempt: &AttemptFold,
     pauses: &[(UtcTime, Option<UtcTime>)],
     as_of: UtcTime,
     ratio: Option<u32>,
-) -> EtaState {
+) -> Option<EtaState> {
+    let eta = attempt.eta?;
     let anchor = attempt.eta_ts;
-    // A started attempt the owner accepted ends at the delivery it rests on.
     let accepted = attempt
         .accepted_at()
         .filter(|_| attempt.status == WorkStatus::Started)
@@ -82,22 +55,20 @@ pub fn compute(
     let paused =
         attempt.status == WorkStatus::Started && pauses.iter().any(|(_, finish)| finish.is_none());
     let agent_finish = TimeRange {
-        earliest: anchor.add_seconds(
-            i64::from(attempt.eta.min_s.get()) + i64::try_from(paused_s).unwrap_or(i64::MAX),
-        ),
-        latest: anchor.add_seconds(
-            i64::from(attempt.eta.max_s.get()) + i64::try_from(paused_s).unwrap_or(i64::MAX),
-        ),
+        earliest: anchor
+            .add_seconds(i64::from(eta.min_s.get()) + i64::try_from(paused_s).unwrap_or(i64::MAX)),
+        latest: anchor
+            .add_seconds(i64::from(eta.max_s.get()) + i64::try_from(paused_s).unwrap_or(i64::MAX)),
     };
     let likely_finish = ratio
         .filter(|_| attempt.status != WorkStatus::Dropped)
         .map(|ratio| TimeRange {
             earliest: anchor.add_seconds(
-                i64::try_from(scaled_seconds(attempt.eta.min_s.get(), ratio)).unwrap_or(i64::MAX)
+                i64::try_from(scaled_seconds(eta.min_s.get(), ratio)).unwrap_or(i64::MAX)
                     + i64::try_from(paused_s).unwrap_or(i64::MAX),
             ),
             latest: anchor.add_seconds(
-                i64::try_from(scaled_seconds(attempt.eta.max_s.get(), ratio)).unwrap_or(i64::MAX)
+                i64::try_from(scaled_seconds(eta.max_s.get(), ratio)).unwrap_or(i64::MAX)
                     + i64::try_from(paused_s).unwrap_or(i64::MAX),
             ),
         });
@@ -111,8 +82,8 @@ pub fn compute(
         } else {
             0
         };
-    EtaState {
-        agent_range: attempt.eta,
+    Some(EtaState {
+        agent_range: eta,
         anchor,
         paused_s,
         agent_finish,
@@ -120,15 +91,13 @@ pub fn compute(
         ratio_milli: ratio,
         late_by_s,
         paused,
-    }
+    })
 }
 
-/// Apply a milli ratio to a whole number of seconds, rounding half up.
 pub fn scaled_seconds(seconds: u32, ratio_milli: u32) -> u64 {
     (u64::from(seconds) * u64::from(ratio_milli) + 500) / 1000
 }
 
-/// Measure of the union of wait intervals clipped to `[anchor, end]`.
 pub fn union_seconds(
     pauses: &[(UtcTime, Option<UtcTime>)],
     anchor: UtcTime,
@@ -138,7 +107,6 @@ pub fn union_seconds(
     union_millis(pauses, anchor, end, as_of) / 1000
 }
 
-/// Measure of the union of wait intervals in milliseconds.
 pub fn union_millis(
     pauses: &[(UtcTime, Option<UtcTime>)],
     anchor: UtcTime,

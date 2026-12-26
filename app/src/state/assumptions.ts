@@ -1,13 +1,3 @@
-/**
- * Assumption accounting for the views.
- *
- * An assumption is a `decision.assumed` receipt that a feature's current
- * attempt still consumes and that no human answer has resolved. Confirm and
- * override are ordinary answers on the same decision: confirm picks the option
- * that was assumed, override picks another one and marks every feature built on
- * it for rework.
- */
-
 import type {
   DecisionOption,
   DecisionState,
@@ -20,13 +10,9 @@ import type {
 export interface LiveAssumption {
   receipt: Receipt;
   decision: DecisionState;
-  /** The option the agent proceeded with. */
   assumed: DecisionOption;
-  /** Every other option, in card order. */
   alternatives: DecisionOption[];
-  /** Features whose current attempt carries this assumption. */
   consumers: NodePath[];
-  /** `built_on(d)` as published, deduped. */
   builtOn: NodePath[];
   assumedAt: UtcTime;
   ageSeconds: number;
@@ -39,12 +25,6 @@ const RESOLVED = new Set<DecisionState["lifecycle"]>([
   "amended",
 ]);
 
-/**
- * Assumptions the human can still confirm or override, one entry per assumed
- * receipt. Resolved decisions drop out even though their features keep the
- * historical receipt reference; a tainted feature has no Confirm left, it needs
- * a restart.
- */
 export function liveAssumptions(project: ProjectState, anchor: UtcTime): LiveAssumption[] {
   const anchors = Date.parse(anchor);
   const byReceipt = new Map<string, LiveAssumption>();
@@ -83,7 +63,6 @@ export function liveAssumptions(project: ProjectState, anchor: UtcTime): LiveAss
   );
 }
 
-/** Every feature an override with `optionId` would mark for rework. */
 export function reworkTargets(assumption: LiveAssumption): NodePath[] {
   const union = new Set<NodePath>([...assumption.builtOn, ...assumption.consumers]);
   return [...union].sort();
@@ -93,7 +72,6 @@ export function featureTitles(project: ProjectState, nodes: readonly NodePath[])
   return nodes.map((node) => project.features[node]?.title ?? node);
 }
 
-/** `2h`, `1d 3h` — compact age for the assumption strip. */
 export function ageLabel(seconds: number): string {
   if (seconds < 60) return `${Math.max(1, Math.round(seconds))}s`;
   const minutes = Math.round(seconds / 60);

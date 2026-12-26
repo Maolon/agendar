@@ -1,9 +1,3 @@
-/**
- * Policy editing helpers. Presets are exact tables, a
- * preset becomes `custom` as soon as an editable cell or timeout differs, and
- * the irreversible cells are a hard floor that the UI cannot weaken.
- */
-
 import { tx, type MessageKey } from "../i18n";
 import type { Mode, PolicyCells, PolicySet, Preset } from "../api/types";
 
@@ -11,7 +5,6 @@ export type EditablePreset = Exclude<Preset, "custom">;
 
 export const PRESET_NAMES: EditablePreset[] = ["strict", "balanced", "autopilot"];
 
-/** Labels in the active language, read at render time. */
 export const PRESET_LABEL: Record<EditablePreset, string> = new Proxy(
   {} as Record<EditablePreset, string>,
   { get: (_, preset: string) => tx(`policy.preset.${preset}` as MessageKey) },
@@ -23,7 +16,6 @@ interface PresetTable {
   allow_timeouts: boolean;
 }
 
-/** Exact preset table; irreversible is always ask. */
 export const PRESETS: Record<EditablePreset, PresetTable> = {
   balanced: {
     preset: "balanced",
@@ -72,7 +64,6 @@ export interface CellGroup {
   locked: boolean;
 }
 
-/** Reversibility × reach matrix rows. */
 export const CELL_GROUPS: CellGroup[] = [
   { get label() { return tx("policy.row.easy"); }, local: "easy_local", wide: "easy_wide", locked: false },
   { get label() { return tx("policy.row.costly"); }, local: "costly_local", wide: "costly_wide", locked: false },
@@ -100,7 +91,6 @@ export const MODE_LABEL: Record<Mode, string> = new Proxy({} as Record<Mode, str
   get: (_, mode: string) => tx(`policy.mode.${mode}` as MessageKey),
 });
 
-/** The irreversible cells are locked to `ask`; UI and payload both enforce it. */
 export function lockIrreversible(cells: PolicyCells): PolicyCells {
   return { ...cells, irreversible_local: "ask", irreversible_wide: "ask" };
 }
@@ -113,7 +103,6 @@ export function presetMatches(policy: PolicySet, preset: EditablePreset): boolea
   );
 }
 
-/** A preset name only when every cell and the timeout flag match its table. */
 export function presetOf(policy: PolicySet): Preset {
   const found = PRESET_NAMES.find((preset) => presetMatches(policy, preset));
   return found ?? "custom";
@@ -136,7 +125,6 @@ export function setCell(policy: PolicySet, key: CellKey, mode: Mode): PolicySet 
   return { ...next, preset: presetOf(next) };
 }
 
-/** Trimmed policy for a save: hard floor applied, preset recomputed. */
 export function normalizePolicy(policy: PolicySet): PolicySet {
   const cells = lockIrreversible(policy.cells);
   const normalized: PolicySet = { ...policy, cells };
@@ -177,7 +165,6 @@ export type BudgetResult =
   | { ok: true; budget: PolicySet["budget"] }
   | { ok: false; field: "features" | "slices" | "hours"; message: string };
 
-/** Budget numbers are non-negative integers; the demo gap is edited in hours. */
 export function parseBudget(draft: BudgetDraft): BudgetResult {
   const features = parseCount(draft.features);
   if (features === null) {

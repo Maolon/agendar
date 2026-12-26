@@ -1,11 +1,3 @@
-//! Decision lifecycle, receipt creation and answer/ack resolution
-//!.
-//!
-//! Answers are compared by causality first and only then by the documented
-//! `(ts, writer, seq, id)` tuple, so an independent machine's later wall clock
-//! never overwrites a causally later answer. Receipts are immutable snapshots of
-//! the ask card at the moment the answer was authored.
-
 use std::collections::BTreeMap;
 
 use crate::model::cards::{Criterion, DecisionCard, DecisionOption, OnTimeout};
@@ -19,7 +11,6 @@ use crate::reduce::plan::FeatureFold;
 use crate::reduce::policy::risk_scan;
 use crate::reduce::{CausalView, FoldNote};
 
-/// One answer/assumed/auto choice event on an ask.
 #[derive(Debug, Clone)]
 pub struct AnswerFold {
     pub id: EventId,
@@ -30,7 +21,6 @@ pub struct AnswerFold {
     pub order: usize,
 }
 
-/// One acknowledgement event.
 #[derive(Debug, Clone)]
 pub struct AckFold {
     pub id: EventId,
@@ -40,23 +30,18 @@ pub struct AckFold {
     pub session: SessionId,
 }
 
-/// Fold state of one ask.
 #[derive(Debug, Clone)]
 pub struct AskFold {
     pub id: EventId,
     pub node: crate::model::ids::NodePath,
     pub card: DecisionCard,
     pub mode: Mode,
-    /// True when the ask's own causal policy evaluation required a human. An
-    /// ask that was auto/assume from the start never forms a human-wait interval.
     pub awaiting_human: bool,
-    /// The declared causal policy's timeout setting.
     pub allow_timeouts: bool,
     pub session: SessionId,
     pub ts: UtcTime,
     pub order: usize,
     pub default_at: Option<UtcTime>,
-    /// First event in `O` that clears this ask's human gate.
     pub close: Option<(usize, UtcTime)>,
     pub answers: Vec<AnswerFold>,
     pub acks: Vec<EventId>,
@@ -68,27 +53,12 @@ pub struct AskFold {
 }
 
 impl AskFold {
-    pub fn answer_order(&self) -> Vec<EventId> {
-        let mut answers = self.answers.clone();
-        answers.sort_by_key(|answer| answer.order);
-        answers.into_iter().map(|answer| answer.id).collect()
-    }
-
-    pub fn is_unresolved(&self) -> bool {
-        self.withdrawn_by.is_none()
-            && self.superseded_by.is_none()
-            && self.applied.is_none()
-            && self.answers.is_empty()
-    }
-
-    /// Close the human gate at the first clearing event in `O`.
     pub fn close_gate(&mut self, order: usize, ts: UtcTime) {
         if self.close.is_none_or(|(current, _)| order < current) {
             self.close = Some((order, ts));
         }
     }
 
-    /// The interval during which this ask awaited a human, if it ever did.
     pub fn human_wait(&self) -> Option<(UtcTime, Option<UtcTime>)> {
         if !self.awaiting_human {
             return None;
@@ -97,7 +67,6 @@ impl AskFold {
     }
 }
 
-/// Create a receipt from a human answer.
 pub fn receipt_from_answer(
     ask: &AskFold,
     event: &Event,
@@ -171,7 +140,6 @@ fn receipt_for(
     }
 }
 
-/// Apply `decision.ask`.
 pub fn apply_ask(
     asks: &mut BTreeMap<EventId, AskFold>,
     event: &Event,
@@ -183,9 +151,6 @@ pub fn apply_ask(
         return None;
     };
     let declared = &body.policy;
-    // Replicated revalidation against the causally observed policy snapshot.
-    // Budget counters are advisory evidence of the writer's admission view
-    // and are deliberately not compared.
     if declared.requested != evaluated.requested
         || declared.effective != evaluated.effective
         || declared.reversibility != evaluated.reversibility
@@ -197,8 +162,6 @@ pub fn apply_ask(
             "the declared policy evaluation does not match the causal policy snapshot",
         ));
     }
-    // The hard floor holds for imported asks too: irreversible/external choices
-    // and a policy that forbids timeouts must declare `hold`.
     let (risk, external, _) = risk_scan(&body.card);
     let hold_required = risk == crate::model::ids::Reversibility::Irreversible
         || external
@@ -213,9 +176,6 @@ pub fn apply_ask(
     {
         let answered = !previous.answers.is_empty();
         if previous.applied.is_some() || answered {
-            // Answered/acked decisions are amended, never superseded. The local
-            // service rejects this before writing; a replicated attempt is
-            // rejected so it cannot rewrite history.
             return Some(FoldNote::invalid(
                 "a decision with an answer or ack cannot be superseded",
             ));
@@ -262,7 +222,6 @@ fn empty_node() -> crate::model::ids::NodePath {
     crate::model::ids::NodePath::parse("unknown").expect("fixed node")
 }
 
-/// Apply a human answer.
 pub fn apply_answer(
     asks: &mut BTreeMap<EventId, AskFold>,
     receipts: &mut BTreeMap<EventId, Receipt>,
@@ -291,8 +250,6 @@ pub fn apply_answer(
         order,
     });
     receipts.insert(event.id.clone(), receipt);
-    // Any answer lifts the human gate at its own point in `O`, even when a
-    // causally later answer supersedes it ("answer sent, awaiting ack").
     ask.close_gate(order, event.ts);
     if ask.withdrawn_by.is_some() || ask.superseded_by.is_some() {
         return Some(FoldNote::history(
@@ -302,13 +259,6 @@ pub fn apply_answer(
     None
 }
 
-/// Apply a `decision.assumed` or `decision.auto` choice.
-///
-/// Choices are replicated safety decisions, not admission checks: the declared
-/// policy is revalidated against the ask's own card and causal snapshot, hard
-/// risk/external floors hold, a timeout assumption must be legal and due on the
-/// original asking session, and the attempt binding follows the author's active
-/// causal attempt.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_choice(
     asks: &mut BTreeMap<EventId, AskFold>,
@@ -339,8 +289,6 @@ pub fn apply_choice(
         return Some(FoldNote::invalid("the referenced ask is unknown"));
     };
 
-    // 1. The declared evaluation must match the ask's card under the choice's
-    //    own declared causal policy (never a concurrent policy).
     let expected = crate::reduce::policy::evaluate_with_policy(
         &ask.card,
         body.policy.requested,
@@ -359,10 +307,6 @@ pub fn apply_choice(
         ));
     }
 
-    // 2. The ask's original mode must permit this kind of choice. An ask the
-    //    policy routed to `ask` can never be turned into an assumption by an
-    //    imported packet; a policy assumption needs `assume`, an auto choice
-    //    needs `auto`.
     match source {
         ReceiptSource::Auto => {
             if expected.effective != Mode::Auto || ask.mode != Mode::Auto {
@@ -382,7 +326,6 @@ pub fn apply_choice(
         ReceiptSource::Human => {}
     }
 
-    // 3. Hard floors and timeout legality.
     let (risk, external, _) = risk_scan(&ask.card);
     if risk == crate::model::ids::Reversibility::Irreversible || external {
         return Some(FoldNote::invalid(
@@ -437,9 +380,6 @@ pub fn apply_choice(
             "an assumed or auto choice must equal the ask recommendation",
         ));
     }
-    // Attempt binding: select the author's latest attempt in the causal view
-    // first, then inspect whether it is still unfinished.
-    // A finished/restarted historical attempt is never the active consumer.
     let author = &body.agent.session;
     let latest = features.get(&ask.node).and_then(|feature| {
         feature
@@ -502,7 +442,6 @@ pub fn apply_choice(
     None
 }
 
-/// Apply `decision.withdrawn`.
 pub fn apply_withdrawn(
     asks: &mut BTreeMap<EventId, AskFold>,
     event: &Event,
@@ -535,7 +474,6 @@ pub fn apply_withdrawn(
     None
 }
 
-/// Apply `decision.ack`.
 pub fn apply_ack(
     asks: &mut BTreeMap<EventId, AskFold>,
     acks: &mut BTreeMap<EventId, AckFold>,
@@ -563,8 +501,6 @@ pub fn apply_ack(
     let Some(receipt) = receipts.get(&answer_id) else {
         return Some(FoldNote::invalid("the referenced answer has no receipt"));
     };
-    // only a human answer or an auto receipt may be acknowledged;
-    // an assumed receipt is never an answer ack.
     if receipt.source == ReceiptSource::Assumed {
         return Some(FoldNote::invalid(
             "an assumption receipt cannot be acknowledged",
@@ -594,7 +530,6 @@ pub fn apply_ack(
     None
 }
 
-/// Resolve effective receipts, applied answers and lifecycles.
 pub fn finalize(
     asks: &mut BTreeMap<EventId, AskFold>,
     acks: &BTreeMap<EventId, AckFold>,
@@ -624,12 +559,12 @@ pub fn finalize(
         } else {
             choose_effective(&candidates, causal).map(|answer| answer.id.clone())
         };
-        let applied = ask
+        let latest_ack = ask
             .acks
             .iter()
             .filter_map(|ack| acks.get(ack))
-            .max_by_key(|ack| ack.order)
-            .map(|ack| ack.answer.clone());
+            .max_by_key(|ack| ack.order);
+        let applied = latest_ack.map(|ack| ack.answer.clone());
         ask.applied = applied.clone();
 
         let mut lifecycle = DecisionLifecycle::Open;
@@ -646,14 +581,24 @@ pub fn finalize(
                     DecisionLifecycle::Open
                 };
             }
-            if let Some(applied) = &applied {
-                let applied_option = receipts
-                    .get(applied)
-                    .map(|receipt| receipt.chose.id.clone());
-                let effective_option = receipts
-                    .get(effective)
-                    .map(|receipt| receipt.chose.id.clone());
-                if applied_option == effective_option {
+            if let (Some(applied), Some(ack)) = (&applied, latest_ack) {
+                let human_answers: Vec<&EventId> = answers
+                    .iter()
+                    .filter(|answer| {
+                        receipts
+                            .get(&answer.id)
+                            .is_some_and(|receipt| receipt.source == ReceiptSource::Human)
+                    })
+                    .map(|answer| &answer.id)
+                    .collect();
+                if agent_has_effective(
+                    effective,
+                    applied,
+                    &ack.id,
+                    &human_answers,
+                    receipts,
+                    causal,
+                ) {
                     lifecycle = DecisionLifecycle::Acked;
                 } else {
                     lifecycle = DecisionLifecycle::Amended;
@@ -685,6 +630,7 @@ pub fn finalize(
                 card: ask.card.clone(),
                 mode: ask.mode,
                 lifecycle,
+                asked_by: ask.session.clone(),
                 effective_receipt: effective,
                 applied_answer: applied,
                 answer_history,
@@ -702,7 +648,34 @@ pub fn finalize(
     states
 }
 
-/// Maximal candidates under causality, then the documented tuple.
+fn agent_has_effective(
+    effective: &EventId,
+    applied: &EventId,
+    ack: &EventId,
+    human_answers: &[&EventId],
+    receipts: &BTreeMap<EventId, Receipt>,
+    causal: &CausalView<'_>,
+) -> bool {
+    if effective == applied {
+        return true;
+    }
+    let Some(acked) = receipts.get(applied) else {
+        return false;
+    };
+    let says_acked = |id: &EventId| {
+        receipts.get(id).is_some_and(|receipt| {
+            receipt.chose.id == acked.chose.id
+                && receipt.own_answer.as_deref().map(str::trim)
+                    == acked.own_answer.as_deref().map(str::trim)
+        })
+    };
+    !causal.before(ack, effective)
+        && says_acked(effective)
+        && human_answers
+            .iter()
+            .all(|answer| says_acked(answer) || causal.before(answer, ack))
+}
+
 fn choose_effective<'a>(
     candidates: &[&'a AnswerFold],
     causal: &CausalView<'_>,
@@ -732,27 +705,4 @@ fn choose_effective<'a>(
                 ))
         })
         .copied()
-}
-
-/// Did `session` apply the receipt `receipt_event` through an ack or an
-/// explicit start/progress reference on its own attempt?
-pub fn session_applied(
-    receipt_event: &EventId,
-    ask: &EventId,
-    session: &SessionId,
-    acks: &BTreeMap<EventId, AckFold>,
-    feature: Option<&FeatureFold>,
-) -> bool {
-    if acks
-        .values()
-        .any(|ack| &ack.session == session && &ack.ask == ask && &ack.answer == receipt_event)
-    {
-        return true;
-    }
-    feature.is_some_and(|feature| {
-        feature
-            .attempts
-            .values()
-            .any(|attempt| &attempt.session == session && attempt.applied.contains(receipt_event))
-    })
 }

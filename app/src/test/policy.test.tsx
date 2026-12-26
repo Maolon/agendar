@@ -40,7 +40,6 @@ describe("policy panel", () => {
     const request = client.calls.find((call) => call.command === "set_policy")
       ?.request as SetPolicyRequest;
     expect(request.project).toBe("alpha");
-    // The current projected revision is the precondition, not a re-read value.
     expect(request.expected_revision).toBe(sha(0x61));
     expect(request.request_id).toMatch(/^[0-9A-Z]{26}$/);
     expect(request.policy.preset).toBe("strict");
@@ -63,7 +62,7 @@ describe("policy panel", () => {
     fireEvent.change(screen.getByLabelText("Slices awaiting review"), {
       target: { value: "3" },
     });
-    fireEvent.change(screen.getByLabelText("Hours without a demo"), {
+    fireEvent.change(screen.getByLabelText("Hours without a verifiable checkpoint"), {
       target: { value: "6.5" },
     });
 

@@ -1,38 +1,22 @@
-/**
- * What one graph node says.
- *
- * Display precedence is: lost → stopped glyph; tainted → rework label; pending
- * human need → amber; verified → green; doing with an open gate and a firm
- * basis → radar; otherwise a static icon. A decision/review node is amber only
- * while the backend publishes a `need_id` for it and its own `state` is still
- * outstanding: a defaulted assumption or an accepted review is history and
- * stays static. The four axes stay readable in the tooltip even though one node
- * shows one line.
- */
-
 import { correctionReason } from "../state/claim";
 import { tx } from "../i18n";
 import type { FeatureState, GraphNode } from "../api/types";
 import type { IconName } from "../components/Icon";
+import { isWatch, isWatching } from "../state/moving";
 import { PROGRESS_LABEL, etaText } from "../state/project";
 
 export interface NodeDisplay {
   label: string;
   sub: string;
-  /** CSS class on the state dot: verified · doing · blocked · todo · stopped · you… */
   dot: string;
   icon?: IconName;
-  /** A pending human decision or review: amber, and it opens a card. */
   you: boolean;
   assumed: boolean;
   title: string;
-  /** Why the board corrected this step's status, when it did. */
   corrected?: string;
 }
 
-/** Decision states that still wait for a human answer. */
 const OUTSTANDING_DECISION = new Set(["open", "defaulted", "pending"]);
-/** Review states that still wait for a human verdict. */
 const OUTSTANDING_REVIEW = new Set(["pending"]);
 
 function decisionText(state: string, actionable: boolean): string {
@@ -68,11 +52,6 @@ function reviewText(state: string, actionable: boolean): string {
   }
 }
 
-/**
- * A decision or review node. Amber means the row is yours right now, which the
- * backend expresses as a `need_id` plus an outstanding state; everything else
- * (a defaulted assumption, an accepted review) is rendered as static history.
- */
 function virtualDisplay(node: GraphNode): NodeDisplay {
   const decision = node.kind === "decision";
   const outstanding = decision
@@ -116,11 +95,8 @@ export function nodeDisplay(node: GraphNode, feature: FeatureState | undefined):
     return virtualDisplay(node);
   }
 
-  // A session ending only stops unfinished work; finished steps keep their state.
   const finished =
     feature.progress === "done" || feature.progress === "verified" || feature.progress === "dropped";
-  // The core's claim decides: a step whose claim ended is stopped, a quiet
-  // agent inside its ETA is still at work. Without a claim, liveness does.
   const claim = feature.claim;
   const stopped = !finished && (claim ? claim.state === "free" : feature.liveness === "lost");
   const quiet = claim ? claim.state === "stalled" : feature.liveness === "quiet";
@@ -149,7 +125,6 @@ export function nodeDisplay(node: GraphNode, feature: FeatureState | undefined):
     icon = "check";
     sub = tx("ov.verified_cap");
   } else if (feature.progress === "done") {
-    // A review still pending shows on the delivery's own node.
     dot = "done";
     icon = "check";
     sub = tx("gd.done");
@@ -164,14 +139,28 @@ export function nodeDisplay(node: GraphNode, feature: FeatureState | undefined):
   } else if (feature.phase === "sent_back") {
     dot = "doing";
     sub = tx("dl.rev.sent_back");
+  } else if (isWatching(feature)) {
+    dot = "watching";
+    icon = "radio";
+    const cond = feature.watch_for?.trim();
+    const showCond = Boolean(cond && cond !== feature.title.trim());
+    sub = showCond ? tx("gd.watching_for", { cond: cond! }) : tx("gd.watching");
+  } else if (isWatch(feature) && feature.paused && !finished) {
+    dot = "todo";
+    icon = "pause-circle";
+    sub = tx("gd.watch_paused");
+  } else if (isWatch(feature) && feature.progress === "planned" && feature.gate === "open") {
+    dot = "todo";
+    icon = "radio";
+    sub = tx("gd.watch_planned");
   } else if (
     feature.progress === "doing" &&
     feature.gate === "open" &&
     quiet &&
     !feature.paused
   ) {
-    // The agent has said nothing for over 15 minutes.
     dot = "quiet";
+    icon = "alert-triangle";
     sub = tx("gd.quiet");
   } else if (feature.progress === "doing" && feature.gate === "open") {
     dot = "doing";
@@ -188,6 +177,8 @@ export function nodeDisplay(node: GraphNode, feature: FeatureState | undefined):
 
   const title = [
     `${feature.title} (${feature.node})`,
+    isWatch(feature) ? "standing watch" : "",
+    feature.watch_for ? `waiting for ${feature.watch_for}` : "",
     `progress ${feature.progress}`,
     `gate ${feature.gate}`,
     `basis ${feature.basis}`,
@@ -211,14 +202,8 @@ export function nodeDisplay(node: GraphNode, feature: FeatureState | undefined):
 }
 
 
-/**
- * Whether the ambient radar may run on this node (motion still needs its
- * gate). A step delivered and waiting for the owner's review is not moving:
- * the same rule as Moving now (`state/moving.ts`) and the core's
- * `reduce::motion`.
- */
 export function isRadarCandidate(feature: FeatureState | undefined): boolean {
-  if (!feature) return false;
+  if (!feature || isWatch(feature)) return false;
   return (
     feature.progress === "doing" &&
     feature.phase !== "in_review" &&

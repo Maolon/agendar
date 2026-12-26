@@ -10,6 +10,8 @@ import { Icon } from "../components/Icon";
 import { NeedDismiss, NeedSnooze } from "../components/NeedSnooze";
 import { gateLabel } from "../state/project";
 import { ProjectAvatar } from "../components/ProjectAvatar";
+import { StepDrop } from "../components/StepDrop";
+import { StepClose, StepReopen, type StepOutcome } from "../components/StepInspector";
 
 interface RescueProps {
   project: ProjectState;
@@ -20,16 +22,6 @@ interface RescueProps {
   onRefresh: () => void;
 }
 
-/**
- * Rescue view: same spacing and anatomy as a decision, intent-only actions.
- * They patch the plan; nothing here starts, resumes or kills a process.
- * Evidence stays read-only and local.
- *
- * A free step (its session stopped, or no word for a day) is information:
- * its own conversation takes it back by itself and any other agent may start
- * it, so its page asks nothing and offers only Pause. Giving the step to
- * another agent is offered only where the board asks who continues.
- */
 export function Rescue({ project, need, anchor, canMutate, onResolved, onRefresh }: RescueProps) {
   const client = useClient();
   const [pending, setPending] = useState<"handoff" | "pause" | null>(null);
@@ -38,9 +30,15 @@ export function Rescue({ project, need, anchor, canMutate, onResolved, onRefresh
   const feature = need.node ? project.features[need.node] : undefined;
   const session = feature?.session ? project.sessions[feature.session] : undefined;
   const stopped = feature?.liveness === "lost";
-  // A claim freed by silence: its session may still be connected elsewhere.
   const abandoned = !stopped && feature?.claim?.state === "free";
   const info = isInfoNeed(need);
+  const unheld = info || abandoned || stopped;
+  const changed = (outcome: StepOutcome) => {
+    onResolved(
+      outcome === "completed" ? tx("sa.done_toast") : outcome === "superseded" ? tx("sa.superseded_toast") : tx("sa.reopened_toast"),
+    );
+    onRefresh();
+  };
 
   async function resolve(action: "handoff" | "pause"): Promise<void> {
     if (!canMutate || pending) return;
@@ -158,6 +156,34 @@ export function Rescue({ project, need, anchor, canMutate, onResolved, onRefresh
           <Icon name="pause-circle" />
           {tx("rs.pause")}
         </button>
+        {feature ? (
+          <StepDrop
+            project={project}
+            feature={feature}
+            canMutate={canMutate && pending === null}
+            onRefresh={() => {
+              onResolved(tx("rs.dropped"));
+              onRefresh();
+            }}
+          />
+        ) : null}
+        {feature && unheld ? (
+          <>
+            <StepClose
+              project={project}
+              feature={feature}
+              canMutate={canMutate && pending === null}
+              onRefresh={changed}
+            />
+            <StepReopen
+              project={project}
+              feature={feature}
+              canMutate={canMutate && pending === null}
+              onRefresh={changed}
+              label={tx("sa.return_planned")}
+            />
+          </>
+        ) : null}
         {asksWhoContinues(need) ? (
           <button
             type="button"

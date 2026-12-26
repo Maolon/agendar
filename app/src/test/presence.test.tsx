@@ -12,7 +12,7 @@ const rows: PresenceRow[] = [
   { key: "claude_code:b", harness: "claude_code", state: "waiting", since: "2026-02-10T14:55:00.000Z", folder: "scratch", project: null },
 ];
 
-describe("agents seen without the skill", () => {
+describe("untracked agents", () => {
   it("lists them as status rows, the waiting ones first, never as questions", () => {
     const snapshot = makeSnapshot();
     render(<PresenceRows rows={rows} snapshot={snapshot} anchor={ANCHOR} />);
@@ -20,7 +20,7 @@ describe("agents seen without the skill", () => {
     expect(items[0]).toHaveTextContent("Claude Code in scratch · waiting at its prompt");
     expect(items[0]).toHaveTextContent("5m ago");
     expect(items[1]).toHaveTextContent(`in ${snapshot.state.projects.alpha!.summary.title} · working`);
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Ignore", "Ignore"]);
   });
 
   it("shows an observed agent as a Now card of its project", () => {
@@ -36,12 +36,73 @@ describe("agents seen without the skill", () => {
       />,
     );
     expect(screen.getByText("Waiting at its prompt")).toBeInTheDocument();
-    expect(screen.getByText("no skill")).toBeInTheDocument();
+    expect(screen.getByText("Untracked")).toBeInTheDocument();
+  });
+
+  it("names the terminal and computer, mutes an idle prompt after the steps and keeps a permission ahead", () => {
+    const project = makeProject("alpha");
+    project.features["core/one"] = { ...project.features["core/one"]!, gate: "open" };
+    const host = "h-01j00000000000000000000desk";
+    const idle: PresenceRow = {
+      key: `${host}:idle`,
+      harness: "claude_code",
+      state: "waiting",
+      since: "2026-02-10T14:55:00.000Z",
+      folder: "app",
+      project: "alpha",
+      host,
+      context: "t1g0",
+    };
+    const asking: PresenceRow = { ...idle, key: `${host}:asks`, state: "permission", context: "t1g1" };
+    const { container } = render(
+      <NowCards
+        project={project}
+        anchor={ANCHOR}
+        needs={[]}
+        selected={null}
+        onSelect={() => undefined}
+        observed={[idle, asking]}
+      />,
+    );
+    const cards = [...container.querySelectorAll<HTMLElement>(".now > .ncard")];
+    const order = cards.map((card) => card.dataset.observed ?? card.dataset.now);
+    expect(order).toEqual(["permission", "active", "waiting"]);
+
+    const idleCard = container.querySelector<HTMLElement>('[data-observed="waiting"]')!;
+    expect(idleCard).toHaveClass("ncard", "observed", "idle");
+    expect(idleCard).not.toHaveClass("you");
+    expect(idleCard).toHaveTextContent("t1g0");
+    expect(idleCard).toHaveTextContent("host · desk");
+    expect(idleCard.querySelector(".nhost")).toHaveAttribute("title", host);
+
+    const askingCard = container.querySelector<HTMLElement>('[data-observed="permission"]')!;
+    expect(askingCard).toHaveClass("you");
+    expect(askingCard).not.toHaveClass("idle");
+    expect(askingCard).toHaveTextContent("t1g1");
+  });
+
+  it("keeps a working window calm and ahead of the steps", () => {
+    const project = makeProject("alpha");
+    project.features["core/one"] = { ...project.features["core/one"]!, gate: "open" };
+    const { container } = render(
+      <NowCards
+        project={project}
+        anchor={ANCHOR}
+        needs={[]}
+        selected={null}
+        onSelect={() => undefined}
+        observed={[rows[0]!]}
+      />,
+    );
+    const cards = [...container.querySelectorAll<HTMLElement>(".now > .ncard")];
+    expect(cards.map((card) => card.dataset.observed ?? card.dataset.now)).toEqual(["working", "active"]);
+    expect(cards[0]).not.toHaveClass("you");
+    expect(cards[0]).not.toHaveClass("idle");
   });
 });
 
 describe("project icons", () => {
-  it("shows the project's own icon in full colour once it loads, the glyph until then", async () => {
+  it("shows the project's own icon in full colour once it loads, a bare tile until then", async () => {
     const { ClientContext } = await import("../api/store");
     const { FakeClient } = await import("./fixtures");
     const { ProjectAvatar } = await import("../components/ProjectAvatar");
@@ -55,7 +116,8 @@ describe("project icons", () => {
         <ProjectAvatar glyph="radar" project={project.summary} />
       </ClientContext.Provider>,
     );
-    expect(container.querySelector("svg")).not.toBeNull();
+    expect(container.querySelector("svg")).toBeNull();
+    expect(container.querySelector(".av")).toBeEmptyDOMElement();
     const { waitFor } = await import("@testing-library/react");
     await waitFor(() => expect(container.querySelector("img.av-img")).not.toBeNull());
     const img = container.querySelector("img.av-img");
@@ -92,13 +154,11 @@ describe("reports", () => {
       </ClientContext.Provider>,
     );
     expect(screen.getByText("Wake options compared")).toBeInTheDocument();
-    // Collapsed: one line with the summary's first line only.
     expect(screen.getByText(/Hooks wake fastest\./)).toBeInTheDocument();
     expect(screen.queryByText(/Details inside/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Open report" }));
     const call = client.calls.find((entry) => entry.command === "open_report");
     expect(call?.request).toEqual({ project: "alpha", blob });
-    // One report has nothing to expand into: "Read" shows the full document.
     expect(screen.queryByRole("button", { name: /Show/ })).toBeNull();
   });
 
@@ -162,7 +222,6 @@ describe("reports", () => {
         />
       </ClientContext.Provider>,
     );
-    // Collapsed: the newest one's kind leads its line.
     expect(document.querySelector(".rline .rkind")?.textContent).toBe("Finding · Code");
     await user.click(screen.getByRole("button", { name: "Show all 3" }));
     const labels = [...document.querySelectorAll(".rcard .rkind")].map((node) => node.textContent);

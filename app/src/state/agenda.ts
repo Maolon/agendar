@@ -1,18 +1,10 @@
-/**
- * Agenda edit helpers (`update_project` / `update_feature`). The UI sends only the fields the human changed, with the
- * expected revision of exactly those fields, and never invents a revision for
- * a field the projection has not seen yet.
- */
-
 import { tx } from "../i18n";
 import type { Sha256, UtcTime } from "../api/types";
 
-/** Same limits as the core (`model/validate.rs` max_len). */
 export const GOAL_MAX = 220;
 export const FEATURE_TITLE_MAX = 110;
 export const PRIORITY_MAX = 3;
 
-/** Revision guards for exactly the patched fields. */
 export function expectedFields(
   revisions: Record<string, Sha256>,
   fields: string[],
@@ -64,16 +56,6 @@ export function validatePriority(text: string): string | null {
   return null;
 }
 
-/** Empty text means "clear the deadline"; anything else must be a readable time. */
-export function parseDeadline(text: string): DeadlinePatch | string {
-  const value = text.trim();
-  if (!value) return { op: "clear" };
-  const parsed = Date.parse(value);
-  if (Number.isNaN(parsed)) return tx("ag.iso");
-  return { op: "set", value: new Date(parsed).toISOString() };
-}
-
-/** `datetime-local` input value for an existing deadline, in local time. */
 export function deadlineInputValue(deadline: UtcTime | undefined): string {
   if (!deadline) return "";
   const parsed = Date.parse(deadline);
@@ -85,7 +67,6 @@ export function deadlineInputValue(deadline: UtcTime | undefined): string {
   )}:${pad(date.getMinutes())}`;
 }
 
-/** Convert a `datetime-local` value to a UTC instant; local display only. */
 export function fromDeadlineInput(value: string): string | null {
   if (!value.trim()) return null;
   const parsed = Date.parse(value);
@@ -93,10 +74,6 @@ export function fromDeadlineInput(value: string): string | null {
   return new Date(parsed).toISOString();
 }
 
-/**
- * Build the `update_feature` patch. `deadline` is the tagged DeadlineUpdate;
- * the caller decides set/clear from the human's input.
- */
 export function featurePatch(edit: FeatureEdit): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
   if (edit.title !== undefined) patch.title = edit.title.trim();
@@ -105,12 +82,6 @@ export function featurePatch(edit: FeatureEdit): Record<string, unknown> {
   return patch;
 }
 
-/**
- * The owner's Keep on an `untouched` step: the step's own priority, patched by
- * the operator through `update_feature`. Nothing changes but who wrote the
- * field, which is what clears `untouched` for good. Pass
- * `featureFields(keepEdit(f))` as the guard.
- */
 export function keepEdit(feature: { priority: number }): FeatureEdit {
   return { priority: feature.priority };
 }
@@ -137,7 +108,6 @@ export function projectFields(edit: ProjectEdit): string[] {
   ];
 }
 
-/** Human-readable deadline for the plan list; unreadable values stay visible. */
 export function formatDeadline(deadline: UtcTime | undefined): string {
   if (!deadline) return "";
   const parsed = Date.parse(deadline);

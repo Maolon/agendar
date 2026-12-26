@@ -1,8 +1,3 @@
-//! The demos of one delivery as the desktop shows them: a screenshot by its
-//! file, a transcript by its first lines, a diff by the hunks the agent
-//! picked. Text is read from the verified demo file and bounded; a file that
-//! is not on this device yet says so and still names itself, so a mobile client
-//! can ask the sync app for it.
 #![forbid(unsafe_code)]
 
 use agendar_core::ErrorCode;
@@ -14,11 +9,8 @@ use super::{
     Attachment, Demo, DemoText, DiffDemo, DiffFile, DiffHunk, DiffLine, DiffLineKind, Transcript,
 };
 
-/// The largest demo text file a call reads into its rows.
 pub const TEXT_MAX_BYTES: u64 = 1_048_576;
-/// The most lines of one transcript, and of one diff hunk, a call carries.
 pub const TEXT_MAX_LINES: usize = 400;
-/// The most characters of one line a call carries.
 pub const LINE_MAX_CHARS: usize = 2_000;
 
 pub(super) fn demo(vault: &Vault, project: &ProjectSlug, demo: &CoreDemo) -> Demo {
@@ -63,7 +55,7 @@ pub(super) fn demo(vault: &Vault, project: &ProjectSlug, demo: &CoreDemo) -> Dem
     }
 }
 
-fn attachment(project: &ProjectSlug, blob: &BlobRef) -> Attachment {
+pub(super) fn attachment(project: &ProjectSlug, blob: &BlobRef) -> Attachment {
     Attachment {
         path: blob_relative_path(project, &blob.host, &blob.sha256, blob.ext),
         sha256: blob.sha256.as_str().to_owned(),
@@ -72,10 +64,17 @@ fn attachment(project: &ProjectSlug, blob: &BlobRef) -> Attachment {
     }
 }
 
-/// The text of a demo file, read only when the whole file is here and its
-/// bytes are the ones the delivery names (`read_blob` checks both).
-fn text_of(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> (DemoText, String) {
-    if blob.bytes > TEXT_MAX_BYTES {
+pub(super) fn text_of(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> (DemoText, String) {
+    text_of_bounded(vault, project, blob, TEXT_MAX_BYTES)
+}
+
+pub(super) fn text_of_bounded(
+    vault: &Vault,
+    project: &ProjectSlug,
+    blob: &BlobRef,
+    max_bytes: u64,
+) -> (DemoText, String) {
+    if blob.bytes > max_bytes {
         return (DemoText::TooLarge, String::new());
     }
     match read_blob(vault, project, blob) {
@@ -83,14 +82,11 @@ fn text_of(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> (DemoText, S
             Ok(text) => (DemoText::Loaded, text),
             Err(_) => (DemoText::Unreadable, String::new()),
         },
-        // Missing, or still downloading: pending media, never an error.
         Err(error) if error.code() == ErrorCode::NotFound => (DemoText::NotOnDevice, String::new()),
         Err(_) => (DemoText::Unreadable, String::new()),
     }
 }
 
-/// Lines as the desktop numbers them (1-based): a final newline starts no
-/// line, and a carriage return before the newline is dropped.
 fn lines_of(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -117,7 +113,6 @@ fn diff(vault: &Vault, project: &ProjectSlug, body: &CoreDiff) -> DiffDemo {
         hunks_total: body.hunks_total,
         added_total: body.added_total,
         removed_total: body.removed_total,
-        // Hunk `i` of the excerpt belongs to `shown[i]`, as in the desktop.
         hunks: body
             .shown
             .iter()
@@ -146,9 +141,6 @@ fn diff(vault: &Vault, project: &ProjectSlug, body: &CoreDiff) -> DiffDemo {
     }
 }
 
-/// Every hunk of a diff excerpt in order, with old and new line numbers from
-/// its `@@` header (`parseHunks` in `app/src/state/diff.ts`; the numbers are
-/// the ones a send-back comment anchors to). File header lines are dropped.
 fn parse_hunks(text: &str) -> Vec<(String, Vec<DiffLine>)> {
     let mut hunks: Vec<(String, Vec<DiffLine>)> = Vec::new();
     let mut open = false;
@@ -204,7 +196,6 @@ fn parse_hunks(text: &str) -> Vec<(String, Vec<DiffLine>)> {
     hunks
 }
 
-/// `@@ -a,b +c,d @@` gives `(a, c)`; `(0, 0)` when the header does not parse.
 fn hunk_start(header: &str) -> (u32, u32) {
     let mut parts = header.split(' ').skip(1);
     let number = |part: Option<&str>, sign: char| -> Option<u32> {
@@ -245,7 +236,6 @@ mod tests {
                 ),
             ]
         );
-        // File headers between hunks are dropped; a CR before the LF too.
         assert_eq!(hunks[1].0, "@@ -40,2 +41,2 @@");
         assert_eq!(hunks[1].1[1].text, "more");
         assert_eq!(hunks[1].1[1].new_line, Some(42));

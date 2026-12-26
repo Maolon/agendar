@@ -1,12 +1,3 @@
-//! Human-approved, bounded local check execution.
-//!
-//! A check profile is approved by the human for this host only. Approval binds
-//! the exact argv, working directory and timeout to a digest; running re-hashes
-//! the stored profile, so changing any part of it requires a new approval. The
-//! command is executed directly (no shell), with a minimal environment, a fixed
-//! cwd inside a linked repository, a bounded timeout and bounded output files
-//! outside the Vault.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -26,19 +17,10 @@ use crate::runtime::local_state::Config;
 use crate::runtime::sessions::{RuntimeState, update_runtime};
 use crate::vault::{Clock, SystemClock, Vault};
 
-/// Largest output retained from one check (stdout+stderr combined).
 pub const MAX_CHECK_OUTPUT_BYTES: usize = 262_144;
-/// Default profile timeout in seconds.
 pub const DEFAULT_CHECK_TIMEOUT_S: u32 = 30;
-/// Largest accepted profile timeout in seconds.
 pub const MAX_CHECK_TIMEOUT_S: u32 = 120;
 
-/// One proposed check profile as the delivery or the UI supplies it.
-///
-/// The UI contract carries an opaque object; accept both the compact
-/// `{argv,cwd,timeout_s}` shape and the native-boundary
-/// `{executable,args,repo_root,timeout_s}` shape. Unknown extra fields are
-/// ignored rather than trusted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,7 +43,6 @@ pub struct CheckProfile {
     pub criterion: Option<CriterionId>,
 }
 
-/// A profile after the two accepted input shapes have been collapsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedProfile {
@@ -150,19 +131,15 @@ impl CheckProfile {
     }
 }
 
-/// Stored approval: the exact normalized profile plus its binding digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckApproval {
-    /// The binding digest, also used as the public `approval_id`.
     pub id: Sha256,
     pub profile: NormalizedProfile,
-    /// Digest of `["check-profile", argv, cwd, timeout_s]`.
     pub revision: Sha256,
     pub approved_at: UtcTime,
 }
 
-/// Result of one approved check execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRun {
     pub result: CheckResult,
@@ -173,8 +150,6 @@ pub struct CheckRun {
     pub truncated: bool,
 }
 
-/// Digest binding one normalized profile. This function is public so tests and
-/// the UI can reproduce the exact rule.
 pub fn profile_digest(profile: &NormalizedProfile) -> Sha256 {
     let value = json!([
         "check-profile",
@@ -185,15 +160,12 @@ pub fn profile_digest(profile: &NormalizedProfile) -> Sha256 {
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// Revision of "this profile is not approved yet", used by `approve_check`.
 pub fn absent_revision(profile: &NormalizedProfile) -> Sha256 {
     let digest = profile_digest(profile);
     let value = json!(["check-approval", "absent", digest]);
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// Validate that `cwd` is a real directory inside one of this host's linked
-/// repositories, optionally for one project.
 pub fn validate_cwd(cwd: &str, config: &Config, project: Option<&str>) -> Result<PathBuf> {
     let path = PathBuf::from(cwd);
     let metadata = fs::metadata(&path).map_err(|error| {
@@ -241,8 +213,6 @@ pub fn validate_cwd(cwd: &str, config: &Config, project: Option<&str>) -> Result
     Ok(canonical)
 }
 
-/// Validate, normalize and persist one human approval. Repeating the same
-/// profile returns the same id and writes nothing new.
 pub fn approve(
     local: &LocalPaths,
     vault: &Vault,
@@ -285,7 +255,6 @@ pub fn approve(
     .map(|(approval, _)| approval)
 }
 
-/// Load one stored approval and verify its binding digest still matches.
 pub fn load(local: &LocalPaths, vault: &Vault, approval_id: &str) -> Result<Option<CheckApproval>> {
     let runtime = RuntimeState::load(local, vault)?;
     let Some(value) = runtime.approvals.get(&approval_key(approval_id)) else {
@@ -311,8 +280,6 @@ fn approval_key(id: &str) -> String {
     format!("check:{id}")
 }
 
-/// Execute one already-approved profile. Never uses a shell; `argv` is passed
-/// verbatim to the operating system.
 pub fn run(local: &LocalPaths, vault: &Vault, approval: &CheckApproval) -> Result<CheckRun> {
     let layout = local.ensure_layout(vault.root(), vault.id())?;
     let staging = layout.tmp.join(format!("check-{}", ulid::Ulid::generate()));
@@ -369,8 +336,6 @@ pub fn run(local: &LocalPaths, vault: &Vault, approval: &CheckApproval) -> Resul
     };
     let finished_at = SystemClock.now();
     let (output, truncated) = read_bounded(&stdout_path, &stderr_path, MAX_CHECK_OUTPUT_BYTES)?;
-    // The staging files are local garbage once their bounded bytes are in
-    // memory; cleanup failure never turns a completed check into an error.
     let _ = fs::remove_dir_all(&staging);
     let result = if !timed_out && status.success() {
         CheckResult::Passed
@@ -387,8 +352,6 @@ pub fn run(local: &LocalPaths, vault: &Vault, approval: &CheckApproval) -> Resul
     })
 }
 
-/// Keep only platform runtime essentials: no tokens, API keys, harness
-/// configuration or inherited user paths.
 fn minimal_environment(staging: &Path) -> BTreeMap<String, String> {
     let mut environment = BTreeMap::new();
     let path = if cfg!(windows) {
@@ -450,8 +413,6 @@ fn read_into(path: &Path, output: &mut Vec<u8>, cap: usize) -> Result<bool> {
     Ok(false)
 }
 
-/// Persist a delivery's proposed check as local, non-authoritative metadata.
-/// Approval is still a separate explicit human action.
 pub fn store_proposal(
     local: &LocalPaths,
     vault: &Vault,
@@ -474,8 +435,6 @@ pub fn store_proposal(
     .map(|_| ())
 }
 
-/// Project every stored proposal for this host as `<delivery id> -> rows`.
-/// This is local metadata, never Vault truth.
 pub fn proposals(local: &LocalPaths, vault: &Vault) -> Result<BTreeMap<String, Vec<Value>>> {
     let runtime = RuntimeState::load(local, vault)?;
     let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -521,9 +480,4 @@ pub fn proposals(local: &LocalPaths, vault: &Vault) -> Result<BTreeMap<String, V
         });
     }
     Ok(rows)
-}
-
-/// Best-effort JSON view of an approval (used by diagnostics/tests).
-pub fn approval_json(approval: &CheckApproval) -> Value {
-    serde_json::to_value(approval).unwrap_or(Value::Null)
 }

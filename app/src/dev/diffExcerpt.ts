@@ -1,9 +1,3 @@
-/**
- * A real core-diff excerpt for the dev fixtures: two hunks of commit 233cf80
- * in this repository, cut the way `agendar deliver` cuts them. Development
- * only; `vite build` strips it.
- */
-
 export const RECEIPT_FREE_EXCERPT = "diff --git a/crates/agendar-core/src/model/validate.rs b/crates/agendar-core/src/model/validate.rs\n" +
 "index 96fdba3..ce8a1ad 100644\n" +
 "--- a/crates/agendar-core/src/model/validate.rs\n" +

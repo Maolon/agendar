@@ -6,7 +6,6 @@ import { build } from "vite";
 import { describe, expect, it } from "vitest";
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-// Build directories live under the repository target/ tree (AGENTS.md).
 const TARGET_ROOT = path.resolve(APP_ROOT, "../target");
 
 async function collectJs(directory: string): Promise<{ name: string; text: string }[]> {
@@ -31,8 +30,6 @@ describe("production build", () => {
       const outDir = await mkdtemp(path.join(TARGET_ROOT, "agendar-fixture-build-"));
       const previousNodeEnv = process.env.NODE_ENV;
       try {
-        // `vite build` runs with NODE_ENV=production; vitest sets it to "test",
-        // which would make import.meta.env.DEV true inside the child build.
         process.env.NODE_ENV = "production";
         await build({
           root: APP_ROOT,
@@ -50,25 +47,38 @@ describe("production build", () => {
         for (const sentinel of [
           "help-site",
           "fixture-token-",
+          "mount_dev_plugin_fixture",
+          "fixture-checker-v1",
+          "fixture-checker-v2",
+          "fixture.checker",
+          "fixture.standalone",
+          "standalone-ac",
+          "#e6b93d",
+          "fixture.loopback",
+          "fixture.hostile",
+          "fixture.gl-atlas",
+          "dev-plugin-probe",
+          "createDevProbeBridge",
+          "runner.test.mjs",
+          "gate.test.mjs",
+          "boot.test.mjs",
+          "agendar-plugin-gate-result",
+          "A5 opaque report fixture",
           "h-01h0000000000000000000000",
           "How should answers reach idle agents?",
-          // Delivery fixtures: the review view and its check profile.
           "search-v2",
           "Alias search results in the terminal",
           "respect-daily-limit",
           "alias table hit",
-          // Twelve-project fixtures: project names and brief wording.
           "screen-clips",
           "relay-box",
           "toolbelt",
           "Encode the model",
           "9 features are built on unconfirmed choices",
           "Interview notes pipeline",
-          // Showcase data for the README screenshots.
           "How should two devices settle an edit conflict?",
           "A calm reading app for long articles",
           "Shipping quotes for small online shops",
-          // Assumption fixture: only the dev transport may hold it.
           "Keep WebM as the capture format?",
           "The recorder has to pick a container",
         ]) {

@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Contract v1 `snooze`, with two hosts on one Vault in a temporary
-//! directory: the "Mac" (a core `Service`) and a mobile client (a `Session`). A
-//! snooze on either hides the need on both; a refusal is typed and writes
-//! nothing.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -69,7 +64,6 @@ fn need(ask: &str) -> String {
 }
 
 impl World {
-    /// One project with two steps, each holding an open question.
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = dir.path().join("vault");
@@ -80,7 +74,7 @@ impl World {
         )
         .expect("open");
         let world = Self {
-            mobile_host: mobile.health().expect("health").host,
+            mobile_host: mobile.refresh(2_000).expect("refresh").this_host,
             mobile,
             dir,
             mac,
@@ -133,7 +127,6 @@ impl World {
         self.dir.path().join("vault")
     }
 
-    /// Append one raw line as a writer of the agent host, a minute old.
     fn line(&self, id: &str, writer: &str, kind: &str, refs: Value, body: Value) {
         let seq = {
             let mut seqs = self.seqs.borrow_mut();
@@ -156,7 +149,6 @@ impl World {
         std::fs::write(&file, text).expect("write line");
     }
 
-    /// Every line the mobile client wrote, oldest first.
     fn mobile_lines(&self) -> Vec<Value> {
         let file = self
             .vault()
@@ -171,13 +163,11 @@ impl World {
             .collect()
     }
 
-    /// The mobile client's Now screen after it has read the Vault.
     fn board(&self) -> NowBoard {
         self.mobile.refresh(5_000).expect("refresh");
         self.mobile.now(None).expect("now")
     }
 
-    /// When the Mac shows the need as snoozed until, if it does.
     fn mac_sees(&self, need_id: &str) -> Option<UtcTime> {
         let fresh = self.mac.refresh(SystemClock.now(), false).expect("refresh");
         fresh.state.projects[&ProjectSlug::parse(PROJECT).expect("slug")]
@@ -200,8 +190,6 @@ impl World {
 }
 
 impl World {
-    /// One more step with an open question whose default goes ahead
-    /// `after_s` after it was asked. `number` names the step and its ids.
     fn ask_with_default(&self, number: u32, after_s: i64) -> String {
         let node = format!("d{number}");
         let writer = format!("s-{}", session(number));
@@ -286,7 +274,6 @@ fn a_snooze_on_the_mobile_client_hides_the_need_on_the_mac_and_the_mac_can_end_i
         .snooze(need(ASK), until.canonical())
         .expect("the mobile client snoozes");
 
-    // The mobile client: the need left `needs` and is listed under `snoozed`.
     let board = world.board();
     assert_eq!(ids(&board.needs), [need(OTHER_ASK)]);
     assert_eq!(ids(&board.snoozed), [need(ASK)]);
@@ -295,7 +282,6 @@ fn a_snooze_on_the_mobile_client_hides_the_need_on_the_mac_and_the_mac_can_end_i
         Some(until.canonical().as_str())
     );
     assert_eq!(board.needs[0].snoozed_until, None);
-    // The project page still lists it, marked.
     let page = world.mobile.project(PROJECT.to_owned()).expect("page");
     let marked: Vec<&str> = page
         .needs
@@ -306,7 +292,6 @@ fn a_snooze_on_the_mobile_client_hides_the_need_on_the_mac_and_the_mac_can_end_i
     assert_eq!(marked, [need(ASK)]);
     assert_eq!(page.needs.len(), 2);
 
-    // The mobile client wrote one owner event, and the Mac reads it.
     let lines = world.mobile_lines();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["id"], json!(event));
@@ -327,15 +312,12 @@ fn a_snooze_on_the_mobile_client_hides_the_need_on_the_mac_and_the_mac_can_end_i
     assert_eq!(world.mac_sees(&need(ASK)), Some(until));
     assert_eq!(world.mac_sees(&need(OTHER_ASK)), None);
 
-    // The Mac ends it with a time that has passed: back on the mobile client,
-    // in the order it had.
     world.mac_snoozes(&need(ASK), in_seconds(-1));
     let board = world.board();
     assert!(board.snoozed.is_empty());
     let back: Vec<String> = board.needs.iter().map(|row| row.id.clone()).collect();
     assert_eq!(back, order);
 
-    // The Mac snoozes the other one; the mobile client ends that with a past time.
     let mac_until = in_seconds(2 * HOUR);
     world.mac_snoozes(&need(OTHER_ASK), mac_until);
     let board = world.board();
@@ -363,7 +345,6 @@ fn a_repeat_writes_nothing_and_the_latest_snooze_holds() {
     assert_eq!(again, first);
     assert_eq!(world.mobile_lines().len(), 1);
 
-    // Both devices snooze the same need; the later one is what both show.
     let mac_until = in_seconds(3 * HOUR);
     world.mac_snoozes(&need(ASK), mac_until);
     let board = world.board();
@@ -382,8 +363,6 @@ fn a_changed_need_is_shown_again() {
         .snooze(need(ASK), in_seconds(DAY).canonical())
         .expect("snooze");
     assert_eq!(ids(&world.board().snoozed), [need(ASK)]);
-    // The owner changes the decision policy at the Mac: the card's revision
-    // moves, so the snooze of the old card no longer hides it.
     let policy = serde_json::from_value(json!({
         "preset": "strict",
         "cells": {"easy_local": "ask", "easy_wide": "ask", "costly_local": "ask",
@@ -417,7 +396,6 @@ fn every_refusal_is_typed_and_writes_nothing() {
     let world = World::new();
     let hour = || in_seconds(HOUR).canonical();
 
-    // Not a time, and more than seven days ahead.
     for not_a_time in [
         "tomorrow",
         "",
@@ -435,14 +413,12 @@ fn every_refusal_is_typed_and_writes_nothing() {
             .snooze(need(ASK), in_seconds(7 * DAY + 60).canonical()),
         "snooze_too_long",
     );
-    // A need that is not waiting, to snooze or to end.
     for until in [hour(), in_seconds(-60).canonical()] {
         refused(
             world.mobile.snooze("decide:not-waiting".to_owned(), until),
             RefusalCode::StaleRevision,
         );
     }
-    // The question was withdrawn: its need is gone.
     world.line(
         "00000000000000000000000041",
         &format!("s-{}", session(101)),
@@ -455,7 +431,6 @@ fn every_refusal_is_typed_and_writes_nothing() {
         RefusalCode::StaleRevision,
     );
 
-    // not_synced: a file of the project is still to download.
     let file = world
         .vault()
         .join("projects")
@@ -470,8 +445,6 @@ fn every_refusal_is_typed_and_writes_nothing() {
     );
     std::fs::rename(&hidden, &file).expect("download");
 
-    // refresh_timeout: another reader of the mobile client's index holds the ingest
-    // lock and the Vault has a line the mobile client has not read.
     let mobile = Service::open(&world.vault(), &world.dir.path().join("mobile")).expect("open");
     let lock = mobile
         .local()
@@ -523,7 +496,6 @@ fn a_need_with_a_default_returns_fifteen_minutes_before_it() {
         UtcTime::parse(waiting.default_at.as_deref().expect("a default time")).expect("default_at");
     let back = default_at.add_seconds(-15 * 60);
 
-    // Tomorrow is past the default: the mobile client writes the cut time and reads it.
     world
         .mobile
         .snooze(with_default.clone(), in_seconds(DAY).canonical())
@@ -552,7 +524,6 @@ fn a_need_with_a_default_returns_fifteen_minutes_before_it() {
         Some(back.canonical().as_str())
     );
 
-    // A line an older build wrote with the owner's own time is cut on read.
     world.line(
         "00000000000000000000000060",
         "operator",
@@ -566,7 +537,6 @@ fn a_need_with_a_default_returns_fifteen_minutes_before_it() {
         row(&board, &with_default).snoozed_until.as_deref(),
         Some(back.canonical().as_str())
     );
-    // A need with no default is hidden as long as asked.
     let week = in_seconds(6 * DAY);
     world
         .mobile
@@ -590,7 +560,6 @@ fn a_default_under_fifteen_minutes_away_refuses_the_snooze() {
         "snooze_default_near",
     );
     assert!(world.mobile_lines().is_empty(), "a refusal writes nothing");
-    // The seven-day limit still answers for such a need.
     invalid(
         world
             .mobile

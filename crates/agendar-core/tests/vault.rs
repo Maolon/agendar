@@ -1,9 +1,3 @@
-//! Vault tests: containment, locked appends with crash recovery,
-//! complete-line reads, local data-root layout and verified blob publication.
-//!
-//! Multi-process cases spawn this same test binary in worker mode (see
-//! `worker_process`) so two real OS processes contend on the same locks.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -128,6 +122,7 @@ fn pulse_draft(message: &str) -> EventDraft {
             message: message.to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     }
 }
@@ -160,6 +155,7 @@ fn big_feature_draft(index: u64) -> EventDraft {
             priority: None,
             paused: None,
             handoff: None,
+            ..Default::default()
         }),
     }
 }
@@ -190,8 +186,6 @@ fn scratch() -> Scratch {
     }
 }
 
-/// Set a file or directory mode for a permission-fault fixture. Every use is
-/// paired with a restore so the temporary directory can always be removed.
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
@@ -295,9 +289,6 @@ fn write_pending_state(
     let value = serde_json::to_value(event).expect("serialize event");
     let mut line = canonical_json(&value).into_bytes();
     line.push(b'\n');
-    // Create the local layout and segment parent through a normal append of a
-    // different writer, then write the journal and pending bytes directly, as
-    // a crash between journal fsync and append would leave them.
     scratch
         .local
         .ensure_layout(&scratch.root, scratch.vault.id())
@@ -340,10 +331,6 @@ fn write_pending_state(
 fn workspace_manifest(scratch: &Scratch) -> serde_json::Value {
     serde_json::from_slice(&read_all(&scratch.root.join("vault.json"))).expect("manifest")
 }
-
-// ---------------------------------------------------------------------------
-// Vault manifest and project paths
-// ---------------------------------------------------------------------------
 
 #[test]
 fn init_creates_a_create_once_manifest_and_projects_directory() {
@@ -439,10 +426,6 @@ fn project_directory_is_contained_and_not_created_by_the_lookup() {
     assert!(!directory.exists());
 }
 
-// ---------------------------------------------------------------------------
-// Local path separation
-// ---------------------------------------------------------------------------
-
 fn separation(scratch_root: &Path, data: &Path) -> agendar_core::Result<LocalPaths> {
     let local = LocalPaths::new(data)?;
     local.validate_against_vault_root(scratch_root)?;
@@ -504,9 +487,6 @@ fn a_local_layout_creates_every_missing_component() {
 fn an_interrupted_project_directory_creation_is_retried_until_its_parent_sync_succeeds() {
     let scratch = scratch();
     let projects = scratch.root.join("projects");
-    // The Vault root and `projects` are already published by `Vault::init`;
-    // withholding read access here makes `sync_dir(projects)` fail while a new
-    // child entry can still be created inside it.
     set_mode(&projects, 0o333);
 
     let first = append_event(
@@ -526,8 +506,6 @@ fn an_interrupted_project_directory_creation_is_retried_until_its_parent_sync_su
         "the project directory exists but its parent entry was never synced"
     );
 
-    // A retry must refresh the already-visible component instead of assuming
-    // its entry is durable, so it fails again while `projects` cannot be synced.
     let retry = append_event(
         &scratch.vault,
         &scratch.local,
@@ -668,10 +646,6 @@ fn a_vaults_symlink_alias_into_the_vault_is_rejected_before_writing() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Writer appends
-// ---------------------------------------------------------------------------
-
 #[test]
 fn append_writes_one_canonical_line_and_advances_the_sequence() {
     let scratch = scratch();
@@ -740,6 +714,7 @@ fn append_rejects_an_invalid_draft_before_writing_anything() {
             message: "wrong session".to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     };
     let error = append_event(
@@ -761,7 +736,6 @@ fn append_rejects_an_invalid_draft_before_writing_anything() {
 fn append_rejects_a_role_violation_before_writing() {
     let scratch = scratch();
     let mut ids = UlidIdSource;
-    // rule.set is human-only; the agent writer must be rejected.
     let error = append_event(
         &scratch.vault,
         &scratch.local,
@@ -809,7 +783,6 @@ fn session_end_seal_refuses_later_appends_and_is_idempotent() {
     assert_eq!(error.detail(), Some("writer_sealed"));
     assert_eq!(read_all(&segment_path(&scratch, &agent(), 1)), bytes_before);
 
-    // Another writer is unaffected.
     append(&scratch, operator(), rule_draft("Still writable"));
 }
 
@@ -826,7 +799,6 @@ fn only_agent_sessions_may_be_sealed_at_session_end() {
     .expect_err("operator session seal");
     assert_eq!(error.code(), ErrorCode::Validation);
     assert_eq!(error.detail(), Some("seal_reason"));
-    // The human stream is still writable.
     let next = append(&scratch, operator(), rule_draft("still writable"));
     assert_eq!(next.event.seq, 2);
 }
@@ -873,7 +845,6 @@ fn segment_threshold_opens_the_next_numeric_segment() {
     assert!(last_segment >= 2, "the stream must seal after 1 MiB");
     let first = segment_path(&scratch, &agent(), 1);
     assert!(fs::metadata(&first).expect("segment 1").len() as u64 <= SEGMENT_SEAL_THRESHOLD);
-    // The events in both segments parse and stay in numeric order.
     let events1 = parse_file(&scratch, &agent(), 1);
     let events2 = parse_file(&scratch, &agent(), 2);
     assert_eq!(events1.len() + events2.len(), appends as usize);
@@ -896,7 +867,6 @@ fn segment_seal_boundary_allows_an_exact_fit() {
 fn sequence_recovery_uses_the_maximum_across_numeric_segments() {
     let scratch = scratch();
     append(&scratch, operator(), rule_draft("one"));
-    // Move the first segment to segment 10 and craft a larger sequence there.
     let first = segment_path(&scratch, &operator(), 1);
     let tenth = segment_path(&scratch, &operator(), 10);
     fs::create_dir_all(tenth.parent().expect("parent")).expect("dirs");
@@ -921,8 +891,6 @@ fn sequence_recovery_uses_the_maximum_across_segments_that_both_exist() {
     let scratch = scratch();
     append(&scratch, operator(), rule_draft("one"));
     append(&scratch, operator(), rule_draft("two"));
-    // A later numeric segment arrives beside segment 1 (for example from sync)
-    // and holds a competing higher sequence maximum.
     let tenth = segment_path(&scratch, &operator(), 10);
     fs::create_dir_all(tenth.parent().expect("parent")).expect("dirs");
     let later = operator_event("00000000000000000000000060", 100, "Later segment");
@@ -946,8 +914,6 @@ fn recover_completes_a_full_pending_line_and_returns_the_original_event() {
     let scratch = scratch();
     let event = operator_event("00000000000000000000000042", 7, "Recovered rule");
     let line = write_pending_state(&scratch, &operator(), &event, 1, None);
-    // A crash after `write_all` but before the journal update leaves the whole
-    // line in the segment while the pending record is still durable.
     fs::write(segment_path(&scratch, &operator(), 1), &line).expect("full pending line");
 
     let mut ids = UlidIdSource;
@@ -1017,7 +983,6 @@ fn a_pending_line_followed_by_extra_bytes_freezes_the_writer() {
     assert_pending_retained(&scratch, &operator());
     assert!(pending_payload_path(&scratch, &operator()).exists());
 
-    // A retried append cannot admit a new draft after the freeze.
     let error = append_event(
         &scratch.vault,
         &scratch.local,
@@ -1076,8 +1041,6 @@ fn a_full_pending_line_that_cannot_be_flushed_keeps_its_recovery_material() {
     permissions.set_mode(0o644);
     fs::set_permissions(&segment, permissions).expect("restore");
 
-    // Recovery flushes a verified suffix before retiring its journal; a segment
-    // that cannot be flushed keeps the journal and payload for a later retry.
     let error = result.expect_err("the verified suffix cannot be flushed");
     assert_eq!(error.code(), ErrorCode::Io);
     assert_pending_retained(&scratch, &operator());
@@ -1099,10 +1062,6 @@ fn a_pending_partial_suffix_that_cannot_sync_its_directory_keeps_its_recovery_ma
     let line = write_pending_state(&scratch, &operator(), &event, 1, Some(40));
     let segment = segment_path(&scratch, &operator(), 1);
     let host_dir = segment.parent().expect("host directory").to_path_buf();
-    // A segment created by the dead process may be readable while its directory
-    // entry was never published, so recovery must sync that entry even when it
-    // only appends to an existing segment. Withholding access to the host
-    // directory makes exactly that sync fail.
     set_mode(&host_dir, 0o333);
 
     let result = recover_writer(&scratch.vault, &scratch.local, &key(operator()));
@@ -1147,6 +1106,7 @@ fn recover_appends_a_partial_prefix_without_truncating_it() {
             message: "Suffix recovery".to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     };
     let line = write_pending_state(&scratch, &agent(), &event, 1, Some(40));
@@ -1179,6 +1139,7 @@ fn recover_crash_before_append_writes_the_journalled_line() {
             message: "Never appended".to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     };
     let line = write_pending_state(&scratch, &agent2(), &event, 1, None);
@@ -1208,7 +1169,6 @@ fn a_conflicting_suffix_freezes_the_writer() {
         }),
     };
     let line = write_pending_state(&scratch, &operator(), &event, 1, Some(20));
-    // Replace the plausible prefix with different bytes of the same length.
     let mut conflicting = line[..20].to_vec();
     conflicting[0] = b'[';
     fs::write(segment_path(&scratch, &operator(), 1), &conflicting).expect("conflict");
@@ -1228,7 +1188,6 @@ fn a_conflicting_suffix_freezes_the_writer() {
     );
     assert!(journal_path(&scratch, &operator()).exists());
 
-    // The writer stays frozen.
     let error = append_event(
         &scratch.vault,
         &scratch.local,
@@ -1338,9 +1297,6 @@ fn a_read_only_vault_fails_the_append_without_losing_journal_state() {
 
     let error = result.expect_err("read-only host directory");
     assert_eq!(error.code(), ErrorCode::Io);
-    // The pending journal remains for crash recovery rather than pretending
-    // success, and the intended event becomes durable once writing is possible
-    // again.
     let journal: serde_json::Value =
         serde_json::from_slice(&read_all(&journal_path(&scratch, &operator()))).expect("journal");
     assert!(!journal["pending"].is_null());
@@ -1356,10 +1312,6 @@ fn a_read_only_vault_fails_the_append_without_losing_journal_state() {
     assert_eq!(third.event.seq, 3);
     assert_eq!(parse_file(&scratch, &operator(), 1).len(), 3);
 }
-
-// ---------------------------------------------------------------------------
-// Complete-line reader
-// ---------------------------------------------------------------------------
 
 #[test]
 fn reader_returns_complete_lines_and_offsets() {
@@ -1403,7 +1355,6 @@ fn reader_does_not_reject_a_split_utf8_character_before_the_newline() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("stream.jsonl");
     let text = "é\n".as_bytes();
-    // Write only the first byte of the two-byte character.
     fs::write(&path, &text[..1]).expect("write");
     let batch = read_complete_lines(&path, 0, 1024).expect("partial UTF-8 is not an error");
     assert!(batch.lines.is_empty());
@@ -1461,7 +1412,6 @@ fn reader_honours_the_batch_budget() {
 fn reader_never_exceeds_the_batch_budget_for_ordinary_lines() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("stream.jsonl");
-    // 65 ordinary 65,536-byte lines (the exact per-line maximum).
     let mut contents = Vec::new();
     for _ in 0..65 {
         contents.extend(std::iter::repeat_n(b'a', 65_535));
@@ -1475,7 +1425,6 @@ fn reader_never_exceeds_the_batch_budget_for_ordinary_lines() {
     assert_eq!(batch.next_offset, batch.lines[63].end);
     assert!(!batch.trailing_partial);
 
-    // The next batch starts exactly at the unconsumed line.
     let next = read_complete_lines(&path, batch.next_offset, MAX_BATCH_BYTES).expect("read");
     assert_eq!(next.lines.len(), 1);
     assert_eq!(next.next_offset, 65 * 65_536);
@@ -1506,9 +1455,6 @@ fn reader_mixes_ordinary_and_oversized_lines_within_the_budget() {
     contents.push(b'\n');
     fs::write(&path, &contents).expect("write");
 
-    // The oversized line keeps its explicit bounded-drain exception: it is
-    // drained and returned even though it alone exceeds the budget, while the
-    // ordinary line after it is left for the next batch.
     let drained = read_complete_lines(&path, 0, 65_536).expect("read");
     assert_eq!(drained.lines.len(), 1);
     assert!(drained.lines[0].oversized);
@@ -1531,8 +1477,6 @@ fn reader_mixes_ordinary_and_oversized_lines_within_the_budget() {
 fn reader_bounds_consecutive_oversized_lines_by_the_batch_budget() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("stream.jsonl");
-    // 128 consecutive oversized lines: retaining one 64-KiB prefix per line
-    // would grow the batch with the file size (about 8 MiB here).
     const LINES: usize = 128;
     const LINE_SOURCE: usize = 70_001;
     let mut contents = Vec::new();
@@ -1558,7 +1502,6 @@ fn reader_bounds_consecutive_oversized_lines_by_the_batch_budget() {
     assert_eq!(batch.next_offset, 5 * LINE_SOURCE as u64);
     assert!(!batch.trailing_partial);
 
-    // Successive batches make forward progress over the same bounded window.
     let mut offset = 0_u64;
     let mut seen = 0_usize;
     let mut batches = 0_usize;
@@ -1596,9 +1539,6 @@ fn reader_keeps_an_exact_budget_batch_before_oversized_data() {
     contents.push(b'\n');
     fs::write(&path, &contents).expect("write");
 
-    // Two ordinary 100-byte lines fill a 200-byte budget exactly; the oversized
-    // line that follows waits for the next batch instead of being drained into
-    // a batch whose budget is already spent.
     let batch = read_complete_lines(&path, 0, 200).expect("read");
     assert_eq!(batch.lines.len(), 2);
     assert!(batch.lines.iter().all(|line| !line.oversized));
@@ -1644,10 +1584,6 @@ fn reader_returns_an_empty_batch_for_an_empty_file() {
     assert_eq!(batch.observed_size, 0);
     assert!(!batch.trailing_partial);
 }
-
-// ---------------------------------------------------------------------------
-// Local journal and host identity
-// ---------------------------------------------------------------------------
 
 #[test]
 fn host_identity_is_created_once_and_reused() {
@@ -1700,10 +1636,6 @@ fn concurrent_identity_creation_agrees_on_one_host() {
         .collect();
     assert!(hosts.windows(2).all(|pair| pair[0] == pair[1]));
 }
-
-// ---------------------------------------------------------------------------
-// Blobs
-// ---------------------------------------------------------------------------
 
 fn staged_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed | 1;
@@ -1863,8 +1795,6 @@ fn a_completed_publication_journal_cannot_delete_bytes_outside_its_staging_direc
     let segment = segment_path(&scratch, &operator(), 1);
     let before = read_all(&segment);
 
-    // A real file beside (not inside) the staging directory: `../outside.stage`
-    // from `tmp` resolves exactly here, so a traversal would delete it.
     let layout = scratch
         .local
         .ensure_layout(&scratch.root, scratch.vault.id())
@@ -1885,8 +1815,6 @@ fn a_completed_publication_journal_cannot_delete_bytes_outside_its_staging_direc
 
     let relative = writer_relative_path(&project(), &operator(), 1).expect("relative");
     for staged_name in [relative.as_str(), "../outside.stage", "nested/blob.stage"] {
-        // A damaged local journal must not authorize deleting event truth or an
-        // external file, even when it claims the publication is complete.
         let journal = craft_completed_publication_journal(&scratch, bytes, staged_name);
         let mut input = &bytes[..];
         let error = put_blob(
@@ -2007,8 +1935,6 @@ fn a_completed_publication_flushes_the_target_before_retiring_its_journal() {
     permissions.set_mode(0o644);
     fs::set_permissions(&target, permissions).expect("restore");
 
-    // A verified full-length target is flushed before its journal is retired; a
-    // target that cannot be flushed keeps the journal for a later retry.
     let error = result.expect_err("the verified target cannot be flushed");
     assert_eq!(error.code(), ErrorCode::Io);
     assert!(journal.exists());
@@ -2044,8 +1970,6 @@ fn a_completed_publication_that_cannot_sync_its_directory_keeps_its_journal() {
     fs::create_dir_all(&blobs).expect("blobs");
     fs::write(&target, bytes).expect("complete target");
     let journal = craft_completed_publication_journal(&scratch, bytes, "blob-unsynced.stage");
-    // The target bytes are readable but its directory entry is not durable; a
-    // directory that cannot be opened for syncing is a failure, not a pass.
     set_mode(&blobs, 0o333);
 
     let mut input = &bytes[..];
@@ -2102,8 +2026,6 @@ fn a_blob_stage_that_cannot_sync_its_directory_is_retried() {
         &digest,
         BlobExt::Txt,
     ));
-    // The staged file is written and synced, but its `tmp` entry is not: the
-    // journal may only reference a durable staging name, so the upload fails.
     set_mode(&layout.tmp, 0o333);
 
     let mut input = &bytes[..];
@@ -2191,8 +2113,6 @@ fn read_blob_reports_partial_media_as_retryable_pending_media() {
         &blob.sha256,
         BlobExt::Txt,
     ));
-    // A lock-free reader sees a remote partial hydration exactly like this; it
-    // may not claim nonretryable corruption.
     fs::write(&target, b"short").expect("truncate");
     let error = read_blob(&scratch.vault, &project(), &blob).expect_err("length");
     assert_eq!(error.code(), ErrorCode::NotFound);
@@ -2210,7 +2130,6 @@ fn read_blob_reports_partial_media_as_retryable_pending_media() {
     assert_eq!(error.detail(), Some("blob_pending_digest"));
     assert!(error.retryable());
 
-    // The completed bytes then read normally; nothing was marked corrupt.
     fs::write(&target, bytes).expect("complete bytes");
     assert_eq!(
         read_blob(&scratch.vault, &project(), &blob).expect("read"),
@@ -2325,8 +2244,6 @@ fn a_symlinked_writer_lock_is_rejected_before_it_creates_vault_state() {
         .ensure_layout(&scratch.root, scratch.vault.id())
         .expect("layout");
     let lock_path = writer_lock_path(&scratch.local, &scratch.vault, &key(operator()));
-    // The alias names an existing, otherwise valid host directory inside the
-    // Vault: following it would create a local lock file there.
     let alias = scratch.root.join("projects").join(PROJECT).join("host");
     fs::create_dir_all(&alias).expect("host dir");
     let alias_target = alias.join("local-state.lock");
@@ -2371,8 +2288,6 @@ fn a_symlinked_blob_lock_is_rejected_before_it_creates_vault_state() {
         &digest,
         BlobExt::Txt,
     );
-    // The alias names a file inside the Vault; following it would create a
-    // local lock file there.
     let mirror = scratch
         .root
         .join("projects")
@@ -2689,8 +2604,6 @@ fn a_missing_pending_payload_is_preserved_and_freezes_the_writer() {
     });
     fs::write(&journal, serde_json::to_vec(&record).expect("journal")).expect("journal");
 
-    // A committed reservation whose bytes are gone is not abandoned intent: it
-    // freezes the writer instead of admitting a replacement draft.
     let error = append_event(
         &scratch.vault,
         &scratch.local,
@@ -2819,10 +2732,6 @@ fn a_pending_record_with_a_partial_suffix_and_no_bytes_freezes_the_writer() {
     assert_eq!(read_all(&segment), b"partial bytes");
 }
 
-// ---------------------------------------------------------------------------
-// Multi-process cases
-// ---------------------------------------------------------------------------
-
 const WORKER_ENV: &str = "AGENDAR_VAULT_WORKER";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2838,7 +2747,6 @@ struct WorkerSpec {
     count: u64,
     #[serde(default)]
     session: String,
-    /// Blob extension for `blob` mode; empty means `txt`.
     #[serde(default)]
     ext: String,
 }
@@ -2912,9 +2820,6 @@ fn run_worker(spec: &WorkerSpec) -> agendar_core::Result<String> {
 
 fn worker_command(spec: &WorkerSpec) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
-    // a child binary gets a disposable HOME and data home,
-    // never the real user configuration, and never an inherited Agendar
-    // selection variable.
     let home = Path::new(&spec.data)
         .parent()
         .map(|parent| parent.join("worker-home"))
@@ -2943,10 +2848,6 @@ fn worker_command(spec: &WorkerSpec) -> std::process::Command {
     command
 }
 
-// The crash worker reads from the caller's file, not the staged file, so the
-// publication target never becomes partial during staging. A real partial
-// target is produced by interrupting a publication in the parent test, which
-// can inspect the durable journal and target between writes.
 #[test]
 fn two_process_identical_blob_uploads_produce_one_identical_target() {
     let scratch = scratch();
@@ -3129,7 +3030,6 @@ fn a_crashed_publication_at_a_prefix_is_completed_by_a_waiting_contender() {
     )
     .expect("journal");
 
-    // Simulate the crashed owner still holding the publication lock.
     let held = acquire_lock(&lock_path).expect("hold publication lock");
     let spec = WorkerSpec {
         mode: "blob".to_owned(),
@@ -3156,7 +3056,6 @@ fn a_crashed_publication_at_a_prefix_is_completed_by_a_waiting_contender() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Exactly one suffix was appended; the completed target is the full blob.
     assert_eq!(read_all(&target), bytes);
     assert!(!journal.exists());
     assert!(

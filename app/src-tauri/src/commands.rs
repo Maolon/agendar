@@ -1,9 +1,3 @@
-//! Tauri IPC wrappers.
-//!
-//! Every wrapper validates the native caller first (window label + bundled
-//! origin), then runs the blocking backend call off the GUI thread. No caller
-//! identity, role, writer or host is ever read from JSON.
-
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -14,13 +8,11 @@ use agendar_core::error::ErrorCode;
 use crate::error::{self, ApiResult, AppError};
 use crate::host::Host;
 
-/// Managed application state.
 #[derive(Clone)]
 pub struct HostHandle {
     pub host: Arc<Host>,
 }
 
-/// The frozen command matrix.
 pub const MAIN_ONLY: &[&str] = &[
     "get_project",
     "search",
@@ -29,9 +21,11 @@ pub const MAIN_ONLY: &[&str] = &[
     "update_project",
     "update_feature",
     "drop_steps",
+    "close_steps",
+    "reopen_steps",
+    "track_window",
     "set_policy",
     "set_rule",
-    "read_report",
     "approve_check",
     "run_check",
     "set_preferences",
@@ -43,15 +37,45 @@ pub const MAIN_ONLY: &[&str] = &[
     "open_report",
     "get_bindings",
     "set_binding",
+    "skill",
     "install_local",
     "link_repo",
     "unlink_repo",
     "open_preview",
+    "mail_file",
     "check_updates",
     "open_release",
+    "open_url",
+    "adjust_resource",
+    "request_point",
+    "mail_post",
+    "mail_edit",
+    "mail_react",
+    "mail_set_status",
+    "mail_archive",
+    "mail_delete",
+    "mail_mark_read",
+    "mail_set_tags",
+    "mail_merge_tags",
+    "mail_handoff_action",
+    "report_annotations",
+    "request_wake",
+    "get_wake_config",
+    "set_wake_config",
+    "list_theme_packs",
+    "list_standalone_plugins",
+    "set_plugin_attachment",
+    "remove_standalone_plugin",
+    "mount_theme_plugin",
+    "dispose_plugin_mount",
+    "mount_dev_plugin_fixture",
+    "dispose_dev_plugin_fixture",
+    "probe_dev_plugin_ipc",
+    "read_dev_plugin_ipc",
+    "write_dev_plugin_gate",
 ];
 
-fn caller(window: &WebviewWindow, command: &str) -> ApiResult<String> {
+pub(crate) fn caller(window: &WebviewWindow, command: &str) -> ApiResult<String> {
     let label = window.label();
     if label != "main" && label != "popover" {
         return Err(AppError::forbidden("Unknown application webview."));
@@ -299,7 +323,6 @@ pub async fn unlink_repo(
     }
 }
 
-/// Settings → About "Check now": one request to the public releases API.
 #[tauri::command]
 pub async fn check_updates(
     window: WebviewWindow,
@@ -315,7 +338,6 @@ pub async fn check_updates(
     }
 }
 
-/// Open the cached latest release page in the browser.
 #[tauri::command]
 pub async fn open_release(
     window: WebviewWindow,
@@ -326,6 +348,36 @@ pub async fn open_release(
         Ok(_) => {
             let host = Arc::clone(&state.host);
             blocking(move || host.open_release()).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_file(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_file") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_file(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn open_url(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "open_url") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.open_url(&request)).await
         }
         Err(error) => Ok(error::err(error)),
     }
@@ -407,6 +459,21 @@ pub async fn set_binding(
 }
 
 #[tauri::command]
+pub async fn skill(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "skill") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.skill(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
 pub async fn test_notice(
     window: WebviewWindow,
     state: State<'_, HostHandle>,
@@ -459,12 +526,14 @@ pub async fn show_main(
 ) -> Result<Value, ()> {
     match caller(&window, "show_main") {
         Ok(_) => {
-            // The tray's Update button opens Settings › About.
             if request.get("view").and_then(Value::as_str) == Some("about") {
                 state.host.show_about();
                 return Ok(error::ok(serde_json::json!({})));
             }
-            // Optional target: the tray opens the main window on one item.
+            if request.get("view").and_then(Value::as_str) == Some("inbox") {
+                state.host.show_inbox();
+                return Ok(error::ok(serde_json::json!({})));
+            }
             let project = request
                 .get("project")
                 .and_then(Value::as_str)
@@ -498,8 +567,6 @@ pub async fn hide_popover(
     }
 }
 
-/// How the page should paint its chrome on this machine: whether the native
-/// title bar is overlaid (macOS) and whether glass shows through.
 #[tauri::command]
 pub async fn window_chrome(window: WebviewWindow, _request: Value) -> Result<Value, ()> {
     match caller(&window, "window_chrome") {
@@ -511,7 +578,6 @@ pub async fn window_chrome(window: WebviewWindow, _request: Value) -> Result<Val
     }
 }
 
-/// Place the native glass behind the page's transparent chrome regions.
 #[tauri::command]
 pub async fn set_glass_regions(window: WebviewWindow, request: Value) -> Result<Value, ()> {
     if let Err(error) = caller(&window, "set_glass_regions") {
@@ -628,6 +694,51 @@ pub async fn drop_steps(
     }
 }
 
+#[tauri::command]
+pub async fn close_steps(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "close_steps") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.close_steps(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn reopen_steps(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "reopen_steps") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.reopen_steps(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn track_window(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "track_window") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.track_window(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
 unsupported_command!(open_preview);
 
 #[tauri::command]
@@ -667,9 +778,10 @@ pub async fn read_report(
     request: Value,
 ) -> Result<Value, ()> {
     match caller(&window, "read_report") {
-        Ok(_) => {
+        Ok(label) => {
+            let popover = label == "popover";
             let host = Arc::clone(&state.host);
-            blocking(move || host.read_report(&request)).await
+            blocking(move || host.read_report_for(&request, popover)).await
         }
         Err(error) => Ok(error::err(error)),
     }
@@ -705,8 +817,312 @@ pub async fn run_check(
     }
 }
 
-/// Every registered command, used by the build test.
+#[tauri::command]
+pub async fn adjust_resource(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "adjust_resource") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.adjust_resource(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn request_point(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "request_point") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.request_point(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_post(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_post") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_post(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_edit(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_edit") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_edit(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_react(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_react") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_react(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn request_wake(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "request_wake") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.request_wake(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn get_wake_config(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    _request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "get_wake_config") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.get_wake_config()).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn set_wake_config(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "set_wake_config") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.set_wake_config(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn list_theme_packs(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    _request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "list_theme_packs") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.list_theme_packs()).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn list_standalone_plugins(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    _request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "list_standalone_plugins") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.list_standalone_plugins()).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn set_plugin_attachment(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "set_plugin_attachment") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.set_plugin_attachment(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn remove_standalone_plugin(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "remove_standalone_plugin") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.remove_standalone_plugin(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_set_status(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_set_status") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_set_status(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_archive(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_archive") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_archive(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_delete(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_delete") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_delete(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_mark_read(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_mark_read") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_mark_read(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_set_tags(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_set_tags") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_set_tags(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_merge_tags(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_merge_tags") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_merge_tags(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_handoff_action(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "mail_handoff_action") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.mail_handoff_action(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
+#[tauri::command]
+pub async fn report_annotations(
+    window: WebviewWindow,
+    state: State<'_, HostHandle>,
+    request: Value,
+) -> Result<Value, ()> {
+    match caller(&window, "report_annotations") {
+        Ok(_) => {
+            let host = Arc::clone(&state.host);
+            blocking(move || host.report_annotations(&request)).await
+        }
+        Err(error) => Ok(error::err(error)),
+    }
+}
+
 pub const COMMANDS: &[&str] = &[
+    "mount_dev_plugin_fixture",
+    "dispose_dev_plugin_fixture",
+    "probe_dev_plugin_ipc",
+    "read_dev_plugin_ipc",
+    "write_dev_plugin_gate",
     "get_snapshot",
     "get_project",
     "search",
@@ -717,6 +1133,9 @@ pub const COMMANDS: &[&str] = &[
     "update_project",
     "update_feature",
     "drop_steps",
+    "close_steps",
+    "reopen_steps",
+    "track_window",
     "set_policy",
     "set_rule",
     "read_report",
@@ -733,6 +1152,7 @@ pub const COMMANDS: &[&str] = &[
     "open_report",
     "get_bindings",
     "set_binding",
+    "skill",
     "install_local",
     "link_repo",
     "unlink_repo",
@@ -741,6 +1161,30 @@ pub const COMMANDS: &[&str] = &[
     "open_preview",
     "window_chrome",
     "set_glass_regions",
+    "mail_file",
     "check_updates",
     "open_release",
+    "open_url",
+    "adjust_resource",
+    "request_point",
+    "mail_post",
+    "mail_edit",
+    "mail_react",
+    "mail_set_status",
+    "mail_archive",
+    "mail_delete",
+    "mail_mark_read",
+    "mail_set_tags",
+    "mail_merge_tags",
+    "mail_handoff_action",
+    "report_annotations",
+    "request_wake",
+    "get_wake_config",
+    "set_wake_config",
+    "list_theme_packs",
+    "list_standalone_plugins",
+    "set_plugin_attachment",
+    "remove_standalone_plugin",
+    "mount_theme_plugin",
+    "dispose_plugin_mount",
 ];

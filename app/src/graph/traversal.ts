@@ -1,12 +1,3 @@
-/**
- * Pure dependency-graph traversal.
- *
- * Inputs are the immutable `Graph` DTO; nothing here mutates it or reads the
- * DOM. Ancestry uses visited sets so a duplicate edge, a dangling reference or
- * a bad DTO can never recurse forever; staleness of the input is the backend's
- * concern, rendering order is ours.
- */
-
 import { tx } from "../i18n";
 import type { Graph, GraphEdge, GraphNode, NodePath, ProjectState } from "../api/types";
 
@@ -14,11 +5,9 @@ export type NodeId = string;
 
 export interface GraphIndex {
   nodes: ReadonlyMap<NodeId, GraphNode>;
-  /** Deterministic input order, one entry per node id. */
   order: NodeId[];
   children: ReadonlyMap<NodeId, NodeId[]>;
   parents: ReadonlyMap<NodeId, NodeId[]>;
-  /** Edges with both ends known and no self reference, in input order. */
   edges: GraphEdge[];
 }
 
@@ -28,10 +17,6 @@ function push(map: Map<NodeId, NodeId[]>, key: NodeId, value: NodeId): void {
   list.push(value);
 }
 
-/**
- * Index nodes and edges once. Dangling references (an edge to a node the DTO
- * did not publish) are dropped from traversal rather than invented.
- */
 export function indexGraph(graph: Graph): GraphIndex {
   const nodes = new Map<NodeId, GraphNode>();
   const order: NodeId[] = [];
@@ -71,28 +56,19 @@ function walk(start: NodeId, adjacency: ReadonlyMap<NodeId, NodeId[]>): Set<Node
   return seen;
 }
 
-/** Strict ancestors: everything upstream of `id`, never `id` itself. */
 export function ancestorsOf(index: GraphIndex, id: NodeId): Set<NodeId> {
   return walk(id, index.parents);
 }
 
-/** Strict descendants: everything downstream of `id`, never `id` itself. */
 export function descendantsOf(index: GraphIndex, id: NodeId): Set<NodeId> {
   return walk(id, index.children);
 }
 
 export interface Highlight {
-  /** Selected node plus its ancestors and descendants. */
   nodes: Set<NodeId>;
-  /** Edge keys (`from\u0000to`) entirely inside the traced chains. */
   edges: Set<string>;
 }
 
-/**
- * Prototype `viewGraph` highlight: an edge stays lit when it connects two
- * traced nodes upstream of the selection, or two traced nodes downstream of it.
- * The selected node itself belongs to both chains, so its own edges light up.
- */
 export function highlightSets(index: GraphIndex, selected: NodeId | null): Highlight {
   const nodes = new Set<NodeId>();
   const edges = new Set<NodeId>();
@@ -120,7 +96,6 @@ export function isHighlighted(highlight: Highlight, edge: { from: NodeId; to: No
   return highlight.edges.has(edgeKey(edge));
 }
 
-/** Display label for a graph node id, preferring the feature's current title. */
 export function nodeLabel(
   index: GraphIndex,
   project: ProjectState | null | undefined,
@@ -132,11 +107,6 @@ export function nodeLabel(
   return node?.label ?? id;
 }
 
-/**
- * Descendants in reading order: a supplied layout position first (column then
- * row), otherwise breadth-first distance from the selected node, then the DTO's
- * own node order. Deterministic either way; never lexical-only.
- */
 export function orderedDescendants(
   index: GraphIndex,
   id: NodeId,
@@ -182,14 +152,9 @@ export function orderedDescendants(
 
 export interface UnblockText {
   labels: string[];
-  /** `Unblocks Move to IPC, then Wake idle agents` without markup. */
   text: string;
 }
 
-/**
- * The prototype's `unblocksText`: the reachable set, first label first. An
- * empty set is `null` so callers hide the row instead of claiming a release.
- */
 export function unblockText(
   index: GraphIndex,
   project: ProjectState | null | undefined,
@@ -213,13 +178,6 @@ function textFor(
   return { labels, text };
 }
 
-/**
- * The unblock set of a review. The real DTO draws `feature → review` and
- * `feature → dependent`, never `review → dependent`, so the reachable set is
- * taken from the delivery's own feature; the review node itself is the thing
- * being accepted and never counts as something it unblocks. A synthetic
- * `review → dependent` edge (dev fixtures) still wins when it exists.
- */
 export function reviewUnblockText(
   index: GraphIndex,
   project: ProjectState | null | undefined,
@@ -227,7 +185,6 @@ export function reviewUnblockText(
   featureId: NodeId,
   position?: (node: NodeId) => { x: number; y: number } | undefined,
 ): UnblockText | null {
-  // The review's own step is what it delivers, not something it unblocks.
   const direct = orderedDescendants(index, reviewId, position).filter((id) => id !== featureId);
   if (direct.length) return textFor(index, project, direct);
   const throughFeature = orderedDescendants(index, featureId, position).filter(
@@ -236,36 +193,6 @@ export function reviewUnblockText(
   return textFor(index, project, throughFeature);
 }
 
-/**
- * The Brief's “If you wait” row: unique reachable features
- * that stay blocked while this item waits. Returns `null` when the graph holds
- * no node for the item, so the caller keeps the projected row text.
- */
-export function ifYouWaitText(
-  index: GraphIndex,
-  project: ProjectState,
-  need: { id: string; node?: NodePath; source: string },
-  position?: (node: NodeId) => { x: number; y: number } | undefined,
-): string | null {
-  const candidates = [
-    `decision:${need.source}`,
-    `review:${need.source}`,
-    need.node ? `feature:${need.node}` : "",
-    ...index.order.filter((id) => index.nodes.get(id)?.need_id === need.id),
-  ].filter((id) => id && index.nodes.has(id));
-  const start = candidates[0];
-  if (!start) return null;
-  const ids = orderedDescendants(index, start, position);
-  if (!ids.length) return null;
-  const first = nodeLabel(index, project, ids[0]!);
-  const extra = ids.length - 1;
-  if (extra === 0) return `${project.summary.slug}: ${first} stays blocked`;
-  return `${project.summary.slug}: ${first} and ${extra} more ${
-    extra === 1 ? "step stays" : "steps stay"
-  } blocked`;
-}
-
-/** Node id the backend publishes for a pending decision or review. */
 export function decisionNodeId(askId: string): NodeId {
   return `decision:${askId}`;
 }

@@ -15,8 +15,11 @@ name = "agendar_cli"
 path = "src/lib.rs"
 
 [dependencies]
+roxmltree = "=0.21.2"
 agendar-core = { path = "../agendar-core" }
+agendar-icloud = { path = "../agendar-icloud" }
 agendar-materialize = { path = "../agendar-materialize" }
+agendar-peer = { path = "../agendar-peer" }
 clap.workspace = true
 ctrlc.workspace = true
 serde.workspace = true

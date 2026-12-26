@@ -1,33 +1,19 @@
-//! Local activity feed: human sentences about one project's recent events,
-//! newest first, for the desktop UI only.
-//!
-//! This is a non-canonical projection. It is never part of `State`, `state
-//! export`, the event-set digest or convergence; the app host attaches it to
-//! each project object of its snapshot. Consecutive events from one writer
-//! within two minutes fold into one line. Questions, answers, acks,
-//! withdrawals, session starts and ends, and project declarations always stand
-//! alone.
-
 use serde::Serialize;
 
-use crate::model::event::{Event, EventPayload, WorkStatus};
+use crate::model::cards::ReviewVerdict;
+use crate::model::event::{CloseReason, Event, EventPayload, PulseEvidence, WorkStatus};
 use crate::model::ids::{EventId, Harness, NodePath, UtcTime, WriterRole};
 use crate::model::state::{ProjectState, ReceiptSource};
 use crate::model::{Msg, MsgArg};
 
-/// How many of a project's newest valid events the feed considers.
 pub const ACTIVITY_EVENT_WINDOW: usize = 400;
 
-/// The most feed items returned for one project.
 pub const ACTIVITY_MAX_ITEMS: usize = 40;
 
-/// Two events from the same writer at most this far apart fold together.
 const BURST_GAP_MS: i64 = 120_000;
 
-/// The steward's session-start pulse message.
 const SESSION_STARTED: &str = "Session started";
 
-/// Who an activity item is attributed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorKind {
@@ -36,29 +22,32 @@ pub enum ActorKind {
     System,
 }
 
-/// One feed line in the frontend wire shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActivityItem {
-    /// Timestamp of the newest event folded into this item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<EventId>,
     pub ts: UtcTime,
     pub actor: String,
     pub actor_kind: ActorKind,
     pub icon: &'static str,
     pub text: String,
-    /// `text` as a catalog message, for the app's language.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msg: Option<Msg>,
     pub detail: Option<String>,
-    /// The feature node this item is about, for single-subject items only.
     pub node: Option<NodePath>,
-    /// How many events were folded into this item.
     pub count: u32,
-    /// The report document a "published a report" line opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<crate::model::BlobRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<PulseEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_verdict: Option<ReviewVerdict>,
 }
 
-/// Display label of one agent harness.
 pub const fn harness_label(harness: Harness) -> &'static str {
     match harness {
         Harness::ClaudeCode => "Claude Code",
@@ -76,6 +65,7 @@ pub const fn harness_label(harness: Harness) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
+    Point,
     Join,
     Project,
     Plan,
@@ -89,6 +79,10 @@ enum Key {
     Withdrawn,
     Lost,
     Report,
+    Evidence,
+    Owner,
+    Delivery,
+    Review,
 }
 
 impl Key {
@@ -100,13 +94,11 @@ impl Key {
     }
 }
 
-/// One classified event.
 struct Entry {
+    point: Option<EventId>,
     key: Key,
-    /// Writer identity: bursts only fold within one writer (one session).
     writer: String,
     actor: String,
-    /// The actor as a message argument (`You` is translated, names are not).
     actor_arg: MsgArg,
     actor_kind: ActorKind,
     ts: UtcTime,
@@ -115,29 +107,58 @@ struct Entry {
     icon: &'static str,
     detail: Option<String>,
     node: Option<NodePath>,
-    /// The subject step's title, used as the detail of a single-subject burst.
     title: Option<String>,
-    /// The milestone a plan update targets.
     milestone: Option<String>,
     report: Option<crate::model::BlobRef>,
+    evidence: Vec<PulseEvidence>,
+    attempt: Option<EventId>,
+    delivery: Option<EventId>,
+    review_verdict: Option<ReviewVerdict>,
 }
 
-/// Build the activity feed of one project from its recent events.
-///
-/// `events` may arrive in any order; events of other projects and kinds the
-/// feed does not describe are ignored. Titles, questions and option labels
-/// come from the current reduced project state and fall back to node paths
-/// or ids. The result is newest first and holds at most
-/// [`ACTIVITY_MAX_ITEMS`] items.
 pub fn build(project: &ProjectState, events: &[Event]) -> Vec<ActivityItem> {
     let mut ordered: Vec<&Event> = events
         .iter()
         .filter(|event| event.project == project.summary.slug)
         .collect();
     ordered.sort_by(|left, right| (left.ts, left.id.as_str()).cmp(&(right.ts, right.id.as_str())));
+    let mut attempt_owners: std::collections::BTreeMap<
+        &EventId,
+        std::collections::BTreeSet<&crate::model::ids::SessionId>,
+    > = std::collections::BTreeMap::new();
+    for event in &ordered {
+        match &event.payload {
+            EventPayload::WorkProgress(body) if body.status == WorkStatus::Started => {
+                attempt_owners.insert(
+                    &event.id,
+                    std::collections::BTreeSet::from([&body.agent.session]),
+                );
+            }
+            EventPayload::SessionContinued(body) => {
+                for owners in attempt_owners.values_mut() {
+                    if owners.contains(&body.previous) {
+                        owners.insert(&body.session);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut groups: Vec<Vec<Entry>> = Vec::new();
     for event in ordered {
-        let Some(entry) = classify(project, event) else {
+        let reconciled = matches!(
+            &event.payload,
+            EventPayload::WorkProgress(body)
+                if matches!(body.status, WorkStatus::Done | WorkStatus::Verified | WorkStatus::Dropped)
+        ) && event.refs.attempt.as_ref().is_some_and(|attempt| {
+            attempt_owners.get(attempt).is_some_and(|owners| {
+                event
+                    .writer
+                    .session()
+                    .is_some_and(|session| !owners.contains(session))
+            })
+        });
+        let Some(entry) = classify(project, event, reconciled) else {
             continue;
         };
         let previous = groups.last_mut().filter(|group| {
@@ -161,7 +182,7 @@ pub fn build(project: &ProjectState, events: &[Event]) -> Vec<ActivityItem> {
         .collect()
 }
 
-fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
+fn classify(project: &ProjectState, event: &Event, reconciled: bool) -> Option<Entry> {
     let (actor, actor_kind) = actor_of(event);
     let actor_arg = actor_arg_of(event, &actor);
     let node = event.refs.node.clone();
@@ -175,7 +196,36 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
     let mut detail = None;
     let mut milestone = None;
     let mut report = None;
+    let mut evidence = Vec::new();
+    let mut delivery = None;
+    let mut review_verdict = None;
+    let mut point = None;
     let (key, text, msg, icon) = match &event.payload {
+        EventPayload::Resource(_) => return None,
+        EventPayload::Point(body) => {
+            use crate::model::PointUpdate;
+            let (id, label) = match &body.update {
+                PointUpdate::Report { report } => (&event.id, report.choice.clone()),
+                PointUpdate::Request { id, action, .. } => (id, format!("{action:?} requested")),
+                PointUpdate::Result {
+                    id,
+                    outcome,
+                    detail: note,
+                    ..
+                } => {
+                    detail = Some(note.clone());
+                    (id, format!("{outcome:?}"))
+                }
+            };
+            let state = project.points.get(id)?;
+            point = Some(id.clone());
+            let text = if id == &event.id {
+                label
+            } else {
+                format!("{label} · {}", state.report.choice)
+            };
+            (Key::Point, text, None, "git-branch")
+        }
         EventPayload::Pulse(body) if is_session_start(&body.message) => (
             Key::Join,
             format!("{actor} started a session"),
@@ -184,8 +234,13 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
         ),
         EventPayload::Pulse(body) => {
             detail.clone_from(&title);
+            evidence.clone_from(&body.evidence);
             (
-                Key::Pulse,
+                if body.evidence.is_empty() {
+                    Key::Pulse
+                } else {
+                    Key::Evidence
+                },
                 format!("{actor}: {}", body.message.trim()),
                 Some(with_actor("act.pulse").text("message", body.message.trim())),
                 "radio",
@@ -216,18 +271,38 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
                 Some(with_actor("act.started").arg("step", step_arg.clone())),
                 "clock",
             ),
-            WorkStatus::Done | WorkStatus::Verified => (
-                Key::Done,
-                format!("{actor} finished {step}"),
-                Some(with_actor("act.finished").arg("step", step_arg.clone())),
-                "check",
-            ),
-            WorkStatus::Dropped => (
-                Key::Dropped,
-                format!("{actor} dropped {step}"),
-                Some(with_actor("act.dropped").arg("step", step_arg.clone())),
-                "x",
-            ),
+            WorkStatus::Done | WorkStatus::Verified => {
+                if reconciled {
+                    detail = body
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty())
+                        .map(str::to_owned);
+                }
+                (
+                    Key::Done,
+                    format!("{actor} finished {step}"),
+                    Some(with_actor("act.finished").arg("step", step_arg.clone())),
+                    "check",
+                )
+            }
+            WorkStatus::Dropped => {
+                if reconciled {
+                    detail = body
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty())
+                        .map(str::to_owned);
+                }
+                (
+                    Key::Dropped,
+                    format!("{actor} dropped {step}"),
+                    Some(with_actor("act.dropped").arg("step", step_arg.clone())),
+                    "x",
+                )
+            }
         },
         EventPayload::PlanDropped(_) => (
             Key::Dropped,
@@ -235,6 +310,75 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
             Some(with_actor("act.dropped").arg("step", step_arg.clone())),
             "x",
         ),
+        EventPayload::PlanClosed(body) => match body.reason {
+            CloseReason::Completed => (
+                Key::Owner,
+                format!("{actor} marked {step} done"),
+                Some(with_actor("act.closed_done").arg("step", step_arg.clone())),
+                "check",
+            ),
+            CloseReason::Superseded => match &body.superseded_by {
+                Some(other) => {
+                    let other = step_title(project, other);
+                    (
+                        Key::Owner,
+                        format!("{actor} marked {step} superseded by {other}"),
+                        Some(
+                            with_actor("act.superseded_by")
+                                .arg("step", step_arg.clone())
+                                .text("other", other.clone()),
+                        ),
+                        "x",
+                    )
+                }
+                None => (
+                    Key::Owner,
+                    format!("{actor} marked {step} superseded"),
+                    Some(with_actor("act.superseded").arg("step", step_arg.clone())),
+                    "x",
+                ),
+            },
+        },
+        EventPayload::PlanReopened(_) => (
+            Key::Owner,
+            format!("{actor} reopened {step}"),
+            Some(with_actor("act.reopened").arg("step", step_arg.clone())),
+            "refresh-cw",
+        ),
+        EventPayload::Delivery(body) => {
+            delivery = Some(event.id.clone());
+            detail.clone_from(&title);
+            (
+                Key::Delivery,
+                format!("{actor} delivered {}", body.name),
+                Some(with_actor("act.delivered").text("name", body.name.clone())),
+                "target",
+            )
+        }
+        EventPayload::ReviewResult(body) => {
+            delivery.clone_from(&event.refs.delivery);
+            review_verdict = Some(body.verdict);
+            let name = event
+                .refs
+                .delivery
+                .as_ref()
+                .and_then(|id| project.deliveries.get(id))
+                .map_or_else(|| step.clone(), |delivery| delivery.name.clone());
+            match body.verdict {
+                ReviewVerdict::Accept => (
+                    Key::Review,
+                    format!("{actor} accepted {name}"),
+                    Some(with_actor("act.accepted").text("name", name)),
+                    "check",
+                ),
+                ReviewVerdict::SendBack => (
+                    Key::Review,
+                    format!("{actor} sent back {name}"),
+                    Some(with_actor("act.sent_back").text("name", name)),
+                    "refresh-cw",
+                ),
+            }
+        }
         EventPayload::DecisionAsk(body) => (
             Key::Ask,
             format!("{actor} asked you: {}", body.card.question),
@@ -342,16 +486,30 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
         }
         EventPayload::DecisionAssumed(_)
         | EventPayload::DecisionAuto(_)
-        | EventPayload::Delivery(_)
         | EventPayload::EvidenceObserved(_)
-        | EventPayload::ReviewResult(_)
         | EventPayload::RuleSet(_)
         | EventPayload::PolicySet(_)
         | EventPayload::NeedSnoozed(_)
+        | EventPayload::SessionObserved(_)
+        | EventPayload::SessionLinked(_)
+        | EventPayload::UsageReported(_)
+        | EventPayload::UsageBySession(_)
+        | EventPayload::MailPosted(_)
+        | EventPayload::MailEdited(_)
+        | EventPayload::MailReacted(_)
+        | EventPayload::MailStatusChanged(_)
+        | EventPayload::MailRead(_)
+        | EventPayload::MailArchived(_)
+        | EventPayload::MailDeleted(_)
+        | EventPayload::MailTagged(_)
+        | EventPayload::MailTagMerged(_)
+        | EventPayload::MailHandoff(_)
+        | EventPayload::HostWakeReady(_)
+        | EventPayload::WakeRequested(_)
+        | EventPayload::WakeLifecycle(_)
         | EventPayload::Delivered(_) => return None,
     };
     let actor_kind = match &event.payload {
-        // An answer is the human's own choice unless its receipt says otherwise.
         EventPayload::DecisionAnswer(_) => match project.receipts.get(&event.id) {
             Some(receipt) if receipt.source != ReceiptSource::Human => ActorKind::System,
             _ => ActorKind::Human,
@@ -362,7 +520,15 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
         Key::Join | Key::Project => None,
         _ => node,
     };
+    let attempt = match &event.payload {
+        EventPayload::WorkProgress(body) if body.status == WorkStatus::Started => {
+            Some(event.id.clone())
+        }
+        _ => event.refs.attempt.clone(),
+    }
+    .filter(|_| node.is_some());
     Some(Entry {
+        point,
         key,
         writer: event.writer.to_string(),
         actor,
@@ -377,6 +543,10 @@ fn classify(project: &ProjectState, event: &Event) -> Option<Entry> {
         title,
         milestone,
         report,
+        evidence,
+        attempt,
+        delivery,
+        review_verdict,
     })
 }
 
@@ -390,7 +560,6 @@ fn actor_of(event: &Event) -> (String, ActorKind) {
     }
 }
 
-/// The actor as a message argument: the human is `actor.you`, names stay as written.
 fn actor_arg_of(event: &Event, actor: &str) -> MsgArg {
     if event.payload.agent().is_none() && matches!(event.writer.role(), WriterRole::Operator) {
         MsgArg::Msg(Box::new(Msg::new("actor.you")))
@@ -420,7 +589,6 @@ fn decision<'a>(
     ask.and_then(|ask| project.decisions.get(ask))
 }
 
-/// The question an answer, ack or withdrawal refers to, else its node or ask.
 fn question(project: &ProjectState, event: &Event) -> String {
     decision(project, event.refs.ask.as_ref())
         .map(|decision| decision.card.question.clone())
@@ -440,6 +608,7 @@ fn summarize(group: &[Entry]) -> Option<ActivityItem> {
     let count = u32::try_from(group.len()).unwrap_or(u32::MAX);
     if group.len() == 1 && last.key != Key::Plan {
         return Some(ActivityItem {
+            point: last.point.clone(),
             ts: last.ts,
             actor: last.actor.clone(),
             actor_kind: last.actor_kind,
@@ -450,11 +619,13 @@ fn summarize(group: &[Entry]) -> Option<ActivityItem> {
             node: last.node.clone(),
             count,
             report: last.report.clone(),
+            evidence: last.evidence.clone(),
+            attempt: last.attempt.clone(),
+            delivery: last.delivery.clone(),
+            review_verdict: last.review_verdict,
         });
     }
     let tally = |key: Key| group.iter().filter(|entry| entry.key == key).count();
-    // Plan updates count distinct steps: a step declared and then patched in
-    // one burst is one updated step, not two.
     let plan_entries = || group.iter().filter(|entry| entry.key == Key::Plan);
     let plan_steps: std::collections::BTreeSet<_> = plan_entries()
         .filter_map(|entry| entry.node.as_ref())
@@ -519,6 +690,7 @@ fn summarize(group: &[Entry]) -> Option<ActivityItem> {
     let node = single_subject(group);
     let detail = node.as_ref().and_then(|_| last.title.clone());
     Some(ActivityItem {
+        point: None,
         ts: last.ts,
         actor: last.actor.clone(),
         actor_kind: last.actor_kind,
@@ -529,10 +701,21 @@ fn summarize(group: &[Entry]) -> Option<ActivityItem> {
         node,
         count,
         report: None,
+        evidence: Vec::new(),
+        attempt: one_attempt(group),
+        delivery: None,
+        review_verdict: None,
     })
 }
 
-/// The milestone shared by every plan update of a burst, if there is one.
+fn one_attempt(group: &[Entry]) -> Option<EventId> {
+    let first = group.first()?.attempt.as_ref()?;
+    group
+        .iter()
+        .all(|entry| entry.attempt.as_ref() == Some(first))
+        .then(|| first.clone())
+}
+
 fn one_milestone(group: &[Entry]) -> Option<&str> {
     let mut milestones = group
         .iter()
@@ -544,7 +727,6 @@ fn one_milestone(group: &[Entry]) -> Option<&str> {
         .then_some(first)
 }
 
-/// The node every event of a burst is about, if they share exactly one.
 fn single_subject(group: &[Entry]) -> Option<NodePath> {
     let first = group.first()?.node.as_ref()?;
     group
@@ -672,6 +854,7 @@ mod tests {
             message: message.to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         })
     }
 
@@ -712,7 +895,6 @@ mod tests {
         })
     }
 
-    /// A project with two declared steps, used for title/milestone lookups.
     fn base_events() -> Vec<Event> {
         vec![
             event(
@@ -752,7 +934,6 @@ mod tests {
         events.extend(extra);
         let state = reduce(&events, &ReduceContext { as_of: at(100_000) });
         let project = state.projects.values().next().expect("project");
-        // Skip the base setup by summarizing only the extra events.
         let extra: Vec<Event> = events.into_iter().skip(3).collect();
         build(project, &extra)
     }
@@ -808,7 +989,8 @@ mod tests {
                 },
                 "detail": null,
                 "node": "core/wire",
-                "count": 1
+                "count": 1,
+                "attempt": id(10)
             })
         );
     }
@@ -1001,7 +1183,6 @@ mod tests {
                 on("core/wire"),
                 progress(claude(), WorkStatus::Started),
             ),
-            // 121 s later: outside the burst window.
             event(
                 11,
                 1_121,
@@ -1009,7 +1190,6 @@ mod tests {
                 on("core/wire"),
                 progress(claude(), WorkStatus::Done),
             ),
-            // Same second, different writer.
             event(
                 12,
                 1_121,
@@ -1046,7 +1226,6 @@ mod tests {
                 on("core/wire"),
                 progress(claude(), WorkStatus::Started),
             ),
-            // The ask's id and seq sort before the events that reference it.
             event(ASK, 1_002, &w, on("core/wire"), ask()),
             event(
                 20,
@@ -1154,7 +1333,6 @@ mod tests {
     #[test]
     fn the_feed_is_newest_first_and_capped() {
         let w = agent_writer();
-        // Unordered input; every ask stands alone, so each is one item.
         let mut extra: Vec<Event> = (0..50)
             .map(|n| {
                 event(

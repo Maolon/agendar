@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use agendar_core::service::Service;
-use agendar_ffi::{FfiError, Session, version};
+use agendar_ffi::{Choice, FfiError, Session, Surface, version};
 
 #[test]
 fn version_is_the_workspace_version() {
@@ -12,15 +12,14 @@ fn version_is_the_workspace_version() {
 fn opens_an_existing_vault_as_a_new_host_and_reads_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault = dir.path().join("vault");
-    // The Vault is made by another host (the Mac); the mobile client has its own data dir.
     Service::init(&vault, &dir.path().join("mac")).expect("init");
     let mobile = dir.path().join("mobile");
     let session =
         Session::open(vault.display().to_string(), mobile.display().to_string()).expect("open");
-    let summary = session.snapshot_summary().expect("summary");
-    assert!(summary.projects.is_empty());
-    assert!(!summary.vault_id.is_empty());
-    assert!(session.needs().expect("needs").is_empty());
+    let read = session.refresh(2_000).expect("refresh");
+    assert!(!read.this_host.is_empty() && read.waiting.is_empty());
+    assert!(session.projects().expect("projects").is_empty());
+    assert!(session.now(None).expect("now").needs.is_empty());
 }
 
 #[test]
@@ -41,8 +40,6 @@ fn never_creates_a_vault() {
     assert!(!missing.join("vault.json").exists());
 }
 
-/// One project made on the Mac host: a step, an agent on it, and one open ask
-/// with two options. Written as raw lines, as an agent host would.
 fn vault_with_open_ask(root: &std::path::Path) -> String {
     use serde_json::json;
     let mac = "h-00000000000000000000000001";
@@ -131,27 +128,31 @@ fn answers_an_open_ask_from_the_mobile_host() {
     let mobile = dir.path().join("mobile");
     let session =
         Session::open(vault.display().to_string(), mobile.display().to_string()).expect("open");
-    session.spike_refresh().expect("refresh");
+    session.refresh(2_000).expect("refresh");
 
-    let needs = session.needs().expect("needs");
+    let needs = session.now(None).expect("now").needs;
     assert_eq!(needs.len(), 1, "{needs:?}");
-    assert_eq!(needs[0].kind, "decide");
     assert_eq!(needs[0].source, ask);
 
-    let FfiError::Core { code, .. } = session
-        .answer(ask.clone(), "nope".to_owned())
-        .expect_err("an option of another card is refused")
-    else {
-        panic!("a core error, not a refusal");
+    let revision = session.card(ask.clone()).expect("card").revision;
+    let answer = |option: &str, label: &str| {
+        session.answer_checked(
+            ask.clone(),
+            Choice::Option {
+                id: option.to_owned(),
+            },
+            revision.clone(),
+            Surface::App,
+            label.to_owned(),
+        )
     };
-    assert_eq!(code, "E_VALIDATION");
+    answer("nope", "Nope").expect_err("an option of another card is refused");
+    let answer = answer("inbox", "Use inbox on next start")
+        .expect("answer")
+        .answer_id;
+    session.refresh(2_000).expect("refresh");
+    assert!(session.now(None).expect("now").needs.is_empty());
 
-    let answer = session
-        .answer(ask.clone(), "inbox".to_owned())
-        .expect("answer");
-    assert!(session.needs().expect("needs").is_empty());
-
-    // The answer is the mobile operator's, in the mobile client's own host directory.
     let mut hosts: Vec<String> = std::fs::read_dir(vault.join("projects/mobile"))
         .expect("project dir")
         .map(|entry| {
@@ -181,22 +182,6 @@ fn answers_an_open_ask_from_the_mobile_host() {
 }
 
 #[test]
-fn cold_split_reads_every_event() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let vault = dir.path().join("vault");
-    Service::init(&vault, &dir.path().join("mac")).expect("init");
-    vault_with_open_ask(&vault);
-    let session = Session::open(
-        vault.display().to_string(),
-        dir.path().join("mobile").display().to_string(),
-    )
-    .expect("open");
-    let split = session.cold_split().expect("split");
-    assert_eq!(split.events, 4);
-    assert_eq!(split.files, 2);
-}
-
-#[test]
 fn two_hosts_converge_on_the_mobile_answers_and_see_a_stub_as_waiting() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault = dir.path().join("vault");
@@ -213,25 +198,43 @@ fn two_hosts_converge_on_the_mobile_answers_and_see_a_stub_as_waiting() {
     let options = ["inbox", "adapters"];
     let answers: Vec<String> = (0..6)
         .map(|run| {
+            mobile.refresh(2_000).expect("refresh");
+            let card = mobile.card(ask.clone()).expect("card");
+            let option = options[run % 2];
+            let label = card
+                .options
+                .iter()
+                .find(|candidate| candidate.id == option)
+                .expect("option")
+                .label
+                .clone();
             mobile
-                .answer(ask.clone(), options[run % 2].to_owned())
+                .answer_checked(
+                    ask.clone(),
+                    Choice::Option {
+                        id: option.to_owned(),
+                    },
+                    card.revision,
+                    Surface::App,
+                    label,
+                )
                 .expect("answer")
+                .answer_id
         })
         .collect();
-    let health = mobile.health().expect("health");
-    assert_eq!(health.events, 10);
-    assert!(health.waiting.is_empty() && health.strays.is_empty());
+    let here = mobile.refresh(2_000).expect("refresh");
+    assert_eq!(here.events, 10);
+    assert!(here.waiting.is_empty());
 
-    // Another host reads the same events in the same order, with the same digest.
     let mac = open("other");
-    let other = mac.health().expect("health");
-    assert_ne!(other.host, health.host);
-    assert_eq!(other.events, health.events);
+    let other = mac.refresh(2_000).expect("refresh");
+    assert_ne!(other.this_host, here.this_host);
+    assert_eq!(other.events, here.events);
     assert!(other.event_set_digest.is_some());
-    assert_eq!(other.event_set_digest, health.event_set_digest);
+    assert_eq!(other.event_set_digest, here.event_set_digest);
     let stream = vault
         .join("projects/mobile")
-        .join(&health.host)
+        .join(&here.this_host)
         .join("operator.jsonl");
     let written: Vec<String> = std::fs::read_to_string(&stream)
         .expect("mobile stream")
@@ -243,14 +246,12 @@ fn two_hosts_converge_on_the_mobile_answers_and_see_a_stub_as_waiting() {
         .collect();
     assert_eq!(written, answers);
 
-    // The sync app evicts the mobile client's file on the other host: it is waiting
-    // there, and its events stay.
     let stub = stream.with_file_name(".operator.jsonl.icloud");
     std::fs::rename(&stream, &stub).expect("evict");
-    let evicted = mac.health().expect("health");
-    assert_eq!(evicted.events, health.events);
+    let evicted = mac.refresh(2_000).expect("refresh");
+    assert_eq!(evicted.events, here.events);
     assert_eq!(
         evicted.waiting,
-        vec![format!("projects/mobile/{}/operator.jsonl", health.host)]
+        vec![format!("projects/mobile/{}/operator.jsonl", here.this_host)]
     );
 }

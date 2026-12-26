@@ -54,9 +54,7 @@ describe("resizable, collapsible sidebar", () => {
     expect(grip.getAttribute("aria-valuenow")).toBe(String(PANE_DEFAULT + 16));
     expect(window.localStorage.getItem("agendar.pane.width")).toBe(String(PANE_DEFAULT + 16));
     for (let step = 0; step < 40; step += 1) fireEvent.keyDown(grip, { key: "ArrowLeft" });
-    // Past the narrowest full sidebar it becomes the icon rail…
     expect(grip.getAttribute("aria-valuenow")).toBe(String(PANE_RAIL));
-    // …and one step back out is the narrowest full sidebar.
     fireEvent.keyDown(grip, { key: "ArrowRight" });
     expect(grip.getAttribute("aria-valuenow")).toBe(String(PANE_MIN));
     fireEvent.doubleClick(grip);

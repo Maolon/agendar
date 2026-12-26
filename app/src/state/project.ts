@@ -1,63 +1,70 @@
-/**
- * Project-page derivations that the prototype drew directly from its sample
- * data: ordered plan steps, In-flight rows, waits-on/unblocks labels, ETA text,
- * calibration wording and the budget meter. Everything is derived from the
- * projected DTOs; nothing is invented when a field is missing.
- */
-
 import { tx, type MessageKey } from "../i18n";
 import { formatFinishWindow, formatWorkRange } from "../api/format";
-import { isMoving, isStalled } from "./moving";
+import { isMoving, isStalled, isWatching } from "./moving";
 import type {
-  BudgetUsage,
   Calibration,
   FeatureState,
   NodePath,
   ProjectForecast,
   ProjectState,
-  SessionState,
 } from "../api/types";
 
-/** Progress labels in the active language (read at render time). */
 export const PROGRESS_LABEL: Record<FeatureState["progress"], string> = new Proxy(
   {} as Record<FeatureState["progress"], string>,
   { get: (_, progress: string) => tx(`progress.${progress}` as MessageKey) },
 );
 
 export interface AgentCounts {
-  /** Agents with a step Now lists under Moving now. */
   working: number;
-  /** Connected agents with no moving step and a step Now lists under Stalled. */
   stalled: number;
-  /** Connected agents with no moving or stalled step and a step that waits on the owner's answer. */
   waiting: number;
-  /** Connected agents holding nothing that moves, is stalled or waits on the owner's answer. */
   idle: number;
 }
 
-/**
- * A project's agents by where Now lists their steps, each agent once: working
- * when one of its steps is moving (`isMoving`, whatever else it holds), else
- * stalled when it is connected and one of its steps is stalled (`isStalled`),
- * else waiting when it is connected and one of its steps in progress waits on
- * its own open question (the owner's answer), else idle when it is connected.
- * Stalled, waiting and idle never add up to more than the connected agents
- * that are not working.
- */
+export interface WorkingBreakdown {
+  tracked: number;
+  observed: number;
+  movingSteps: number;
+  total: number;
+}
+
+export function workingBreakdown(project: ProjectState): WorkingBreakdown {
+  const bound = new Set<string>();
+  let movingSteps = 0;
+  for (const feature of Object.values(project.features)) {
+    if (!feature.paused && isMoving(feature)) {
+      movingSteps += 1;
+      if (feature.session) bound.add(feature.session);
+    }
+  }
+  const observed = (project.observed_agents ?? []).filter((agent) => agent.state === "working").length;
+  return {
+    tracked: bound.size,
+    observed,
+    movingSteps,
+    total: Math.max(bound.size + observed, movingSteps),
+  };
+}
+
 export function agentCounts(project: ProjectState): AgentCounts {
   const working = new Set<string>();
   const connected = new Set<string>();
   const stalled = new Set<string>();
   const asking = new Set<string>();
+  let movingSteps = 0;
   for (const feature of Object.values(project.features)) {
-    if (!feature.session) continue;
-    if (isMoving(feature)) {
-      working.add(feature.session);
-      if (feature.liveness === "live") connected.add(feature.session);
-    } else if (isStalled(feature) && feature.liveness === "live") {
-      stalled.add(feature.session);
-    } else if (feature.progress === "doing" && feature.claim?.waiting_on && feature.liveness === "live") {
-      asking.add(feature.session);
+    if (!feature.paused && isMoving(feature)) {
+      movingSteps += 1;
+      if (feature.session) {
+        working.add(feature.session);
+        if (feature.liveness === "live") connected.add(feature.session);
+      }
+    } else if (feature.session) {
+      if (isStalled(feature) && feature.liveness === "live") {
+        stalled.add(feature.session);
+      } else if (feature.progress === "doing" && feature.claim?.waiting_on && feature.liveness === "live") {
+        asking.add(feature.session);
+      }
     }
   }
   for (const session of working) {
@@ -69,10 +76,11 @@ export function agentCounts(project: ProjectState): AgentCounts {
   const stalledCount = Math.min(stalled.size, rest);
   const waiting = Math.min(asking.size, rest - stalledCount);
   const idle = rest - stalledCount - waiting;
-  return { working: working.size, stalled: stalledCount, waiting, idle };
+  const observedWorking = (project.observed_agents ?? []).filter((agent) => agent.state === "working").length;
+  const totalWorking = Math.max(working.size + observedWorking, movingSteps);
+  return { working: totalWorking, stalled: stalledCount, waiting, idle };
 }
 
-/** The counts of several projects added up. */
 export function totalAgents(projects: readonly ProjectState[]): AgentCounts {
   const total: AgentCounts = { working: 0, stalled: 0, waiting: 0, idle: 0 };
   for (const project of projects) {
@@ -85,32 +93,10 @@ export function totalAgents(projects: readonly ProjectState[]): AgentCounts {
   return total;
 }
 
-/** Agents with a moving step: the same steps as Now's Moving now. */
 export function workingAgents(project: ProjectState): number {
   return agentCounts(project).working;
 }
 
-/** Connected agents with no moving step and a stalled one. */
-export function stalledAgents(project: ProjectState): number {
-  return agentCounts(project).stalled;
-}
-
-/** Connected agents whose only business is their own open question to the owner. */
-export function waitingAgents(project: ProjectState): number {
-  return agentCounts(project).waiting;
-}
-
-/** Connected agents holding nothing that moves, is stalled or waits on the owner. */
-export function idleAgents(project: ProjectState): number {
-  return agentCounts(project).idle;
-}
-
-/**
- * "2 agents working", "1 agent working · 1 agent waiting on you",
- * "1 agent waiting on you · 1 agent stalled", "1 agent idle", or null when no
- * agent is connected. The order is working, waiting on you, stalled; idle
- * agents are named only when there is none of those.
- */
 export function agentsLine({ working, stalled, waiting, idle }: AgentCounts): string | null {
   const parts: string[] = [];
   if (working > 0) parts.push(working === 1 ? tx("agents.working.one") : tx("agents.working.other", { n: working }));
@@ -121,7 +107,6 @@ export function agentsLine({ working, stalled, waiting, idle }: AgentCounts): st
   return null;
 }
 
-/** Steps with a delivery waiting for the owner's review. */
 export function reviewWaiting(project: ProjectState): Set<string> {
   const nodes = new Set<string>();
   for (const delivery of Object.values(project.deliveries)) {
@@ -133,16 +118,55 @@ export function reviewWaiting(project: ProjectState): Set<string> {
   return nodes;
 }
 
-/** Waiting for the owner's review: in review, or finished with a review pending. */
 export function waitsForReview(feature: FeatureState, waiting: ReadonlySet<string>): boolean {
   if (feature.phase === "in_review") return true;
   return (feature.progress === "done" || feature.progress === "verified") && waiting.has(feature.node);
 }
 
-export function inFlight(feature: FeatureState): boolean {
-  if (feature.progress === "doing" || feature.progress === "done") return true;
-  if (feature.liveness === "lost") return true;
-  return feature.progress === "planned" && feature.gate !== "open";
+const FINISHED_PROGRESS = new Set<FeatureState["progress"]>(["done", "verified", "dropped"]);
+
+export function isStale(feature: FeatureState): boolean {
+  if (FINISHED_PROGRESS.has(feature.progress)) return false;
+  if (feature.phase === "in_review" || feature.paused) return false;
+  if (feature.dormant === true) return true;
+  return feature.claim ? feature.claim.state === "free" : feature.liveness === "lost";
+}
+
+export function isOverdue(feature: FeatureState): boolean {
+  if (feature.kind === "watch") return false;
+  return !isStale(feature) && feature.progress === "doing" && feature.claim?.state === "stalled";
+}
+
+export function isActive(feature: FeatureState): boolean {
+  return isMoving(feature) && !isStale(feature);
+}
+
+export function watchingCount(project: ProjectState): number {
+  if (project.summary.watching_count !== undefined) return project.summary.watching_count;
+  return Object.values(project.features).filter(isWatching).length;
+}
+
+export function staleCount(project: ProjectState): number {
+  if (project.summary.stale_steps !== undefined) return project.summary.stale_steps;
+  const counted = Object.values(project.features).filter(isStale).length;
+  return Math.max(counted, project.summary.stopped_steps ?? 0);
+}
+
+export function lastActivity(feature: FeatureState, pulse?: string): number {
+  const times = [pulse, feature.claim?.last_word, feature.watching_since, feature.eta?.anchor]
+    .map((value) => (value ? Date.parse(value) : Number.NaN))
+    .filter((value) => !Number.isNaN(value));
+  return times.length ? Math.max(...times) : Number.NaN;
+}
+
+export function byFreshness(pulseOf: (feature: FeatureState) => string | undefined) {
+  return (a: FeatureState, b: FeatureState): number => {
+    const left = lastActivity(a, pulseOf(a));
+    const right = lastActivity(b, pulseOf(b));
+    const l = Number.isNaN(left) ? Number.NEGATIVE_INFINITY : left;
+    const r = Number.isNaN(right) ? Number.NEGATIVE_INFINITY : right;
+    return r - l || a.title.localeCompare(b.title);
+  };
 }
 
 export interface PlanStep {
@@ -150,11 +174,6 @@ export interface PlanStep {
   depth: number;
 }
 
-/**
- * Ordered plan steps:
- * upstream dependencies first, declaration order inside a depth, cycles kept
- * visible at depth 0 instead of recursing forever.
- */
 export function planSteps(features: Record<NodePath, FeatureState>): PlanStep[] {
   const list = Object.values(features);
   const index = new Map(list.map((feature, position) => [feature.node, position]));
@@ -186,11 +205,6 @@ export function planSteps(features: Record<NodePath, FeatureState>): PlanStep[] 
     });
 }
 
-export function featureTitle(project: ProjectState, node: NodePath): string {
-  return project.features[node]?.title ?? node;
-}
-
-/** A step's gate in the active language; an unknown gate shows as sent. */
 export function gateLabel(gate: string): string {
   const key = `gate.${gate}`;
   return key === "gate.open" || key === "gate.awaiting_decision" || key === "gate.awaiting_upstream"
@@ -198,65 +212,23 @@ export function gateLabel(gate: string): string {
     : gate.replace("_", " ");
 }
 
-/** `feature:x` / `decision:<id>` / `review:<id>` → human text; never a raw id. */
-export function waitLabels(feature: FeatureState, project: ProjectState): string[] {
-  return feature.waits_on.map((reference) => {
-    const separator = reference.indexOf(":");
-    const kind = separator > 0 ? reference.slice(0, separator) : reference;
-    const id = separator > 0 ? reference.slice(separator + 1) : "";
-    if (kind === "feature") return project.features[id]?.title ?? id;
-    if (kind === "decision") {
-      const ask = project.decisions[id];
-      return ask ? tx("wait.your_call_q", { q: ask.card.question }) : tx("wait.your_call");
-    }
-    if (kind === "review") {
-      const delivery = project.deliveries[id];
-      return delivery ? tx("wait.review_of", { name: delivery.name }) : tx("wait.review");
-    }
-    return id || reference;
-  });
-}
-
 export function unblockLabels(feature: FeatureState, project: ProjectState): string[] {
   return feature.unblocks.map((node) => project.features[node]?.title ?? node);
 }
 
-/** Who is on this step: the registered session's host, or an honest absence. */
-export function whoLabel(
-  feature: FeatureState,
-  project: ProjectState,
-): { host?: string; text: string } {
-  const session: SessionState | undefined = feature.session
-    ? project.sessions[feature.session]
-    : undefined;
-  if (session) return { host: session.host, text: `${session.host} · ${session.harness.replace("_", " ")}` };
-  if (waitsForReview(feature, reviewWaiting(project))) return { text: tx("who.waiting") };
-  return { text: tx("who.nobody") };
-}
-
-/** `1500` → `1.5`, `850` → `0.85`: the calibrated factor as displayed. */
 export function ratioFactor(ratioMilli: number): string {
   return (ratioMilli / 1000).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
 }
 
 export interface EtaClaims {
-  /** Primary label: calibrated finish, late text or pause text. */
   text: string;
-  /** The agent's own claim, shown only when a projection changed it. */
   agent: string;
-  /** The applied calibration factor (`1.5×`), straight from `ratio_milli`. */
   ratio: string;
-  /** One accessible sentence combining all three, for a tooltip. */
   title: string;
 }
 
-/**
- * the calibrated finish is the headline, but the agent's original
- * claim and the applied ratio stay visible. Both come from this feature's
- * `EtaState`; nothing is derived from the project-wide calibration list.
- */
-export function etaClaims(feature: FeatureState): EtaClaims {
-  const text = etaText(feature);
+export function etaClaims(feature: FeatureState, now?: string): EtaClaims {
+  const text = etaText(feature, now);
   const eta = feature.eta;
   const empty = { text, agent: "", ratio: "", title: text };
   if (!eta) return empty;
@@ -268,8 +240,7 @@ export function etaClaims(feature: FeatureState): EtaClaims {
   return { text, agent, ratio, title };
 }
 
-/** Original or calibrated finish, late and paused states; never a progress bar. */
-export function etaText(feature: FeatureState): string {
+export function etaText(feature: FeatureState, now?: string): string {
   const eta = feature.eta;
   if (feature.paused) return tx("eta.paused");
   if (!eta) return "";
@@ -282,14 +253,12 @@ export function etaText(feature: FeatureState): string {
         : tx("time.min", { n: minutes });
     return tx("eta.late", { d: late });
   }
-  const finish = formatFinishWindow(eta.likely_finish ?? eta.agent_finish);
-  return finish ? tx("eta.at", { t: finish }) : "";
+  const window = eta.likely_finish ?? eta.agent_finish;
+  const finish = formatFinishWindow(window, now);
+  if (finish && finish === formatFinishWindow(window)) return tx("eta.at", { t: finish });
+  return finish;
 }
 
-/**
- * Sidebar label: the earliest calibrated/original finish of work that is
- * actually running, otherwise "paused" when a step is paused, otherwise empty.
- */
 export function projectEtaLabel(project: ProjectState): string {
   const features = Object.values(project.features);
   if (features.some((feature) => feature.paused)) {
@@ -312,19 +281,14 @@ export function projectEtaLabel(project: ProjectState): string {
   return held ? tx("eta.held") : "";
 }
 
-/**
- * The whole project's finish: a clock window while an agent works, otherwise
- * the work left. Falls back to the step-level paused/on-hold labels.
- */
 export function projectFinishLabel(project: ProjectState): string {
   const forecast = project.stats?.forecast;
   if (forecast?.finish) return formatFinishWindow(forecast.finish);
-  if (forecast) return tx("eta.left", { work: formatWorkRange(forecast.work_ms) });
+  if (forecast) return forecast.work_ms[1] > 0 ? tx("eta.left", { work: formatWorkRange(forecast.work_ms) }) : "";
   const fallback = projectEtaLabel(project);
   return fallback === tx("eta.paused") || fallback === tx("eta.held") ? fallback : "";
 }
 
-/** How the forecast was made, for a tooltip. */
 export function forecastBasis(forecast: ProjectForecast): string {
   const open =
     forecast.open_steps === 1 ? tx("fb.open.one") : tx("fb.open.other", { n: forecast.open_steps });
@@ -339,31 +303,19 @@ export function forecastBasis(forecast: ProjectForecast): string {
   });
 }
 
-/** Prototype wording with the projected calibration ratios. */
 export function calibrationLine(calibrations: Calibration[]): string {
   const usable = calibrations.filter((item) => item.samples > 0 && item.ratio_milli > 0);
   if (!usable.length) {
     return tx("plan.no_calibration");
   }
   const main = usable.reduce((best, item) => (item.samples > best.samples ? item : best));
-  const ratio = ratioFactor(main.ratio_milli);
+  const factor = main.ratio_milli / 1000;
   const harness = main.harness.replace("_", " ");
-  return tx("plan.calibration", { ratio, n: main.samples, harness });
-}
-
-export interface BudgetMeter {
-  used: number;
-  limit: number;
-  blocked: boolean;
-  reasons: string[];
-  label: string;
-}
-
-/** The ten-dot meter counts features built on unconfirmed choices. */
-export function budgetMeter(project: ProjectState): BudgetMeter {
-  const usage: BudgetUsage = project.summary.budget;
-  const limit = project.policy.value.budget.max_speculative_features;
-  const used = usage.speculative_features;
-  const label = `${used} of ${limit}`;
-  return { used, limit, blocked: usage.blocked, reasons: usage.reasons, label };
+  if (factor < 0.95) {
+    return tx("plan.calibration_faster", { pct: Math.round((1 - factor) * 100), n: main.samples, harness });
+  }
+  if (factor > 1.05) {
+    return tx("plan.calibration_slower", { x: ratioFactor(main.ratio_milli), n: main.samples, harness });
+  }
+  return tx("plan.calibration_close", { n: main.samples, harness });
 }

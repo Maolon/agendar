@@ -70,8 +70,6 @@ describe("the footer status tag", () => {
       const { container, unmount } = render(sidebar(snapshotWith(status({ channel, checking: true }))));
       const tag = slot(container);
       expect(tag.dataset.state).toBe("checking");
-      // Short on screen so the footer stays one line; full for the tooltip
-      // and screen readers.
       const live = screen.getByRole("status", { name: "Checking for updates…" });
       expect(live).toHaveTextContent("Checking…");
       expect(live).toHaveAttribute("title", "Checking for updates…");
@@ -85,7 +83,6 @@ describe("the footer status tag", () => {
     const { container } = render(sidebar(snapshotWith(status()), onSelect));
     expect(slot(container).dataset.state).toBe("update");
     const pill = screen.getByRole("button", { name: "Update 0.2.0" });
-    // The sync time stays reachable from the tooltip.
     expect(pill.getAttribute("title")).toMatch(/Agendar 0\.2\.0 is available · /);
     await userEvent.setup().click(pill);
     expect(onSelect).toHaveBeenCalledWith({ kind: "settings", id: "about" });
@@ -95,10 +92,8 @@ describe("the footer status tag", () => {
     for (const update of [status({ available: false, latest: "0.1.0" }), status({ checking: true }), status()]) {
       const { container, unmount } = render(sidebar(snapshotWith(update)));
       const row = container.querySelector(".foot-status")!;
-      // One row: the tag sits directly in the status row next to the agents label.
       expect(slot(container).parentElement).toBe(row);
       expect(row.querySelector(".foot-agents")).not.toBeNull();
-      // Its label is the ellipsis-truncating `.foot-text`.
       expect(slot(container).querySelector(".foot-layer.foot-in .foot-text, .foot-layer .foot-text")).not.toBeNull();
       unmount();
     }
@@ -125,7 +120,6 @@ describe("the footer status tag", () => {
     expect(slot(container)).toHaveClass("foot-morph");
     rerender(sidebar(snapshotWith(status({ checking: true }))));
     expect(slot(container).querySelector(".foot-layer.foot-in")).not.toBeNull();
-    // The sync face fades out underneath, inert.
     const leaving = slot(container).querySelector(".foot-layer.foot-out");
     expect(leaving).not.toBeNull();
     expect(leaving).toHaveAttribute("aria-hidden", "true");

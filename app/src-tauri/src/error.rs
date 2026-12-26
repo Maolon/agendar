@@ -1,21 +1,14 @@
-//! Stable API envelope for the Tauri IPC commands.
-//!
-//! Every command resolves to `{v:1,ok:true,data}` or a typed error object; the
-//! frontend's `ApiError` mirrors these fields exactly.
-
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use agendar_core::error::{AgendarError, ErrorCode};
 
-/// One field-level detail in an error payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiDetail {
     pub field: String,
     pub message: String,
 }
 
-/// A typed error that can cross the IPC boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppError {
     pub code: String,
@@ -110,7 +103,6 @@ impl From<AgendarError> for AppError {
 
 pub type ApiResult<T> = std::result::Result<T, AppError>;
 
-/// A successful IPC envelope.
 pub fn ok<T: Serialize>(data: T) -> Value {
     match serde_json::to_value(data) {
         Ok(data) => json!({"v": 1, "ok": true, "data": data}),
@@ -121,12 +113,10 @@ pub fn ok<T: Serialize>(data: T) -> Value {
     }
 }
 
-/// A failed IPC envelope.
 pub fn err(error: AppError) -> Value {
     json!({"v": 1, "ok": false, "error": error})
 }
 
-/// Runs a backend call and wraps the outcome into the wire envelope.
 pub fn envelope<T: Serialize>(result: ApiResult<T>) -> Value {
     match result {
         Ok(data) => ok(data),

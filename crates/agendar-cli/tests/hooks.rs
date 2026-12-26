@@ -1,5 +1,3 @@
-//! Claude Code hook protocol outputs, both Stop flag values and the shim budget.
-
 mod support;
 
 use std::fs;
@@ -93,7 +91,6 @@ fn single_json(output: &Output) -> Value {
     serde_json::from_str(first).expect("hook JSON")
 }
 
-/// SessionStart for an explicit hook cwd and an optional explicit project.
 fn hook_start_in(
     env: &CliEnv,
     cwd: &std::path::Path,
@@ -287,8 +284,6 @@ fn hook_project_override_wins_over_the_repository_link() {
     let linked = agendar_core::service::shell_quote("linked");
     let explicit = agendar_core::service::shell_quote(&env.project);
 
-    // 1. No repository link at all: hooks run in every repository on the
-    // machine, so in one that is not linked the shim says nothing and succeeds.
     let unlinked = env.root.path().join("unlinked");
     fs::create_dir_all(&unlinked).expect("unlinked dir");
     let output = hook_start_in(&env, &unlinked, None, None, "harness-unlinked");
@@ -304,7 +299,6 @@ fn hook_project_override_wins_over_the_repository_link() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // 2. The explicit project resolves the same unlinked cwd.
     let output = hook_start_in(&env, &unlinked, Some(&env.project), None, "harness-flag");
     let value = single_json(&output);
     let context = value["hookSpecificOutput"]["additionalContext"]
@@ -320,7 +314,6 @@ fn hook_project_override_wins_over_the_repository_link() {
     assert_eq!(flagged, again, "the flagged session is reusable");
     assert!(again_context.contains(&format!("--project {explicit}")));
 
-    // 3. A conflicting link: the cwd link names another project, the flag wins.
     let linked_repo = env.root.path().join("linked-repo");
     fs::create_dir_all(&linked_repo).expect("linked repo");
     let mut link = env.command();
@@ -353,7 +346,6 @@ fn hook_project_override_wins_over_the_repository_link() {
         "the cwd link is not used when --project is explicit: {context}"
     );
 
-    // 4. `AGENDAR_PROJECT` is an explicit override too.
     let output = hook_start_in(&env, &linked_repo, None, Some(&env.project), "harness-env");
     let value = single_json(&output);
     let context = value["hookSpecificOutput"]["additionalContext"]
@@ -409,7 +401,6 @@ fn post_tool_use_is_silent_until_an_unseen_packet_exists() {
         .expect("context");
     assert!(context.contains(&answer), "context names the answer id");
 
-    // The first injection recorded the delivery; the next call has nothing new.
     assert_no_stdout(&run_hook(&env, "post-tool-use", "harness-a", None, None));
 }
 
@@ -420,12 +411,9 @@ fn stop_passes_planned_work_nobody_holds() {
     let (session, _) = start(&env, "harness-a");
     declare_board(&env, &session);
 
-    // A planned step nobody holds is not this session's debt: `settle` lists
-    // it, the Stop does not hold for it.
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(false), None));
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), None));
 
-    // Started and finished: still nothing held, no stdout is written.
     let started = expect_success(
         &env.run_as(
             &session,
@@ -485,7 +473,6 @@ fn stop_waits_within_its_budget_then_prints_the_wait_fallback() {
         "the shim actually waited, took {elapsed:?}"
     );
 
-    // A repeated Stop with nothing new exits; it does not promise an endless hold.
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), Some(500)));
 }
 
@@ -533,8 +520,6 @@ fn stop_wakes_on_an_answer_and_never_acks_for_the_agent() {
     assert!(reason.contains(&format!("ack {answer}")), "reason={reason}");
     assert_eq!(env.count_kind("decision.ack"), 0, "the hook never acks");
 
-    // Hold once: the Stop that follows a hold ends the turn even though the
-    // answer is still unseen; PostToolUse still injects it on the next tool.
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), Some(500)));
     let delivered = single_json(&run_hook(&env, "post-tool-use", "harness-a", None, None));
     assert_eq!(
@@ -543,10 +528,6 @@ fn stop_wakes_on_an_answer_and_never_acks_for_the_agent() {
     );
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), Some(500)));
 }
-
-// ---------------------------------------------------------------------------
-// install-hooks: dry run, --yes, idempotence, backup, unrelated keys, symlink
-// ---------------------------------------------------------------------------
 
 fn run_install(env: &CliEnv, args: &[&str]) -> Output {
     let mut command = env.command();
@@ -711,17 +692,12 @@ fn install_hooks_refuses_a_symlinked_settings_target() {
 fn install_hooks_rejects_other_harnesses() {
     let env = CliEnv::new("demo");
     let mut command = env.command();
-    // Claude Code and Codex have installers; a generic harness has no hooks.
     command.args(["install-hooks", "--harness", "generic"]);
     let output = command.output().expect("run install-hooks");
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("E_UNSUPPORTED"), "stderr={stderr}");
 }
-
-// ---------------------------------------------------------------------------
-// Stop budget includes the runtime lock wait and cleanup (1de N1)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn stop_budget_includes_a_held_runtime_lock() {
@@ -801,8 +777,6 @@ fn stop_with_the_default_budget_and_a_held_runtime_lock_blocks_pending() {
         .expect("runtime lock file");
     lock.lock_exclusive().expect("hold runtime lock");
 
-    // No injected budget: the real default is 45 s. A held runtime lock must
-    // not turn into an empty-stdout E_BUSY after the 5 s lock wait.
     let started = Instant::now();
     let output = run_hook(&env, "stop", "harness-a", Some(false), None);
     let elapsed = started.elapsed();
@@ -835,9 +809,6 @@ fn stop_near_the_deadline_with_ingest_contention_blocks_pending() {
     declare_board(&env, &session);
     let _ask = ask_as(&env, &session);
 
-    // The refresh at the deadline must respect the caller's budget instead of
-    // starting an unbounded ingest-lock wait after expiry. Hold the ingest lock
-    // just before the (8 s - 2 s reserve) deadline of this injected budget.
     let release = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&release);
     let lock_path = vault_lock_path(&env, "ingest.lock");
@@ -954,13 +925,11 @@ fn an_overdue_step_is_reminded_once_in_the_agents_context() {
         ),
         "progress",
     );
-    // Nothing new yet: the prompt hook stays silent.
     let quiet = run_hook(&env, "user-prompt-submit", "harness-a", None, None);
     assert!(
         String::from_utf8_lossy(&quiet.stdout).trim().is_empty(),
         "no reminder before the ETA passes"
     );
-    // Lateness counts whole seconds: wait until it is past the 2 s bound by 1 s+.
     std::thread::sleep(std::time::Duration::from_millis(3600));
     let reminded = single_json(&run_hook(
         &env,
@@ -978,7 +947,6 @@ fn an_overdue_step_is_reminded_once_in_the_agents_context() {
         .expect("context");
     assert!(context.contains("Agendar reminders"), "{context}");
     assert!(context.contains("core/wake"), "{context}");
-    // Shown once: the next prompt and tool call stay silent.
     for action in ["user-prompt-submit", "post-tool-use"] {
         let again = run_hook(&env, action, "harness-a", None, None);
         assert!(
@@ -1020,7 +988,6 @@ fn stop_holds_once_for_a_step_past_its_estimate() {
     let reason = held["reason"].as_str().expect("reason");
     assert!(reason.contains("core/wake is"), "reason={reason}");
     assert!(reason.contains("past its estimate"), "reason={reason}");
-    // The second Stop ends the turn.
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), Some(2000)));
 }
 
@@ -1068,7 +1035,7 @@ fn rewake_wakes_an_idle_session_with_a_new_answer() {
     assert_eq!(output.status.code(), Some(2), "exit 2 wakes Claude Code");
     assert!(output.stdout.is_empty(), "nothing on stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("answered your question"), "{stderr}");
+    assert!(stderr.contains("answered a question"), "{stderr}");
     assert!(stderr.contains(&format!("ack {answer}")), "{stderr}");
     assert_eq!(env.count_kind("decision.ack"), 0, "the hook never acks");
 }
@@ -1079,8 +1046,7 @@ fn rewake_never_wakes_for_an_answer_the_turn_already_had() {
     env.init();
     let (session, _) = start(&env, "harness-a");
     declare_board(&env, &session);
-    // Nothing open: it ends at once, silently.
-    let idle = spawn_rewake(&env, 5_000)
+    let idle = spawn_rewake(&env, 3_000)
         .wait_with_output()
         .expect("rewake");
     assert_eq!(idle.status.code(), Some(0));
@@ -1089,7 +1055,6 @@ fn rewake_never_wakes_for_an_answer_the_turn_already_had() {
     let ask = ask_as(&env, &session);
     let _second = ask_as(&env, &session);
     env.answer(&ask, "adapters");
-    // The turn ended knowing that answer; only a new one may wake it.
     let quiet = spawn_rewake(&env, 3_000)
         .wait_with_output()
         .expect("rewake");
@@ -1289,13 +1254,119 @@ fn a_claude_hook_inside_cursor_stays_silent() {
 }
 
 #[test]
+fn a_claude_hook_inside_grok_cli_stays_silent() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let input = json!({
+        "hookEventName": "user_prompt_submit",
+        "hook_event_name": "UserPromptSubmit",
+        "sessionId": "grok-chat-1",
+        "session_id": "grok-chat-1",
+        "cwd": env.repo,
+        "workspaceRoot": env.repo,
+        "permissionMode": "default",
+    });
+    for (action, event) in [
+        ("session-start", "session_start"),
+        ("user-prompt-submit", "user_prompt_submit"),
+        ("stop", "stop"),
+    ] {
+        let mut command = env.command();
+        command
+            .arg("--vault")
+            .arg(&env.vault)
+            .arg("--data-dir")
+            .arg(&env.data)
+            .args(["hook", action])
+            .env("AGENDAR_HOOK_PID", std::process::id().to_string())
+            .env("GROK_HOOK_EVENT", event)
+            .env("GROK_HOOK_NAME", "global/settings")
+            .env("GROK_SESSION_ID", "grok-chat-1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(serde_json::to_vec(&input).expect("input").as_slice())
+            .expect("write");
+        let output = child.wait_with_output().expect("hook");
+        assert_eq!(output.status.code(), Some(0), "{action} exited non-zero");
+        assert!(
+            output.stdout.is_empty(),
+            "{action} wrote stdout in Grok CLI"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{action} wrote stderr in Grok CLI"
+        );
+    }
+    let runtime = env.service().runtime().expect("runtime");
+    assert!(
+        runtime
+            .sessions
+            .values()
+            .all(|session| session.harness_session_id != "grok-chat-1"),
+        "Grok CLI's chat is not registered as a Claude Code session"
+    );
+}
+
+#[test]
+fn dual_camel_and_snake_case_hook_stdin_does_not_fail_validation() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let input = json!({
+        "hookEventName": "user_prompt_submit",
+        "hook_event_name": "UserPromptSubmit",
+        "sessionId": "dual-key-session",
+        "session_id": "dual-key-session",
+        "cwd": env.repo,
+        "stopHookActive": false,
+        "stop_hook_active": false,
+    });
+    let mut command = env.command();
+    command
+        .arg("--vault")
+        .arg(&env.vault)
+        .arg("--data-dir")
+        .arg(&env.data)
+        .args(["hook", "user-prompt-submit"])
+        .env("AGENDAR_HOOK_PID", std::process::id().to_string())
+        .env_remove("GROK_HOOK_EVENT")
+        .env_remove("GROK_HOOK_NAME")
+        .env_remove("CURSOR_VERSION")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(serde_json::to_vec(&input).expect("input").as_slice())
+        .expect("write");
+    let output = child.wait_with_output().expect("hook");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "dual-key hook input should not fail validation: {stderr}"
+    );
+    assert!(
+        !stderr.contains("E_VALIDATION"),
+        "unexpected validation error: {stderr}"
+    );
+}
+
+#[test]
 fn every_checked_harness_is_a_cli_value() {
     let env = CliEnv::new("demo");
     for harness in ["opencode", "cursor", "dsh", "agy", "gemini", "pi"] {
         let mut command = env.command();
         command.args(["install-hooks", "--harness", harness]);
         let output = command.output().expect("run");
-        // Not a usage error: the value parses (the installer may not exist yet).
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("E_USAGE"), "{harness}: {stderr}");
     }
@@ -1321,7 +1392,6 @@ fn install_mcp_merges_each_harness_config_and_keeps_other_servers() {
     )
     .expect("cursor mcp");
 
-    // A plan writes nothing.
     let plan = expect_install(&install_mcp(&env, "cursor", false));
     assert_eq!(plan["data"]["installed"], false);
     assert!(
@@ -1343,7 +1413,6 @@ fn install_mcp_merges_each_harness_config_and_keeps_other_servers() {
     let again = expect_install(&install_mcp(&env, "cursor", false));
     assert_eq!(again["data"]["plan"]["already_installed"], true);
 
-    // pi: a new file; opencode: its own `mcp` shape.
     expect_install(&install_mcp(&env, "pi", true));
     let pi: Value =
         serde_json::from_slice(&fs::read(env.home.join(".pi/agent/mcp.json")).expect("pi mcp"))
@@ -1402,12 +1471,11 @@ fn an_agent_binds_itself_and_settings_can_unbind_it() {
     let env = CliEnv::new("demo");
     assert_eq!(
         bindings_of(&env).len(),
-        8,
+        7,
         "every bindable harness is listed"
     );
     assert_eq!(state_of(&env, "claude_code"), "not_bound");
 
-    // An old Agendar install path is recognised as stale, and bind replaces it.
     let settings = env.home.join(".claude/settings.json");
     fs::create_dir_all(settings.parent().expect("dir")).expect("dir");
     fs::write(
@@ -1421,7 +1489,7 @@ fn an_agent_binds_itself_and_settings_can_unbind_it() {
     .expect("settings");
     assert_eq!(state_of(&env, "claude_code"), "stale");
     let mut command = env.command();
-    command.args(["bind", "--harness", "claude_code"]);
+    command.args(["bind", "--harness", "claude_code", "--yes"]);
     let bound = expect_install(&command.output().expect("bind"));
     assert_eq!(bound["data"]["binding"]["state"], "bound");
     assert!(
@@ -1442,15 +1510,13 @@ fn an_agent_binds_itself_and_settings_can_unbind_it() {
     assert!(!text.contains(" hook "), "no Agendar hooks left");
     assert!(text.contains("someone-elses-hook"));
 
-    // Without --harness, bind detects the harness from its environment.
     let mut command = env.command();
-    command.arg("bind").env("CURSOR_AGENT", "1");
+    command.args(["bind", "--yes"]).env("CURSOR_AGENT", "1");
     let cursor = expect_install(&command.output().expect("bind cursor"));
     assert_eq!(cursor["data"]["binding"]["harness"], "cursor");
     assert_eq!(cursor["data"]["binding"]["kind"], "mcp");
     assert_eq!(state_of(&env, "cursor"), "bound");
 
-    // No harness in the environment: a clear usage error, nothing written.
     let mut command = env.command();
     command.arg("bind");
     let unknown = command.output().expect("bind unknown");
@@ -1514,6 +1580,75 @@ fn a_question_left_in_chat_is_sent_back_once_to_agendar() {
 }
 
 #[test]
+fn a_question_on_a_turn_the_human_typed_stays_in_chat() {
+    use agendar_cli::hooks::typed_by_human;
+    assert!(typed_by_human("我的意思是如果是一个sqlite文件呢？"));
+    assert!(typed_by_human("/verify gate"));
+    assert!(!typed_by_human(
+        "Agendar warm wake for project demo. Thread x is waiting."
+    ));
+    assert!(!typed_by_human(
+        "<hc from=\"t1y8\">rigstudio -> agendar: done</hc>"
+    ));
+    assert!(!typed_by_human(
+        "  <task-notification>done</task-notification>"
+    ));
+    assert!(!typed_by_human(""));
+
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let (session, _) = start(&env, "harness-a");
+    declare_board(&env, &session);
+    let run = |action: &str, value: Value| {
+        let mut command = env.command();
+        command
+            .arg("--vault")
+            .arg(&env.vault)
+            .arg("--data-dir")
+            .arg(&env.data)
+            .args(["hook", action])
+            .env("AGENDAR_HOOK_PID", std::process::id().to_string())
+            .env("AGENDAR_HOOK_BUDGET_MS", "2000")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(serde_json::to_vec(&value).expect("json").as_slice())
+            .expect("write");
+        child.wait_with_output().expect("hook")
+    };
+    let prompt = |text: &str| {
+        json!({
+            "session_id": "harness-a",
+            "cwd": env.repo,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": text,
+        })
+    };
+    let stop = json!({
+        "session_id": "harness-a",
+        "cwd": env.repo,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "A SQLite file works the same way.\n\nDo you want me to try it on yours?",
+    });
+
+    run("user-prompt-submit", prompt("What if it is a SQLite file?"));
+    assert_no_stdout(&run("stop", stop.clone()));
+
+    run(
+        "user-prompt-submit",
+        prompt("Agendar warm wake for project demo. Thread x is waiting."),
+    );
+    let held = single_json(&run("stop", stop));
+    assert_eq!(held["decision"], "block");
+}
+
+#[test]
 fn an_empty_agent_config_is_bound_like_a_missing_one() {
     let env = CliEnv::new("demo");
     let agy = env.home.join(".gemini/config/mcp_config.json");
@@ -1551,7 +1686,6 @@ fn a_sent_back_delivery_reaches_the_agents_context_once_with_the_reason() {
         .to_owned();
     let ask = ask_as(&env, &session);
     let answer = env.answer(&ask, "adapters");
-    // The answer itself is injected first; that is not what this test is about.
     single_json(&run_hook(&env, "post-tool-use", "harness-a", None, None));
 
     let demo = env.repo.join("demo.txt");
@@ -1655,11 +1789,7 @@ fn a_sent_back_delivery_reaches_the_agents_context_once_with_the_reason() {
     ] {
         assert!(context.contains(line), "missing {line:?} in {context}");
     }
-    // Shown once: the next tool call has nothing new.
     assert_no_stdout(&run_hook(&env, "post-tool-use", "harness-a", None, None));
-    // If that one text was lost, the send-back is not: it has no ack, so a
-    // prompt does not repeat it, but the Stop of every turn holds for it
-    // until the rework starts, whatever was recorded as shown.
     expect_success(&env.run_as(&session, &["ack", &answer]), "ack");
     assert_no_stdout(&run_hook(
         &env,
@@ -1691,7 +1821,6 @@ fn stop_passes_a_step_with_a_future_eta_or_in_review_and_holds_once_past_its_eta
     env.init();
     let (session, _) = start(&env, "harness-a");
     declare_board(&env, &session);
-    // Held inside its ETA: nothing owed, the turn may end.
     let started = expect_success(
         &env.run_as(
             &session,
@@ -1714,7 +1843,6 @@ fn stop_passes_a_step_with_a_future_eta_or_in_review_and_holds_once_past_its_eta
         Some(false),
         Some(2000),
     ));
-    // Past its ETA with no word: held once, with the way out.
     std::thread::sleep(Duration::from_millis(3600));
     let held = single_json(&run_hook(
         &env,
@@ -1728,8 +1856,6 @@ fn stop_passes_a_step_with_a_future_eta_or_in_review_and_holds_once_past_its_eta
     assert!(reason.contains("core/wake is"), "reason={reason}");
     assert!(reason.contains("settle"), "reason={reason}");
     assert_no_stdout(&run_hook(&env, "stop", "harness-a", Some(true), Some(2000)));
-    // Delivered: in review, the owner holds it; Stop passes though the ETA
-    // is long gone.
     let demo = env.repo.join("demo.txt");
     fs::write(&demo, b"demo transcript\n").expect("demo");
     let delivery = write_json(
@@ -1763,4 +1889,277 @@ fn stop_passes_a_step_with_a_future_eta_or_in_review_and_holds_once_past_its_eta
         Some(false),
         Some(2000),
     ));
+}
+
+fn observe_state(env: &CliEnv, args: &[&str]) -> Output {
+    let output = env
+        .command()
+        .arg("--vault")
+        .arg(&env.vault)
+        .arg("--data-dir")
+        .arg(&env.data)
+        .arg("hook")
+        .arg("observe")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run observe");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "nothing the model could read");
+    output
+}
+
+#[test]
+fn an_observed_window_in_a_linked_worktree_reaches_the_vault_and_its_end_frees_the_session() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let gitdir = env.repo.join(".git").join("worktrees").join("side");
+    fs::create_dir_all(&gitdir).expect("gitdir");
+    fs::write(gitdir.join("commondir"), "../..\n").expect("commondir");
+    fs::write(gitdir.join("HEAD"), "ref: refs/heads/feat/side\n").expect("head");
+    let worktree = env.root.path().join("repo-side");
+    fs::create_dir_all(&worktree).expect("worktree");
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .expect(".git file");
+    let cwd = worktree.to_string_lossy().into_owned();
+    let pid = std::process::id().to_string();
+
+    observe_state(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--state",
+            "working",
+            "--id",
+            "w1",
+            "--cwd",
+            &cwd,
+            "--context",
+            "t1b1",
+        ],
+    );
+    observe_state(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--state",
+            "working",
+            "--id",
+            "w1",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert_eq!(env.count_kind("session.observed"), 1, "throttled");
+    let line = env
+        .event_lines()
+        .into_iter()
+        .find(|line| line.contains("session.observed"))
+        .expect("observation");
+    let event: Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(event["writer"], format!("{}/steward", env.host));
+    assert_eq!(event["body"]["worktree"], "feat/side");
+    assert_eq!(event["body"]["context"], "t1b1");
+    assert_eq!(event["body"]["harness"], "pi");
+    assert!(!line.contains(&cwd), "never a path");
+
+    let elsewhere = env.root.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let elsewhere = elsewhere.to_string_lossy().into_owned();
+    observe_state(
+        &env,
+        &[
+            "--harness",
+            "herdr",
+            "--state",
+            "working",
+            "--id",
+            "t9",
+            "--cwd",
+            &elsewhere,
+        ],
+    );
+    assert_eq!(env.count_kind("session.observed"), 1);
+
+    let session = env.session.clone();
+    for id in ["w1", "w2"] {
+        observe_state(
+            &env,
+            &[
+                "--harness",
+                "pi",
+                "--state",
+                "working",
+                "--id",
+                id,
+                "--cwd",
+                &cwd,
+                "--owner-pid",
+                &pid,
+                "--session",
+                &session,
+            ],
+        );
+    }
+    observe_state(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--state",
+            "ended",
+            "--id",
+            "w1",
+            "--cwd",
+            &cwd,
+            "--session",
+            &session,
+            "--end-session",
+        ],
+    );
+    assert_eq!(env.count_kind("session.lost"), 0, "w2 still serves it");
+
+    observe_state(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--state",
+            "ended",
+            "--id",
+            "w2",
+            "--cwd",
+            &cwd,
+            "--session",
+            &session,
+            "--end-session",
+        ],
+    );
+    assert_eq!(env.count_kind("session.lost"), 1, "the last window ends it");
+    let lost = env
+        .event_lines()
+        .into_iter()
+        .find(|line| line.contains("session.lost"))
+        .expect("lost");
+    assert!(lost.contains("\"reason\":\"exited\""));
+}
+
+#[test]
+fn session_start_and_remind_surface_free_steps_once_without_blocking_stop() {
+    use agendar_core::model::event::{Agent, EventPayload, Refs, WorkProgress, WorkStatus};
+    use agendar_core::model::{
+        EtaRange, Harness, HostId, NodePath, ProjectSlug, Seconds, SessionId, UtcTime, WriterId,
+        WriterRole,
+    };
+    use agendar_core::runtime::LocalPaths;
+    use agendar_core::vault::{
+        Clock, EventDraft, SystemClock, UlidIdSource, Vault, WriterKey, append_event,
+    };
+
+    struct At(UtcTime);
+    impl Clock for At {
+        fn now(&self) -> UtcTime {
+            self.0
+        }
+    }
+
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let old_session = env.session.clone();
+    let project = write_json(
+        &env,
+        "project.json",
+        &json!({"title": "Demo", "brief": "b", "goal": "g"}),
+    );
+    expect_success(
+        &env.run(&["project", "declare", "--json", &project]),
+        "project declare",
+    );
+    let feature = write_json(
+        &env,
+        "feature.json",
+        &json!({"title": "Stale task", "slice": "core/stale", "demo_kind": "cli_transcript"}),
+    );
+    expect_success(
+        &env.run(&[
+            "feature",
+            "declare",
+            "--node",
+            "core/stale",
+            "--json",
+            &feature,
+        ]),
+        "feature declare",
+    );
+    let vault = Vault::open(&env.vault).expect("vault");
+    let local = LocalPaths::new(&env.data).expect("local");
+    let old_sid: SessionId = old_session.parse().expect("sid");
+    let key = WriterKey {
+        project: ProjectSlug::parse(&env.project).expect("slug"),
+        writer: WriterId::new(
+            HostId::parse(&env.host).expect("host"),
+            WriterRole::Agent(old_sid.clone()),
+        ),
+    };
+    let draft = EventDraft {
+        refs: Refs {
+            node: Some(NodePath::parse("core/stale").expect("node")),
+            ..Refs::default()
+        },
+        payload: EventPayload::WorkProgress(WorkProgress {
+            agent: Agent {
+                session: old_sid,
+                harness: Harness::Generic,
+            },
+            status: WorkStatus::Started,
+            eta: Some(EtaRange {
+                min_s: Seconds::new(20 * 60).expect("min"),
+                max_s: Seconds::new(40 * 60).expect("max"),
+            }),
+            evidence: Vec::new(),
+            note: Some("left mid-flight".to_owned()),
+        }),
+    };
+    let clock = At(SystemClock.now().add_seconds(-2 * 24 * 60 * 60));
+    append_event(&vault, &local, &key, draft, &clock, &mut UlidIdSource).expect("backdated start");
+
+    expect_success(
+        &env.run(&[
+            "project",
+            "link",
+            "--project",
+            &env.project,
+            "--repo",
+            env.repo.to_str().expect("repo"),
+        ]),
+        "project link",
+    );
+
+    let start_out = single_json(&run_hook(&env, "session-start", "hs-fresh-1", None, None));
+    let ctx = start_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(
+        ctx.contains("core/stale") && ctx.contains("abandoned") && ctx.contains("progress done"),
+        "expected free step in SessionStart context, got: {ctx}"
+    );
+
+    let remind_out = run_hook(&env, "post-tool-use", "hs-fresh-1", None, None);
+    let remind_text = String::from_utf8_lossy(&remind_out.stdout);
+    assert!(
+        !remind_text.contains("core/stale"),
+        "free step should not repeat after SessionStart already surfaced it: {remind_text}"
+    );
+
+    let stop_out = run_hook(&env, "stop", "hs-fresh-1", None, None);
+    let stop_text = String::from_utf8_lossy(&stop_out.stdout);
+    assert!(
+        !stop_text.contains("\"decision\":\"block\""),
+        "unrelated free step must not block Stop: {stop_text}"
+    );
 }

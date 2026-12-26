@@ -1,10 +1,3 @@
-/**
- * Showcase data for the README screenshots (`VITE_AGENDAR_FIXTURES=showcase`).
- * Entirely invented, calm and small: three projects on track, one waiting
- * question with three short options. Development only, like the test fixtures;
- * `vite build` strips it.
- */
-
 import type {
   ActivityItem,
   DecisionCard,
@@ -14,9 +7,10 @@ import type {
   Snapshot,
 } from "../api/types";
 import { feature, sha, simpleProject, ulid } from "./fixtures";
+import { REVIEW_NEED, tellLantern } from "./showcaseStory";
 
-const NOW = "2026-02-10T15:00:00.000Z";
-const HOST = "h-01h0000000000000000000000";
+const NOW = "2026-12-10T15:00:00.000Z";
+const HOST = "h-01h0000000000000000004desk";
 const READER = ulid(801);
 const RATES = ulid(802);
 const NOTES = ulid(803);
@@ -69,7 +63,7 @@ const CONFLICT_CARD: DecisionCard = {
 
 const CONFLICT: DecisionState = {
   id: ulid(811),
-  node: "sync",
+  node: "sync/conflicts",
   card: CONFLICT_CARD,
   mode: "ask",
   lifecycle: "open",
@@ -84,16 +78,16 @@ const CONFLICT_NEED: NeedsYouItem = {
   id: "decide:sync-conflicts",
   kind: "decide",
   project: "lantern",
-  node: "sync",
+  node: "sync/conflicts",
   source: CONFLICT.id,
   question: CONFLICT_CARD.question,
-  since: "2026-02-10T14:48:00.000Z",
+  since: "2026-12-10T14:48:00.000Z",
   stalled_agents: 1,
   waiting_minutes: 12,
   weight_x2: 2,
   score_x2: 24,
   reason: "1 agent waiting · 12m",
-  unblocks: [],
+  unblocks: ["sync/offline"],
   revision: sha(0xa2),
 };
 
@@ -136,7 +130,7 @@ function lantern(): ProjectState {
         host: HOST,
         harness: "claude_code",
         last_event: ulid(821),
-        last_event_ts: "2026-02-10T14:57:00.000Z",
+        last_event_ts: "2026-12-10T14:57:00.000Z",
         current_node: "reader/typography",
         liveness: "live",
         stalled_on: [],
@@ -153,15 +147,16 @@ function lantern(): ProjectState {
         attempt: ulid(822),
         session: READER,
         last_pulse: ulid(821),
-        eta: eta("2026-02-10T14:20:00.000Z", "2026-02-10T15:20:00.000Z", "2026-02-10T15:50:00.000Z", 3600, 5400),
+        eta: eta("2026-12-10T14:20:00.000Z", "2026-12-10T15:20:00.000Z", "2026-12-10T15:50:00.000Z", 3600, 5400),
       }),
       "reader/highlights": feature({ node: "reader/highlights", title: "Highlights", slice: "Reader" }),
     },
   });
   project.activity = activity([
-    ["2026-02-10T14:57:00.000Z", "Claude Code", "radar", "Line length and spacing tuned for long reads"],
-    ["2026-02-10T14:48:00.000Z", "Claude Code", "git-branch", "Asked how two devices should settle an edit conflict"],
-    ["2026-02-10T13:40:00.000Z", "Claude Code", "check", "Finished Sync data model"],
+    ["2026-12-10T14:57:00.000Z", "Claude Code", "radar", "Line length and spacing tuned for long reads"],
+    ["2026-12-10T14:52:00.000Z", "Codex", "package", "Delivered Search saved articles"],
+    ["2026-12-10T14:48:00.000Z", "Claude Code", "git-branch", "Asked how two devices should settle an edit conflict"],
+    ["2026-12-10T13:40:00.000Z", "Claude Code", "check", "Finished Sync data model"],
   ]);
   project.stats = {
     agents_running: 1,
@@ -172,8 +167,20 @@ function lantern(): ProjectState {
     median_step_ms: 52 * 60 * 1000,
     timed_steps: 3,
     instant_excluded: 0,
-    tokens: { input: 420_000, cached: 1_800_000, output: 61_000 },
+    tokens: {
+      input: 300_000,
+      cache_write: 120_000,
+      cache_read: 1_800_000,
+      output: 61_000,
+      reasoning: 14_000,
+      coverage: "complete",
+      by_harness: [
+        { harness: "claude", input: 180_000, cache_write: 120_000, cache_read: 1_400_000, output: 40_000, requests: 64 },
+        { harness: "codex", input: 120_000, cache_write: 0, cache_read: 400_000, output: 21_000, reasoning: 14_000, requests: 22 },
+      ],
+    },
   };
+  tellLantern(project, READER);
   return project;
 }
 
@@ -192,7 +199,7 @@ function harbor(): ProjectState {
         host: HOST,
         harness: "codex",
         last_event: ulid(831),
-        last_event_ts: "2026-02-10T14:55:00.000Z",
+        last_event_ts: "2026-12-10T14:55:00.000Z",
         current_node: "rates/cache",
         liveness: "live",
         stalled_on: [],
@@ -211,14 +218,14 @@ function harbor(): ProjectState {
         last_pulse: ulid(831),
         depends_on: ["rates/carriers"],
         unblocks: ["rates/checkout"],
-        eta: eta("2026-02-10T14:10:00.000Z", "2026-02-10T15:40:00.000Z", "2026-02-10T16:10:00.000Z", 5400, 7200),
+        eta: eta("2026-12-10T14:10:00.000Z", "2026-12-10T15:40:00.000Z", "2026-12-10T16:10:00.000Z", 5400, 7200),
       }),
       "rates/checkout": feature({ node: "rates/checkout", title: "Checkout widget", slice: "Checkout", depends_on: ["rates/cache"] }),
     },
   });
   project.activity = activity([
-    ["2026-02-10T14:55:00.000Z", "Codex", "radar", "Cache hit rate 94% on the sample orders"],
-    ["2026-02-10T12:30:00.000Z", "Codex", "check", "Finished Carrier rates"],
+    ["2026-12-10T14:55:00.000Z", "Codex", "radar", "Cache hit rate 94% on the sample orders"],
+    ["2026-12-10T12:30:00.000Z", "Codex", "check", "Finished Carrier rates"],
   ]);
   return project;
 }
@@ -237,7 +244,7 @@ function fieldNotes(): ProjectState {
         host: HOST,
         harness: "claude_code",
         last_event: ulid(841),
-        last_event_ts: "2026-02-10T11:05:00.000Z",
+        last_event_ts: "2026-12-10T11:05:00.000Z",
         liveness: "quiet",
         stalled_on: [],
       },
@@ -261,7 +268,7 @@ export function buildShowcaseSnapshot(): Snapshot {
       event_set_digest: sha(0xb9),
       evaluated_at: NOW,
     },
-    needs: [CONFLICT_NEED],
+    needs: [CONFLICT_NEED, REVIEW_NEED],
     brief: {
       delivered: [
         {
@@ -309,19 +316,18 @@ export function buildShowcaseSnapshot(): Snapshot {
     preferences: {
       theme: "system",
       motion: true,
-      last_looked_at: "2026-02-10T14:00:00.000Z",
+      last_looked_at: "2026-12-10T14:00:00.000Z",
       last_looked_ids: [],
       revision: sha(0xb1),
     },
-    // A local build: neutral info only, so the screenshots carry no update row.
     update: {
       current: "0.1.0",
       channel: "dev",
       latest: "0.1.0",
       available: false,
       url: "https://github.com/Maolon/agendar/releases/tag/v0.1.0",
-      published_at: "2026-02-01T10:00:00Z",
-      checked_at: "2026-02-10T14:00:00.000Z",
+      published_at: "2026-12-01T10:00:00Z",
+      checked_at: "2026-12-10T14:00:00.000Z",
       enabled: true,
     },
   } satisfies Snapshot);

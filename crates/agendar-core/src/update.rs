@@ -1,18 +1,3 @@
-//! Update detection: is there a newer public release than this build?
-//!
-//! One conditional GET to the GitHub releases API (`/releases/latest`, which
-//! already skips drafts and pre-releases). The answer and its ETag are cached
-//! in the local data directory (`update-check.json`), never in the Vault, so a
-//! later check sends `If-None-Match` and an unchanged release costs a 304.
-//!
-//! Only a `release` build (built by the release workflow with
-//! `AGENDAR_CHANNEL=release`) is ever told an update is available. Every other
-//! build is `dev`: it may be ahead of the latest public release while its
-//! version string still matches an older one, so it only gets neutral info.
-//!
-//! Nothing here installs anything. Reading the cache never touches the network;
-//! only [`check`] does, through a [`Fetcher`] that tests replace.
-
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,45 +8,32 @@ use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::UtcTime;
 use crate::runtime::local_state::{ensure_dir, read_json_file, write_json_atomic};
 
-/// The public releases endpoint.
 pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Maolon/agendar/releases/latest";
-/// Release pages a "What's new" link may open; anything else falls back here.
 pub const RELEASES_PAGE: &str = "https://github.com/Maolon/agendar/releases";
-/// Overrides the endpoint (tests serve a fixture on a loopback port).
 pub const URL_ENV: &str = "AGENDAR_UPDATE_URL";
-/// The cache file in the local data directory.
 pub const CACHE_FILE: &str = "update-check.json";
-/// How often the app checks on its own.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-/// Stored release notes are cut to this many bytes (at a character boundary).
 pub const MAX_NOTES_BYTES: usize = 16 * 1024;
-/// A release response larger than this is refused.
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_SHORT_TEXT: usize = 200;
 const CACHE_VERSION: u8 = 1;
 
-/// The version this build reports.
 pub const fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Who built this binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    /// Built and published by the release workflow.
     Release,
-    /// Anything else: a local build, `cargo build`, a CI check.
     Dev,
 }
 
 impl Channel {
-    /// The channel compiled into this binary (`AGENDAR_CHANNEL` at build time).
     pub fn of_build() -> Self {
         Self::parse(option_env!("AGENDAR_CHANNEL"))
     }
 
-    /// Only the exact value `release` makes a release build.
     pub fn parse(value: Option<&str>) -> Self {
         match value {
             Some("release") => Self::Release,
@@ -70,7 +42,6 @@ impl Channel {
     }
 }
 
-/// Parse a release tag or version (`v0.2.0`, `0.2.0-rc.1`).
 pub fn parse_version(text: &str) -> Option<semver::Version> {
     let trimmed = text.trim();
     let bare = trimmed
@@ -80,27 +51,20 @@ pub fn parse_version(text: &str) -> Option<semver::Version> {
     semver::Version::parse(bare).ok()
 }
 
-/// SemVer precedence of two versions (build metadata ignored). `None` when
-/// either does not parse.
 pub fn compare_versions(left: &str, right: &str) -> Option<Ordering> {
     Some(parse_version(left)?.cmp_precedence(&parse_version(right)?))
 }
 
-/// Whether this build should be offered `latest`: a release build only, and
-/// only for a strictly newer version. A dev build never is.
 pub fn is_available(channel: Channel, current: &str, latest: &str) -> bool {
     channel == Channel::Release && compare_versions(latest, current) == Some(Ordering::Greater)
 }
 
-/// The latest public release, as cached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub tag: String,
-    /// The tag without its `v`.
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The release page on github.com.
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
@@ -125,8 +89,6 @@ struct GithubRelease {
     prerelease: bool,
 }
 
-/// Parse a `/releases/latest` response. A draft, a pre-release or a tag that
-/// is not a version is `Ok(None)`: there is nothing to offer.
 pub fn parse_release(body: &[u8]) -> Result<Option<Release>> {
     let raw: GithubRelease = serde_json::from_slice(body).map_err(|error| {
         AgendarError::new(
@@ -165,17 +127,14 @@ pub fn parse_release(body: &[u8]) -> Result<Option<Release>> {
     }))
 }
 
-/// Whether `url` is a page under this project's releases on github.com, the
-/// only kind of link the app opens for an update.
 pub fn is_release_page(url: &str) -> bool {
     url.strip_prefix(RELEASES_PAGE)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         && url.len() <= 300
-        // Plain path characters only: the link is handed to the system opener
-        // (`cmd /C start` on Windows), where `&`, `^` or quotes would mean more.
-        && url
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'.' | b'-' | b'_' | b'+' | b'~'))
+        && url.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'/' | b':' | b'.' | b'-' | b'_' | b'+' | b'~')
+        })
 }
 
 fn cut(text: &str, max_bytes: usize) -> String {
@@ -189,7 +148,6 @@ fn cut(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
-/// What was last learned, kept in `<data-dir>/update-check.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCache {
     pub v: u8,
@@ -216,8 +174,6 @@ pub fn cache_path(data_root: &Path) -> PathBuf {
     data_root.join(CACHE_FILE)
 }
 
-/// Read the cache. Missing, unreadable or from another version: empty. Never
-/// touches the network.
 pub fn load_cache(data_root: &Path) -> UpdateCache {
     match read_json_file::<UpdateCache>(&cache_path(data_root)) {
         Ok(Some(cache)) if cache.v == CACHE_VERSION => cache,
@@ -225,32 +181,25 @@ pub fn load_cache(data_root: &Path) -> UpdateCache {
     }
 }
 
-/// Replace the cache atomically.
 pub fn store_cache(data_root: &Path, cache: &UpdateCache) -> Result<()> {
     ensure_dir(data_root)?;
     write_json_atomic(&cache_path(data_root), cache)
 }
 
-/// One HTTP answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fetched {
-    /// 304: the cached release is still the latest.
     NotModified,
-    /// 200 with its body and ETag.
     Body {
         bytes: Vec<u8>,
         etag: Option<String>,
     },
-    /// 404: the repository has no published release yet.
     NoRelease,
 }
 
-/// The network side of a check, so tests never reach it.
 pub trait Fetcher {
     fn fetch(&self, url: &str, etag: Option<&str>) -> Result<Fetched>;
 }
 
-/// The real fetcher: HTTPS with rustls and the bundled web PKI roots.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HttpFetcher;
 
@@ -312,8 +261,6 @@ fn network_error(error: ureq::Error) -> AgendarError {
     .with_retryable(true)
 }
 
-/// The endpoint to ask: `AGENDAR_UPDATE_URL` when set (HTTPS, or plain HTTP to
-/// a loopback address only), else the public releases API.
 pub fn endpoint() -> Result<String> {
     match std::env::var(URL_ENV) {
         Ok(value) if !value.trim().is_empty() => validate_endpoint(value.trim()),
@@ -340,8 +287,6 @@ fn validate_endpoint(value: &str) -> Result<String> {
     }
 }
 
-/// Ask once and update the cache. A 304 keeps the cached release; a failure
-/// leaves the cache untouched and returns the error.
 pub fn check(
     data_root: &Path,
     fetcher: &dyn Fetcher,
@@ -349,7 +294,6 @@ pub fn check(
     now: UtcTime,
 ) -> Result<UpdateCache> {
     let mut cache = load_cache(data_root);
-    // An ETag without the release it describes cannot answer a 304.
     let etag = cache.latest.as_ref().and(cache.etag.as_deref());
     match fetcher.fetch(url, etag)? {
         Fetched::NotModified if cache.latest.is_some() => {}
@@ -367,14 +311,11 @@ pub fn check(
     Ok(cache)
 }
 
-/// What a build shows about updates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateStatus {
     pub current: String,
     pub channel: Channel,
-    /// The latest public release version, when known.
     pub latest: Option<String>,
-    /// A release build and a strictly newer release.
     pub available: bool,
     pub url: Option<String>,
     pub published_at: Option<String>,
@@ -385,8 +326,6 @@ pub struct UpdateStatus {
     pub notes: Option<String>,
 }
 
-/// The status of `current` on `channel` from a cache; `with_notes` adds the
-/// release notes.
 pub fn status(
     cache: &UpdateCache,
     channel: Channel,
@@ -411,8 +350,6 @@ pub fn status(
     }
 }
 
-/// This build's status from the cache alone (no network): what `status`
-/// commands and snapshots show.
 pub fn cached_status(data_root: &Path, with_notes: bool) -> UpdateStatus {
     status(
         &load_cache(data_root),
@@ -612,8 +549,6 @@ mod tests {
             etag: None,
         })]);
         check(root.path(), &fetcher, LATEST_RELEASE_URL, now()).expect("seed");
-        // Reading takes no fetcher at all; `agendar status` is proven offline
-        // end to end in the CLI tests.
         let cache = load_cache(root.path());
         let release = status(&cache, Channel::Release, "0.1.0", false);
         assert!(release.available);

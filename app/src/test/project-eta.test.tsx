@@ -193,7 +193,6 @@ describe("project plan and in-flight rows", () => {
     };
   }
 
-  /** The same plan as the DTO would publish it: features plus the pending call. */
   function makePlanGraph(project: ProjectState): Graph {
     const ask = Object.values(project.decisions)[0]!.id;
     return makeGraph({
@@ -258,14 +257,12 @@ describe("project plan and in-flight rows", () => {
       </ClientContext.Provider>,
     );
 
-    // The graph is fetched for the shown project; the plan list is replaced.
     await waitFor(() =>
       expect(document.querySelectorAll("[data-graph-node]")).toHaveLength(5),
     );
     const nodes = Array.from(document.querySelectorAll<HTMLElement>("[data-graph-node]")).map(
       (node) => node.dataset.graphNode,
     );
-    // Input order is preserved; the decision sits in the root column.
     expect(nodes[0]).toBe("feature:core/ask");
     const depth = (id: string) =>
       document.querySelector<HTMLElement>(`[data-graph-node="${id}"]`)?.dataset.depth;
@@ -275,13 +272,10 @@ describe("project plan and in-flight rows", () => {
     expect(depth("feature:core/menubar")).toBe("1");
     expect(depth("feature:core/wake")).toBe("2");
 
-    // The pending call is an amber "Waits for you" card in Now, and the gated
-    // step says so in the plan; nothing shows a raw host id.
     const waiting = document.querySelector<HTMLElement>(".ncard.you");
     expect(waiting?.textContent).toContain("How should answers reach idle agents?");
     expect(document.body.textContent).toContain("waits on your call");
     expect(screen.getAllByText("Wake idle agents").length).toBeGreaterThan(0);
-    // The moving step names its harness, not its host.
     expect(document.querySelector(".ncard .chip")?.textContent).toBe("Claude Code");
     expect(document.body.textContent).not.toContain("h-fixture");
     expect(document.body.textContent).toContain(
@@ -292,15 +286,13 @@ describe("project plan and in-flight rows", () => {
     );
     expect(
       screen.getByText(
-        "Agents here usually run 1.5× longer than they say, so these times are adjusted (last 6 slices, claude code).",
+        "Agents here usually take 1.5× as long as estimated (last 6 steps, claude code)",
       ),
     ).toBeInTheDocument();
   });
 
   it("keeps the agent's original claim and the applied ratio next to the calibrated ETA on the Now card", () => {
     const project = makePlanProject();
-    // Distinct agent claim and calibrated finish, plus a project-wide ratio
-    // that differs from the feature's own so the row cannot borrow it.
     project.summary.calibration = [{ harness: "claude_code", samples: 6, ratio_milli: 2000 }];
     const feature = project.features["core/menubar"]!;
     project.features["core/menubar"] = {
@@ -332,9 +324,7 @@ describe("project plan and in-flight rows", () => {
     });
     expect(calibrated).not.toEqual(original);
     const card = document.querySelector<HTMLElement>('.ncard[data-feat="core/menubar"]')!;
-    // The calibrated window is the labelled "likely" window on the time line…
     expect(card.querySelector(".ntl-win-label")?.textContent).toMatch(/^likely \d\d:\d\d–\d\d:\d\d$/);
-    // …with the agent's own claim, the feature's ratio and its evidence beside it.
     expect(card.textContent).toMatch(/Agent said \d\d:\d\d–\d\d:\d\d · adjusted 1\.5× from 6 finished steps/);
     expect(card.textContent).not.toContain("2×");
   });
@@ -350,7 +340,7 @@ describe("project plan and in-flight rows", () => {
     );
     expect(
       screen.getByText(
-        "Not enough finished slices here to adjust yet; times are what the agents say.",
+        "Not enough finished steps here to adjust yet; times are what the agents say.",
       ),
     ).toBeInTheDocument();
   });

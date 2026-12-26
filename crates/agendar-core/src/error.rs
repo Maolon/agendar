@@ -1,14 +1,7 @@
-//! Typed errors and stable public error codes.
-//!
-//! The CLI and the Tauri host map these codes to the exit codes and JSON error
-//! envelope The wire decoder only needs `Validation`
-//! today; the remaining codes are part of the shared contract.
-
 use std::fmt;
 
 pub mod details;
 
-/// Stable public error codes
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ErrorCode {
     Usage,
@@ -23,6 +16,7 @@ pub enum ErrorCode {
     Busy,
     WriterFork,
     RequestConflict,
+    Conflict,
     Timeout,
     StaleAnswer,
     Withdrawn,
@@ -47,6 +41,7 @@ impl ErrorCode {
             Self::Busy => "E_BUSY",
             Self::WriterFork => "E_WRITER_FORK",
             Self::RequestConflict => "E_REQUEST_CONFLICT",
+            Self::Conflict => "E_CONFLICT",
             Self::Timeout => "E_TIMEOUT",
             Self::StaleAnswer => "E_STALE_ANSWER",
             Self::Withdrawn => "E_WITHDRAWN",
@@ -64,8 +59,6 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Public Agendar error with an optional JSON Pointer field, stable detail code,
-/// hint and retryability flag.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct AgendarError {
@@ -166,8 +159,6 @@ impl From<std::io::Error> for AgendarError {
     }
 }
 
-/// macOS refuses a read of an evicted ("dataless") iCloud file with `EDEADLK`
-/// when the process may not download it.
 fn is_evicted_icloud_file(error: &std::io::Error) -> bool {
     cfg!(target_os = "macos") && error.raw_os_error() == Some(11)
 }

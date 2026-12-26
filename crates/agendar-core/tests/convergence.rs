@@ -1,6 +1,3 @@
-//! Convergence: arrival order, duplicate collapse, prefix parity and rebuild
-//! equality for every reviewed fixture and approved seed.
-
 mod support;
 
 use agendar_core::index::ingest::ingest;
@@ -55,8 +52,6 @@ fn permute(events: &[Event], keys: &[u64], duplicates: &[bool]) -> Vec<Event> {
 
 #[test]
 fn every_fixture_and_seed_uses_the_same_set_based_reducer() {
-    // A fixed, hand-picked set of "arbitrary" arrival schedules per fixture,
-    // on top of the proptest permutations below.
     let schedules: &[&[u64]] = &[
         &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         &[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
@@ -73,7 +68,6 @@ fn every_fixture_and_seed_uses_the_same_set_based_reducer() {
                 baseline,
                 "fixture {name} depends on arrival order"
             );
-            // Duplicate a subset: exact duplicates must collapse.
             let mut duplicated = permuted.clone();
             for (index, event) in permuted.iter().enumerate().take(3) {
                 if index % 2 == 0 {
@@ -219,7 +213,6 @@ fn incremental_index_reopen_and_rebuild_agree_at_a_fixed_time() {
         );
         drop(index);
 
-        // Reopen the same cache and ingest again: the projection is unchanged.
         let mut reopened = open_index(&scratch.local, &scratch.vault).expect("reopen");
         ingest(&scratch.vault, &mut reopened, &[], fixture.as_of).expect("re-ingest");
         let after_reopen = query_project(&reopened, fixture.as_of);
@@ -230,7 +223,6 @@ fn incremental_index_reopen_and_rebuild_agree_at_a_fixed_time() {
         );
         drop(reopened);
 
-        // A full rebuild at the same fixed time is byte-identical.
         let rebuilt = rebuild(&scratch.vault, &scratch.local, fixture.as_of).expect("rebuild");
         let after_rebuild = query_project(&rebuilt, fixture.as_of);
         assert_eq!(
@@ -253,18 +245,11 @@ fn writer_fork_fixture_keeps_quarantined_variants_out_of_every_projection() {
     );
     for event in &fixture.events {
         if let EventPayload::PlanFeature(_) = event.payload {
-            // The feature patches themselves never become features here.
             assert!(event.id.as_str().starts_with("0000000000000000000000007"));
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fix round 1: every randomized ingest prefix, delayed/duplicate schedules and
-// the transaction rollback contract.
-// ---------------------------------------------------------------------------
-
-/// Deterministic 64-bit LCG so a failing schedule is reproducible.
 fn next_seed(state: &mut u64) -> u64 {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -282,7 +267,6 @@ fn shuffled(len: usize, seed: u64) -> Vec<usize> {
     order
 }
 
-/// The full State rebuilt from the stored projections, diagnostics and meta.
 fn indexed_state(index: &agendar_core::index::Index, now: UtcTime) -> State {
     use agendar_core::model::{Diagnostic, EventId, Sha256};
     let mut projects = std::collections::BTreeMap::new();
@@ -376,7 +360,6 @@ fn every_randomized_ingest_prefix_matches_the_full_state() {
                 if present.insert(event.id.clone()) {
                     arrived.push(event.clone());
                 }
-                // A duplicate arrival is folded again but must not add variants.
                 let before = meta(&index, "generation");
                 let report =
                     ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("ingest prefix");
@@ -398,7 +381,6 @@ fn every_randomized_ingest_prefix_matches_the_full_state() {
                 );
             }
         }
-        // The whole set has arrived: reopen and rebuild agree with the reducer.
         let expected = reduced(&fixture.events, fixture.as_of);
         drop(index);
         let reopened = open_index(&scratch.local, &scratch.vault).expect("reopen");
@@ -448,7 +430,6 @@ fn a_failed_ingest_transaction_leaves_every_commit_point_unchanged() {
     let generation_before = meta(&index, "generation");
     let digest_before = meta(&index, "event_set_digest");
 
-    // A new valid event that only fails inside the write transaction.
     let pulse = support::parse_value(&serde_json::json!({
         "v": 1,
         "id": "00000000000000000000000009",
@@ -500,7 +481,6 @@ fn a_failed_ingest_transaction_leaves_every_commit_point_unchanged() {
     assert_eq!(meta(&index, "generation"), generation_before);
     assert_eq!(meta(&index, "event_set_digest"), digest_before);
 
-    // Removing the fault lets the same batch commit.
     index
         .connection()
         .execute_batch("DROP TRIGGER fail_ingest;")
@@ -508,10 +488,6 @@ fn a_failed_ingest_transaction_leaves_every_commit_point_unchanged() {
     ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("retry");
     assert!(count(&index, "SELECT COUNT(*) FROM raw_events") > raw_before);
 }
-
-// ---------------------------------------------------------------------------
-// Two hosts on one machine share one Vault through two copies.
-// ---------------------------------------------------------------------------
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -595,7 +571,6 @@ fn copy_file(source_root: &Path, target_root: &Path, relative: &Path) {
     fs::copy(&source, &target).expect("copy file");
 }
 
-/// Deterministic shuffle so a failure is reproducible without a random seed.
 fn shuffle_paths(mut values: Vec<PathBuf>, seed: u64) -> Vec<PathBuf> {
     let mut state = seed;
     for index in (1..values.len()).rev() {
@@ -632,12 +607,12 @@ fn two_vault_copies_converge_after_random_order_partial_and_duplicate_copies() {
             process_start: agendar_core::runtime::sessions::process_identity(pid)
                 .expect("process identity"),
             repo_root: repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register host A session");
     declare_sync_board(&service_a, &project, &session_a);
 
-    // The second copy starts from the same create-once manifest and event bytes.
     fs::create_dir_all(vault_b.join("projects")).expect("host B projects");
     fs::copy(vault_a.join("vault.json"), vault_b.join("vault.json")).expect("manifest copy");
     let (service_b, created) = Service::init(&vault_b, &data_b).expect("init host B");
@@ -690,7 +665,6 @@ fn two_vault_copies_converge_after_random_order_partial_and_duplicate_copies() {
     assert_eq!(project_b.decisions.len(), 1, "the ask is now complete");
     let ask_id = project_b.decisions.keys().next().expect("ask id").clone();
 
-    // The answer is authored on host B, in host B's own stream.
     let answer = service_b
         .answer_decision(
             &project,
@@ -702,8 +676,6 @@ fn two_vault_copies_converge_after_random_order_partial_and_duplicate_copies() {
         )
         .expect("answer on host B");
 
-    // The reverse direction is partial too: host A sees half of host B's
-    // answer line, then the rest, without a duplicate event.
     let operator_writer = WriterId::new(service_b.host().clone(), WriterRole::Operator);
     let answer_relative = writer_relative_path(&project, &operator_writer, 1).expect("answer path");
     let answer_bytes = fs::read(vault_b.join(&answer_relative)).expect("answer stream");
@@ -740,8 +712,6 @@ fn two_vault_copies_converge_after_random_order_partial_and_duplicate_copies() {
             .contains_key(&answer)
     );
 
-    // Copy every file in a deterministic random order, with duplicates. The
-    // union of both copies is already complete on each side after this pass.
     let mut paths = Vec::new();
     collect_relative(&vault_a, &vault_a.join("projects"), &mut paths);
     collect_relative(&vault_b, &vault_b.join("projects"), &mut paths);
@@ -752,7 +722,6 @@ fn two_vault_copies_converge_after_random_order_partial_and_duplicate_copies() {
         copy_file(&vault_a, &vault_b, relative);
         copy_file(&vault_b, &vault_a, relative);
         if index % 3 == 0 {
-            // Duplicate cloud copies are harmless and collapse by event ID.
             copy_file(&vault_a, &vault_b, relative);
         }
     }

@@ -41,7 +41,7 @@ const DEMOS: Demo[] = [
   { kind: "screenshot", body: { blob: SHOT_BLOB, alt: "Search results" } },
 ];
 
-function setup() {
+function setup(demos: Demo[] = DEMOS) {
   const client = new FakeClient(makeDeliverySnapshot());
   client.reports.set(DIFF_BLOB.sha256, { mime: "text/plain", text: EXCERPT, sha256: DIFF_BLOB.sha256 });
   client.reports.set(LOG_BLOB.sha256, {
@@ -51,7 +51,7 @@ function setup() {
   });
   client.reports.set(SHOT_BLOB.sha256, { mime: "image/png", media_token: "token-shot", sha256: SHOT_BLOB.sha256 });
   const fixture = makeDeliveryProject();
-  const delivery: DeliveryState = { ...fixture.delivery, demos: DEMOS };
+  const delivery: DeliveryState = { ...fixture.delivery, demos };
   fixture.project.deliveries[delivery.id] = delivery;
   function Harness() {
     const [open, setOpen] = useState(false);
@@ -90,17 +90,13 @@ describe("anchored send-back comments", () => {
   it("pins a diff line, a transcript line and a screenshot area, then sends them back without a reason", async () => {
     const { client, delivery } = setup();
 
-    // A diff line: the "+" on the new side of line 839.
     await addLineComment("Comment on validate.rs:839", "Why 3?");
-    // Esc cancels an open box without saving.
     await userEvent.click(screen.getByRole("button", { name: "Comment on validate.rs:838" }));
     await userEvent.type(screen.getByRole("textbox", { name: /^Comment on/ }), "draft{Escape}");
     expect(screen.queryByRole("textbox", { name: /^Comment on/ })).not.toBeInTheDocument();
 
-    // A transcript line, rendered line by line.
     await addLineComment("Comment on Transcript line 2", "Show the titles");
 
-    // A screenshot area: open it full screen, then drag a rectangle there.
     await userEvent.click(await screen.findByRole("button", { name: "Open Search results full screen" }));
     const viewer = screen.getByRole("dialog", { name: "Search results" });
     const image = await within(viewer).findByRole("img", { name: "Search results" });
@@ -122,21 +118,17 @@ describe("anchored send-back comments", () => {
     fireEvent.click(canvas);
     const areaBox = within(viewer).getByRole("textbox", { name: "Comment on an area of Search results" });
     await userEvent.type(areaBox, "Clipped{Enter}");
-    // The pin shows full screen at once; then the viewer closes.
     expect(within(viewer).getByText("3", { selector: ".cm-area .cm-pin" })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    // Numbered pins at each place, the area one on the inline preview too.
     expect(screen.getAllByText("1", { selector: ".cm-pins .cm-pin" })).toHaveLength(1);
     expect(screen.getByText("2", { selector: ".cm-pins .cm-pin" })).toHaveAttribute("title", "Show the titles");
     expect(screen.getByText("3", { selector: ".cm-area .cm-pin" })).toBeInTheDocument();
 
-    // Accept is held back while comments exist.
     expect(screen.getByRole("button", { name: /^Accept/ })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: /Send back with 3 comments/ }));
 
-    // The send-back panel lists each comment with its place.
     const list = screen.getByRole("list", { name: "Comments" });
     const items = within(list).getAllByRole("listitem");
     expect(items.map((item) => item.querySelector(".cm-loc")?.textContent)).toEqual([
@@ -145,7 +137,6 @@ describe("anchored send-back comments", () => {
       "Screenshot 1, area",
     ]);
 
-    // The reason is optional with comments.
     await userEvent.click(screen.getByRole("button", { name: "Send back with 3 comments" }));
     await waitFor(() => expect(client.order).toContain("review_delivery"));
     const review = client.calls.find((call) => call.command === "review_delivery")
@@ -173,7 +164,6 @@ describe("anchored send-back comments", () => {
   it("removes a comment from the list and needs a reason again without any", async () => {
     const { client } = setup();
     await addLineComment("Comment on validate.rs:839", "Why 3?");
-    // A deleted line comments the old side.
     await addLineComment("Comment on validate.rs:839 (old)", "Keep 2");
     await userEvent.click(screen.getByRole("button", { name: /^Send back with 2 comments/ }));
     await userEvent.click(screen.getByRole("button", { name: "Remove comment 1" }));
@@ -183,6 +173,37 @@ describe("anchored send-back comments", () => {
     await userEvent.click(screen.getByRole("button", { name: "Send back" }));
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(client.order).not.toContain("review_delivery");
+  });
+
+  it("steps across every screenshot of the delivery in one viewer, pinning each to its own demo", async () => {
+    const second = imageBlob(sha(0xd6));
+    const { client } = setup([...DEMOS, { kind: "screenshot", body: { blob: second, alt: "Empty state" } }]);
+    client.reports.set(second.sha256, { mime: "image/png", media_token: "token-second", sha256: second.sha256 });
+    await userEvent.click(await screen.findByRole("button", { name: "Open Search results full screen" }));
+    expect(within(screen.getByRole("dialog", { name: "Search results" })).getByText("1 / 2")).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    const viewer = screen.getByRole("dialog", { name: "Empty state" });
+    expect(within(viewer).getByText("2 / 2")).toBeInTheDocument();
+    const image = await within(viewer).findByRole("img", { name: "Empty state" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue({
+      left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100, x: 0, y: 0, toJSON: () => ({}),
+    });
+    const stage = viewer.querySelector<HTMLElement>(".mv-port")!;
+    fireEvent.pointerDown(stage, { button: 0, clientX: 20, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(stage, { clientX: 80, clientY: 30, pointerId: 1 });
+    fireEvent.pointerUp(stage, { clientX: 80, clientY: 30, pointerId: 1 });
+    await userEvent.type(within(viewer).getByRole("textbox", { name: "Comment on an area of Empty state" }), "Blank{Enter}");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await userEvent.click(screen.getByRole("button", { name: /Send back with 1 comment/ }));
+    expect(screen.getByRole("list", { name: "Comments" })).toHaveTextContent("Screenshot 2, area");
+    await userEvent.click(screen.getByRole("button", { name: "Send back with 1 comment" }));
+    await waitFor(() => expect(client.order).toContain("review_delivery"));
+    const request = client.calls.find((call) => call.command === "review_delivery")!.request as ReviewDeliveryRequest;
+    expect(request.comments).toEqual([
+      { anchor: { kind: "region", demo: 3, ...regionFrom({ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.3 }) }, text: "Blank" },
+    ]);
   });
 
   it("edits and deletes an area comment in the viewer, and the page's list follows", async () => {
@@ -213,7 +234,6 @@ describe("anchored send-back comments", () => {
       await userEvent.type(within(viewer).getByRole("textbox"), `${text}{Enter}`);
     }
 
-    // Pin 2 → popover → Edit.
     await userEvent.click(within(viewer).getByRole("button", { name: "Comment 2", pressed: false }));
     const popover = within(viewer).getByRole("group", { name: "Comment 2" });
     expect(within(popover).getByText("First")).toBeInTheDocument();
@@ -224,7 +244,6 @@ describe("anchored send-back comments", () => {
     await userEvent.type(field, "Cut off{Enter}");
     expect(within(viewer).getByRole("group", { name: "Comment 2" })).toHaveTextContent("Cut off");
 
-    // Delete it: the next one becomes 2, on the page too.
     await userEvent.click(within(viewer).getByRole("button", { name: "Delete" }));
     expect(within(viewer).queryByRole("group", { name: "Comment 2" })).toBeNull();
     expect(within(viewer).getAllByText("2", { selector: ".cm-area .cm-pin" })).toHaveLength(1);

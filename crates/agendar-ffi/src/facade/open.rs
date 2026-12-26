@@ -1,12 +1,3 @@
-//! `Session::open`, and whose fault a failed open is.
-//!
-//! The open runs in three stages so the error can say which side failed
-//! without anyone reading its sentence: the Vault folder and its manifest,
-//! then this device's data directory and identity, then the service over
-//! both. Every error the core raises with a detail keeps it (`vault_*` for
-//! the Vault, `local_state_*`, `identity_*` and the path details for this
-//! device). A plain file error has no detail in the core, so the stage it
-//! came from names it.
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -23,13 +14,6 @@ use super::{FfiError, Session};
 const MANIFEST: &str = "vault.json";
 
 impl Session {
-    /// Open an existing Vault as one more host. The local host identity is
-    /// created in `data_dir` when missing; a Vault is never created, so a
-    /// wrongly picked folder is an error instead of a new empty Vault.
-    ///
-    /// The data directory is checked against the Vault before the identity is
-    /// written, so a data directory inside the Vault is refused with nothing
-    /// created there.
     pub fn open(vault_dir: String, data_dir: String) -> Result<Self, FfiError> {
         let vault_dir = Path::new(&vault_dir);
         let vault = Vault::open(vault_dir).map_err(|error| vault_fault(vault_dir, error))?;
@@ -38,20 +22,15 @@ impl Session {
             .validate_against_vault_root(vault.root())
             .map_err(local_fault)?;
         HostIdentity::load_or_create(local.data_root(), SystemClock.now()).map_err(local_fault)?;
-        // The Vault was read a moment ago, so a plain file error from here on
-        // is taken to be about the data directory.
         let service = Service::open(vault.root(), local.data_root()).map_err(local_fault)?;
         Ok(Self { service })
     }
 }
 
-/// A plain file error (`E_IO` without a detail), the only kind the core
-/// cannot place.
 fn unplaced(error: &AgendarError) -> bool {
     error.code() == ErrorCode::Io && error.detail().is_none()
 }
 
-/// An error from reading the Vault folder and its manifest.
 fn vault_fault(vault_dir: &Path, error: AgendarError) -> FfiError {
     if !unplaced(&error) {
         return error.into();
@@ -67,11 +46,6 @@ fn vault_fault(vault_dir: &Path, error: AgendarError) -> FfiError {
         .into()
 }
 
-/// Why the manifest could not be read, from what its metadata says. A
-/// placeholder of the sync app is the one case the core can tell: the content
-/// is not on this device yet and a later open can succeed. Anything else (no
-/// access to the folder, offline without a placeholder flag, a failing disk)
-/// it cannot tell apart, so that is not marked retryable.
 fn manifest_read_fault(bits: Option<PlaceholderBits>) -> (&'static str, &'static str, bool) {
     match bits {
         Some(bits) if content_not_local(bits) => {
@@ -81,7 +55,6 @@ fn manifest_read_fault(bits: Option<PlaceholderBits>) -> (&'static str, &'static
     }
 }
 
-/// An error from this device's data directory.
 fn local_fault(error: AgendarError) -> FfiError {
     if !unplaced(&error) {
         return error.into();
@@ -121,7 +94,6 @@ mod tests {
                 ("vault_manifest_not_on_device", "/vault.json", true)
             );
         }
-        // The file is here in full, or its metadata cannot be read at all.
         for bits in [Some(PlaceholderBits::default()), None] {
             assert_eq!(
                 manifest_read_fault(bits),

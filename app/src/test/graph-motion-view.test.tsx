@@ -116,10 +116,8 @@ describe("pulse feed", () => {
     );
     expect(result.current.pulses.map((entry) => entry.id)).toEqual(["pulse-1"]);
     expect(result.current.flashes.has("alpha/core/one")).toBe(true);
-    // The age shown for a sync batch is the event's own timestamp.
     expect(result.current.ages["alpha/core/one"]).toBe(EVALUATED_AT);
 
-    // Same pulse arriving again (a re-delivered batch) never animates twice.
     const again = eligibleSnapshot();
     again.generation = snapshot.generation + 1;
     rerender({
@@ -130,8 +128,6 @@ describe("pulse feed", () => {
     expect(result.current.pulses).toEqual([]);
     expect(result.current.flashes.size).toBe(0);
 
-    // Motion off: ids are consumed with no animation, so enabling it later
-    // cannot replay the batch.
     const third = eligibleSnapshot();
     third.generation = again.generation + 1;
     rerender({
@@ -158,7 +154,6 @@ describe("pulse feed", () => {
         usePulseFeed(props.change, props.snapshot, props.allowed),
       { initialProps: { change: { event, seq: 1 }, snapshot, allowed: true } },
     );
-    // The snapshot is one generation behind: nothing animates yet.
     expect(result.current.pulses).toEqual([]);
     const next = eligibleSnapshot();
     next.generation = event.generation;
@@ -226,7 +221,6 @@ describe("motion preference and reduced motion", () => {
 });
 
 describe("graph motion", () => {
-  /** Record every SMIL element the view starts explicitly. */
   function stubBeginElement(): { started: Element[]; restore: () => void } {
     const proto = window.SVGElement.prototype as SVGElement & {
       beginElement?: () => void;
@@ -259,7 +253,6 @@ describe("graph motion", () => {
       const harness = graphHarness({ motion: true, pulseToken: 0, pulses: [] });
       harness.rerender({ pulseToken: 1, pulses: [pulse] });
       const first = packetAnimation("feature:core/ask->feature:core/ipc");
-      // Document-time `begin="0s"` would freeze this packet at its destination.
       expect(first?.getAttribute("begin")).toBe("indefinite");
       expect(begin.started).toEqual([first]);
 
@@ -297,7 +290,6 @@ describe("graph motion", () => {
     harness.rerender({ pulseToken: 1, pulses: [pulse] });
 
     expect(document.querySelectorAll("[data-blip]")).toHaveLength(1);
-    // core/ask has two outgoing edges: one starts now, the next 90 ms later.
     expect(document.querySelectorAll("[data-packet]")).toHaveLength(1);
     act(() => vi.advanceTimersByTime(90));
     expect(document.querySelectorAll("[data-packet]")).toHaveLength(2);
@@ -312,7 +304,6 @@ describe("graph motion", () => {
     expect(document.querySelectorAll("[data-blip]")).toHaveLength(0);
     expect(document.querySelectorAll("[data-packet]")).toHaveLength(0);
 
-    // The same batch token is never animated again on re-render.
     harness.rerender({ pulseToken: 1, pulses: [pulse] });
     expect(document.querySelectorAll("[data-blip]")).toHaveLength(0);
   });
@@ -345,7 +336,6 @@ describe("graph motion", () => {
     expect(
       document.querySelector('[data-packet="feature:core/ipc->feature:core/wake"]'),
     ).not.toBeNull();
-    // Only the released-set node blips, and only at 1050 ms.
     expect(document.querySelectorAll("[data-blip]")).toHaveLength(0);
     act(() => vi.advanceTimersByTime(700));
     const blips = [...document.querySelectorAll<HTMLElement>("[data-blip]")];
@@ -391,7 +381,6 @@ describe("graph motion", () => {
         ?.getAttribute("class") ?? "";
     await screen.findByRole("button", { name: /Menu bar triage/ });
     expect(dot()).toContain("live");
-    // A tainted feature never sweeps even while it is doing and live.
     const tainted = document.querySelector('[data-graph-node="feature:core/async"] .gd');
     expect(tainted?.getAttribute("class") ?? "").not.toContain("live");
 
@@ -434,7 +423,6 @@ describe("graph motion", () => {
     );
     const segments = [...container.querySelectorAll("i")];
     expect(segments[0]?.className).toBe("w live blink");
-    // Tainted work never breathes, even while it is doing.
     expect(segments[1]?.className).toBe("w");
   });
 

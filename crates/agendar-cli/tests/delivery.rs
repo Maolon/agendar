@@ -1,5 +1,3 @@
-//! CLI delivery, attachment upload, house rules and SessionStart context.
-
 mod support;
 
 use std::fs;
@@ -189,7 +187,6 @@ fn deliver_publishes_blobs_before_the_event_and_retries_idempotently() {
         "request-id retry never duplicates the delivery"
     );
 
-    // The projected delivery has the receipt criteria and no Seen claim.
     let service = board.env.service();
     let project = ProjectSlug::parse(PROJECT).expect("project");
     let fresh = service
@@ -251,7 +248,6 @@ fn deliver_rejects_criteria_that_do_not_match_the_receipt() {
     );
 }
 
-/// Finished work no decision asked for: no receipt, no criteria, no check.
 fn receipt_free_input(env: &CliEnv) -> PathBuf {
     let input = delivery_input(env);
     let mut value: Value = serde_json::from_slice(&fs::read(&input).expect("input")).expect("json");
@@ -374,10 +370,18 @@ fn blob_put_publishes_an_attachment_and_rejects_unsupported_media() {
         "an attachment utility writes no event"
     );
 
-    expect_error(
+    let published_mp4 = expect_success(
         &board
             .env
             .run(&["blob", "put", &file.to_string_lossy(), "--ext", "mp4"]),
+        "blob put",
+    );
+    assert_eq!(published_mp4["data"]["blob"]["ext"], "mp4");
+
+    expect_error(
+        &board
+            .env
+            .run(&["blob", "put", &file.to_string_lossy(), "--ext", "webm"]),
         "E_UNSUPPORTED",
         9,
     );
@@ -407,8 +411,6 @@ fn house_rules_appear_in_the_cli_and_session_start_context() {
     assert_eq!(rows[0]["rule"]["rule_id"], "check-bytes");
     assert_eq!(rows[0]["rule"]["text"], "Compare bytes before delivery");
 
-    // Register a Claude Code harness session bound to this test process, then
-    // call the real SessionStart shim with the same harness session id.
     let pid = std::process::id().to_string();
     let repo = board.env.repo.to_string_lossy().into_owned();
     let registered = expect_success(
@@ -473,7 +475,6 @@ fn house_rules_appear_in_the_cli_and_session_start_context() {
     assert!(context.contains("--vault"));
 }
 
-/// A tiny valid PNG (one solid colour) for option image tests.
 fn tiny_png(rgb: [u8; 3]) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
         out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
@@ -496,7 +497,6 @@ fn tiny_png(rgb: [u8; 3]) -> Vec<u8> {
         }
         !crc
     }
-    // Stored (uncompressed) deflate block holding one scanline: filter 0 + RGB.
     let raw = [0, rgb[0], rgb[1], rgb[2]];
     let mut zlib = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff];
     zlib.extend_from_slice(&raw);
@@ -576,7 +576,6 @@ fn ask_publishes_option_images_and_refuses_bad_ones_before_uploading() {
         "the local image file was published to the Vault"
     );
 
-    // A text file is not an option image.
     let note = env.repo.join("note.txt");
     fs::write(&note, b"not an image\n").expect("note");
     let bad_ext = image_card(
@@ -606,7 +605,6 @@ fn ask_publishes_option_images_and_refuses_bad_ones_before_uploading() {
         2,
     );
 
-    // An invalid card publishes nothing, not even its images.
     let fresh = env.repo.join("fresh.png");
     fs::write(&fresh, tiny_png([1, 2, 3])).expect("fresh");
     let invalid = image_card(
@@ -674,7 +672,6 @@ fn a_sent_back_delivery_reaches_the_agent_through_inbox_with_the_reason() {
     };
     assert!(reviews(&expect_success(&board.env.run(&["inbox"]), "inbox")).is_empty());
 
-    // The app's Send back button writes this event through the same service.
     let project = ProjectSlug::parse(PROJECT).expect("project");
     let node = agendar_core::model::NodePath::parse(NODE).expect("node");
     let receipt = agendar_core::model::EventId::parse(&board.receipt).expect("receipt");
@@ -722,7 +719,6 @@ fn a_sent_back_delivery_reaches_the_agent_through_inbox_with_the_reason() {
         "a review carries no ack"
     );
 
-    // Reading it leaves a delivered record that names the delivery.
     let records: Vec<Value> = board
         .env
         .event_lines()
@@ -739,8 +735,6 @@ fn a_sent_back_delivery_reaches_the_agent_through_inbox_with_the_reason() {
     );
     expect_success(&board.env.run(&["status"]), "status");
 }
-
-// --- Diff demo: hunks cut verbatim from a commit ----------------------------
 
 fn git(env: &CliEnv, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -780,8 +774,6 @@ fn numbered(change: &[(usize, &str)]) -> String {
         .collect()
 }
 
-/// A repo with two commits; the second changes a.txt in two far-apart hunks
-/// and adds b.txt. Returns the second commit's sha.
 fn diff_repo(env: &CliEnv) -> String {
     git(env, &["init", "-q"]);
     fs::write(env.repo.join("a.txt"), numbered(&[])).expect("a");
@@ -858,7 +850,6 @@ fn deliver_cuts_the_picked_hunk_verbatim_from_the_commit() {
         json!([{"path": "b.txt", "added": 2, "removed": 0}])
     );
 
-    // The excerpt is a.txt's header plus its second hunk, byte for byte.
     let shown = git(&board.env, &["show", "--format=", "--no-color", &sha]);
     let section_start = shown.find("diff --git a/a.txt").expect("a.txt section");
     let section_end = shown.find("diff --git a/b.txt").expect("b.txt section");
@@ -892,7 +883,6 @@ fn deliver_refuses_an_unknown_hunk_and_a_merge_commit() {
     let message = error["error"]["message"].as_str().expect("message");
     assert!(message.contains("has 2 hunks"), "{message}");
 
-    // A merge commit: one side branch merged with --no-ff.
     git(&board.env, &["checkout", "-q", "-b", "side"]);
     fs::write(board.env.repo.join("c.txt"), "side\n").expect("c");
     git(&board.env, &["add", "c.txt"]);
@@ -910,4 +900,135 @@ fn deliver_refuses_an_unknown_hunk_and_a_merge_commit() {
     let error = expect_error(&deliver_diff(&board, &input), "E_VALIDATION", 2);
     assert_eq!(error["error"]["field"], "/demos/0/body/commit");
     assert_eq!(board.env.count_kind("delivery"), 0);
+}
+
+#[test]
+fn elapsed_is_bound_to_the_attempt_and_the_review() {
+    use agendar_core::model::{EventId, NodePath, ReviewVerdict, UtcTime};
+    use agendar_core::vault::{Clock, SystemClock};
+    let board = board();
+    let input = receipt_free_input(&board.env);
+    let sent = expect_success(
+        &board.env.run(&[
+            "deliver",
+            "--node",
+            NODE,
+            "--attempt",
+            &board.attempt,
+            "--json",
+            &input.to_string_lossy(),
+        ]),
+        "deliver",
+    );
+    let delivery = EventId::parse(sent["data"]["event_id"].as_str().unwrap()).unwrap();
+    let service = board.env.service();
+    let project = ProjectSlug::parse(PROJECT).unwrap();
+    let (review, _) = service
+        .review_delivery(
+            &project,
+            &NodePath::parse(NODE).unwrap(),
+            &delivery,
+            ReviewVerdict::Accept,
+            None,
+            None,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let mut fresh = service.refresh(SystemClock.now(), false).unwrap();
+    let start = UtcTime::parse("2026-12-20T10:00:00.000Z").unwrap();
+    let attempt = EventId::parse(&board.attempt).unwrap();
+    for e in &mut fresh.events {
+        if e.id == attempt {
+            e.ts = start;
+        }
+        if e.id == delivery {
+            e.ts = start.add_millis(3600000);
+        }
+        if e.id == review {
+            e.ts = start.add_millis(4800000);
+        }
+    }
+    let stats = |events: &[_]| {
+        agendar_core::reduce::stats::build(
+            &fresh.state.projects[&project],
+            events,
+            start.add_millis(4800000),
+        )
+    };
+    let usage = &stats(&fresh.events).delivery_usage[&delivery];
+    assert_eq!(usage.first_ms, 3600000);
+    assert_eq!(usage.accepted_ms, Some(4800000));
+    fresh.events.retain(|e| e.id != attempt);
+    assert!(stats(&fresh.events).delivery_usage.is_empty());
+}
+
+#[test]
+fn a_delivery_keeps_its_use_in_the_unit_it_was_reported_in() {
+    use agendar_core::model::{ConsumptionScope, EventId, ResourceAction, ResourceChange, Window};
+    use agendar_core::vault::{Clock, SystemClock};
+    let board = board();
+    let service = board.env.service();
+    let project = ProjectSlug::parse(PROJECT).unwrap();
+    let attempt = EventId::parse(&board.attempt).unwrap();
+    let fresh = service.refresh(SystemClock.now(), false).unwrap();
+    let started = fresh.events.iter().find(|e| e.id == attempt).unwrap();
+    let session = started.writer.session().unwrap().clone();
+    let declare = |unit: &str| ResourceAction::Declare {
+        label: "GPU".into(),
+        unit: unit.into(),
+        window: Window::Lifetime,
+        access: "CLI".into(),
+        capability: "train".into(),
+    };
+    let change = |base: Option<&Value>, action| ResourceChange {
+        meter: "gpu".into(),
+        base: base.map(|r| EventId::parse(r["revision"].as_str().unwrap()).unwrap()),
+        reason: "report".into(),
+        action,
+    };
+    let report = |change| {
+        service
+            .report_resource(&project, &session, change, None)
+            .unwrap()
+    };
+    let declared = report(change(None, declare("CU")));
+    let used = report(change(
+        Some(&declared),
+        ResourceAction::Consume {
+            scope: Some(ConsumptionScope {
+                attempt,
+                amount: 1200,
+            }),
+            total: 1200,
+            source: "meter".into(),
+            at: SystemClock.now(),
+        },
+    ));
+    let input = receipt_free_input(&board.env);
+    let sent = expect_success(
+        &board.env.run(&[
+            "deliver",
+            "--node",
+            NODE,
+            "--attempt",
+            &board.attempt,
+            "--json",
+            &input.to_string_lossy(),
+        ]),
+        "deliver",
+    );
+    let delivery = EventId::parse(sent["data"]["event_id"].as_str().unwrap()).unwrap();
+    let usage = || {
+        let now = SystemClock.now();
+        let fresh = service.refresh(now, false).unwrap();
+        agendar_core::reduce::stats::build(&fresh.state.projects[&project], &fresh.events, now)
+            .delivery_usage[&delivery]
+            .clone()
+    };
+    assert_eq!(usage().actual["gpu"], 1200);
+    assert!(usage().units.is_empty());
+    report(change(Some(&used), declare("USD")));
+    assert_eq!(usage().actual["gpu"], 1200);
+    assert_eq!(usage().units["gpu"], "CU");
 }

@@ -14,11 +14,12 @@ async function setup() {
   const client = new FakeClient(snapshot);
   const store = new SnapshotStore(client);
   render(<App client={client} store={store} surface="main" />);
-  await screen.findByRole("heading", { name: /Since you last looked/ });
+  await screen.findByRole("heading", { name: "Now" });
   return { client, store };
 }
 
-const row = (id: string) => document.querySelector<HTMLElement>(`[data-row='need:${id}']`);
+const row = (id: string) =>
+  document.querySelector<HTMLElement>(`[data-row='need:${id}'], [data-need='${id}']`);
 const snoozes = (client: FakeClient) =>
   client.calls.filter((call) => call.command === "snooze_need").map((call) => call.request as SnoozeNeedRequest);
 
@@ -37,7 +38,6 @@ describe("snooze", () => {
     expect(request?.item_id).toBe("need-two");
     expect(await screen.findByText("Snoozed for an hour.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "1 snoozed" })).toBeInTheDocument();
-    // The selection moved on instead of staying on the hidden item.
     expect(screen.queryByRole("heading", { name: "How long should pane history be kept?" })).toBeNull();
   });
 
@@ -71,7 +71,7 @@ describe("snooze", () => {
 
     const client = new FakeClient(snapshot);
     render(<App client={client} store={new SnapshotStore(client)} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     expect(row("need-two")).toBeNull();
     expect(screen.getByRole("button", { name: "1 snoozed" })).toBeInTheDocument();
     expect(snoozes(client)).toEqual([]);
@@ -96,24 +96,19 @@ describe("snooze", () => {
   it("offers only what the default allows, and shows the time a cut choice ends", () => {
     const now = new Date(2026, 1, 10, 15, 0, 0);
     const inMinutes = (minutes: number) => new Date(now.getTime() + minutes * 60 * 1000).toISOString();
-    // No default: the three choices as they are.
     expect(snoozeOffers(undefined, now).map((offer) => [offer.choice, offer.cut])).toEqual([
       ["hour", false],
       ["tomorrow", false],
       ["week", false],
     ]);
-    // The row returns in three hours: an hour fits, tomorrow ends then, a week is the same snooze.
     const limit = inMinutes(180);
     expect(snoozeOffers(limit, now)).toEqual([
       { choice: "hour", until: snoozeEnd("hour", now), cut: false },
       { choice: "tomorrow", until: limit, cut: true },
     ]);
-    // In half an hour: one choice, at the limit.
     expect(snoozeOffers(inMinutes(30), now)).toEqual([{ choice: "hour", until: inMinutes(30), cut: true }]);
-    // The limit is now or has passed: nothing the host would refuse is offered.
     expect(snoozeOffers(inMinutes(0), now)).toEqual([]);
     expect(snoozeOffers(inMinutes(-20), now)).toEqual([]);
-    // A far default cuts nothing.
     expect(snoozeOffers(inMinutes(30 * 24 * 60), now).every((offer) => !offer.cut)).toBe(true);
   });
 
@@ -124,7 +119,7 @@ describe("snooze", () => {
     snapshot.needs.find((need) => need.id === "need-two")!.snooze_limit = limit;
     const client = new FakeClient(snapshot);
     render(<App client={client} store={new SnapshotStore(client)} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await user.click(row("need-two")!);
     await user.click(await screen.findByRole("button", { name: "Not now" }));
     const menu = within(screen.getByRole("group", { name: "Not now" }));
@@ -143,7 +138,7 @@ describe("snooze", () => {
     snapshot.needs.find((need) => need.id === "need-two")!.snooze_limit = new Date(Date.now() - 60 * 1000).toISOString();
     const client = new FakeClient(snapshot);
     render(<App client={client} store={new SnapshotStore(client)} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await user.click(row("need-two")!);
     await screen.findByRole("heading", { name: "How long should pane history be kept?" });
     expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
@@ -160,6 +155,7 @@ describe("snooze", () => {
   it("sets an item aside from the tray", async () => {
     const user = userEvent.setup();
     const snapshot = makeSnapshot();
+    snapshot.needs = snapshot.needs.filter((need) => need.id === "rescue-one");
     const client = new FakeClient(snapshot);
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="popover" />);
@@ -171,7 +167,7 @@ describe("snooze", () => {
     expect(snoozes(client)[0]?.item_id).toBe("rescue-one");
   });
 
-  it("dismisses a rescue row for good; its stopped step keeps a Details link", async () => {
+  it("dismisses a rescue row for good; its stopped step still opens from the stale list", async () => {
     const user = userEvent.setup();
     const { client } = await setup();
     await user.click(row("rescue-one")!);
@@ -186,13 +182,13 @@ describe("snooze", () => {
 
     await user.click(document.querySelector<HTMLElement>("[data-row='project:gamma']")!);
     const card = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>("[data-feat='core/one']");
+      const found = document.querySelector<HTMLElement>("[data-stale='core/one']");
       expect(found).not.toBeNull();
       return found!;
     });
     expect(document.querySelector("[data-need='rescue-one']")).toBeNull();
-    expect(within(card).getByText("Details")).toBeInTheDocument();
-    await user.click(card);
+    expect(document.querySelector("[data-feat='core/one']")).toBeNull();
+    await user.click(card.querySelector<HTMLElement>("button.stale-t")!);
     expect(await screen.findByRole("heading", { name: "Agent stopped mid-task" })).toBeInTheDocument();
     expect(screen.getByText("Dismissed")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Let another agent continue" })).toBeInTheDocument();
@@ -200,7 +196,9 @@ describe("snooze", () => {
 
   it("dismisses a rescue row from the tray with its own button", async () => {
     const user = userEvent.setup();
-    const client = new FakeClient(makeSnapshot());
+    const snapshot = makeSnapshot();
+    snapshot.needs = snapshot.needs.filter((need) => need.id === "rescue-one");
+    const client = new FakeClient(snapshot);
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="popover" />);
     const rescue = await screen.findByRole("button", { name: /Agent stopped mid-task/ });

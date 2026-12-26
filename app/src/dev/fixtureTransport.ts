@@ -1,9 +1,6 @@
-/**
- * Development-only transport: answers the typed IPC contract from an in-memory
- * fixture snapshot. Loaded only when `import.meta.env.DEV` and
- * `VITE_AGENDAR_FIXTURES=1`; a production build cannot reach this module.
- */
+import { seedResources } from "./fixtureResources";
 
+import { seedAgentsFixture } from "./fixtureAgents";
 import type {
   AnswerDecisionData,
   ApiEnvelope,
@@ -28,7 +25,23 @@ import type {
 import type { Transport } from "../api/client";
 import { buildFixtureGraph, buildFixtureSnapshot, FIXTURE_STARTED_SESSION } from "./fixtures";
 import { buildShowcaseSnapshot } from "./showcase";
+import { seedShowcaseAgents, SHOWCASE_BLOBS } from "./showcaseStory";
 import { RECEIPT_FREE_EXCERPT } from "./diffExcerpt";
+import { FixtureMailbox, isRefusal, reportAnnotations, type MailResult } from "./fixtureMail";
+import type {
+  MailEditRequest,
+  MailMarkReadRequest,
+  MailMergeTagsRequest,
+  MailHandoffActionRequest,
+  MailPostRequest,
+  MailReactRequest,
+  MailSetStatusRequest,
+  MailArchiveRequest,
+  MailDeleteRequest,
+  MailSetTagsRequest,
+} from "../api/types";
+import type { PluginAttachment, RequestWakeRequest, SetPluginAttachmentRequest, SetWakeConfigRequest, SkinId } from "../api/types";
+import { FixtureWake } from "./fixtureWake";
 
 const RISK: Record<Reversibility, number> = { easy: 0, costly: 1, irreversible: 2 };
 const RISK_NAME: Reversibility[] = ["easy", "costly", "irreversible"];
@@ -58,6 +71,7 @@ function notImplemented(command: string): ApiEnvelope<never> {
 }
 
 const NO_FILES: UsageTally = { count: 0, bytes: 0, local_bytes: 0 };
+const fixturePluginAttachments: PluginAttachment[] = [];
 
 function usageNumbers(
   eventBytes: number,
@@ -84,17 +98,12 @@ function usageNumbers(
   };
 }
 
-/**
- * Made-up sizes for the snapshot's projects, plus one archived project so the
- * "could free" column has a value. The real numbers come from the core.
- */
 function fixtureUsage(snapshot: Snapshot): StorageUsage {
   const projects = Object.values(snapshot.state.projects).map((project, index) => {
     const deliveries = Object.keys(project.deliveries).length + 2;
     const delivery: UsageTally = {
       count: deliveries * 4,
       bytes: deliveries * 612_000 + index * 37_000,
-      // The first project has attachments that are not on this computer.
       local_bytes: index === 0 ? deliveries * 250_000 : deliveries * 612_000 + index * 37_000,
     };
     const archived = project.summary.archived;
@@ -157,7 +166,6 @@ function findDecision(
   for (const project of Object.values(snapshot.state.projects)) {
     const ask = project.decisions[askId];
     if (!ask) continue;
-    // An assumption answered from the assumptions view has no Needs-you row.
     const need = snapshot.needs.find((item) => item.source === askId);
     return need ? { project, ask, need } : { project, ask };
   }
@@ -170,29 +178,23 @@ function releaseAfter(project: ProjectState, node: string): string[] {
     .map((item) => item.node);
 }
 
-/** Deterministic digest of the dev-only blobs (mirrors `fixtures.ts`). */
 function digest(n: number): string {
   return n.toString(16).padStart(2, "0").repeat(32);
 }
 
-/** Dev-only ULID-shaped id for an event this transport pretends to append. */
 function ulid(n: number): string {
   return `01J${String(Math.floor(n)).padStart(23, "0")}`;
 }
 
 let revisionCounter = 0xb0;
 
-/** A fresh deterministic-looking revision for a field or policy this fixture writes. */
 function nextRevision(): string {
   revisionCounter = (revisionCounter + 1) % 256;
   return digest(revisionCounter);
 }
 
-/**
- * Dev-only blob bodies. `read_report` returns text for transcripts/reports and
- * a media token for images; a real Vault would verify hash and size first.
- */
 const REPORT_TEXT: Record<string, { mime: string; text?: string }> = {
+  ...SHOWCASE_BLOBS,
   [digest(0x8d)]: { mime: "text/plain", text: RECEIPT_FREE_EXCERPT },
   [digest(0x8e)]: {
     mime: "text/plain",
@@ -257,15 +259,42 @@ function findDelivery(
 
 export function createFixtureTransport(dataset: "test" | "showcase" = "test"): Transport {
   const snapshot = dataset === "showcase" ? buildShowcaseSnapshot() : buildFixtureSnapshot();
+  if (typeof window !== "undefined") {
+    const layoutParam = new URLSearchParams(window.location.search).get("layout");
+    if (layoutParam === "studio" || layoutParam === "standard") {
+      snapshot.preferences.layout = layoutParam;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const langParam = params.get("lang");
+    if (langParam === "en" || langParam === "zh-Hans" || langParam === "zh-Hant") snapshot.preferences.language = langParam;
+    const themeParam = params.get("theme");
+    if (themeParam === "light" || themeParam === "dark") snapshot.preferences.theme = themeParam;
+    const agentsParam = params.get("agents");
+    const agendar = snapshot.state.projects.agendar;
+    if ((agentsParam === "base" || agentsParam === "full") && agendar) {
+      seedAgentsFixture(agendar, snapshot.state.evaluated_at, agentsParam === "full");
+      if (agendar.stats) agendar.stats.running_elapsed_ms = 720000;
+    }
+    const lantern = snapshot.state.projects.lantern;
+    if (dataset === "showcase" && agentsParam === "full" && lantern) {
+      seedShowcaseAgents(lantern, snapshot.state.evaluated_at);
+    }
+  }
+  if (typeof window !== "undefined") {
+    const scenario = new URLSearchParams(window.location.search).get("resources");
+    if (scenario) seedResources(snapshot, scenario);
+  }
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const tokens = new Map<
     string,
     { askId: string; optionId: string; label: string; expiresAt: number }
   >();
   const approvals = new Map<string, unknown>();
-  /** `drop_steps` results by request id, with the payload they answered. */
-  const drops = new Map<string, { payload: string; data: { event_ids: string[] } }>();
+  const drops = new Map<string, { command: string; payload: string; data: unknown }>();
   let tokenCounter = 0;
+  const mailbox = new FixtureMailbox(ulid);
+  const wake = new FixtureWake(ulid);
+  const linked = ["agendar"];
 
   function emit(event: string, payload: unknown): void {
     for (const handler of listeners.get(event) ?? []) handler(payload);
@@ -277,7 +306,7 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
     pulses: ChangedEvent["pulses"] = [],
   ): void {
     snapshot.generation += 1;
-    snapshot.state.evaluated_at = new Date().toISOString();
+    if (dataset === "test") snapshot.state.evaluated_at = new Date().toISOString();
     snapshot.local.received_at = snapshot.state.evaluated_at;
     emit("agendar://changed", {
       v: 1,
@@ -299,9 +328,153 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
     project.summary.needs_count = project.needs_you.length;
   }
 
+  function refuse(code: string, message: string, field?: string): ApiEnvelope<never> {
+    return {
+      v: 1,
+      ok: false,
+      error: { code, message, ...(field ? { field } : {}), hint: "Refresh the project.", retryable: false },
+    };
+  }
+
+  function ownerSteps(
+    command: string,
+    input: Record<string, unknown>,
+    verb: string,
+    check: (feature: FeatureState) => [string, string] | null,
+    apply: (feature: FeatureState, event: string, at: string, note: string) => void,
+  ): ApiEnvelope<unknown> {
+    const { request_id: requestId, ...rest } = input as { request_id?: string };
+    const payload = JSON.stringify(rest);
+    const replay = drops.get(String(requestId));
+    if (replay) {
+      return replay.command === command && replay.payload === payload
+        ? ok(replay.data)
+        : refuse("E_REQUEST_CONFLICT", "This request id was already used with different input.");
+    }
+    const project = snapshot.state.projects[String(input.project)];
+    if (!project) return refuse("E_NOT_FOUND", "That project is not projected.");
+    const nodes = Array.isArray(input.nodes) ? input.nodes.map(String) : [];
+    if (!nodes.length) return refuse("E_VALIDATION", `Name at least one step to ${verb}.`, "/nodes");
+    for (const [index, node] of nodes.entries()) {
+      const feature = project.features[node];
+      if (!feature) return refuse("E_NOT_FOUND", `Feature ${node} was not found.`);
+      if (nodes.indexOf(node) !== index) {
+        return refuse("E_VALIDATION", `${node} is listed twice.`, `/nodes/${index}`);
+      }
+      const refused = check(feature);
+      if (refused) return refuse("E_VALIDATION", refused[1], `/nodes/${index}`);
+    }
+    const note = typeof input.note === "string" ? input.note.trim() : "";
+    const at = new Date().toISOString();
+    const eventIds = nodes.map((node, index) => {
+      const feature = project.features[node]!;
+      const event = ulid(Date.now() + index);
+      apply(feature, event, at, note);
+      delete feature.untouched;
+      delete feature.claim;
+      delete feature.phase;
+      delete feature.eta;
+      return event;
+    });
+    const data = { event_ids: eventIds };
+    drops.set(String(requestId), { command, payload, data });
+    publish(project.summary.slug, "local");
+    return ok(data);
+  }
+
+  function mailResult<T>(project: string, result: MailResult<T>): ApiEnvelope<unknown> {
+    if (isRefusal(result)) return refuse(result.refused.code, result.refused.message, result.refused.field);
+    publish(project, "local");
+    return ok(result);
+  }
+
   async function invoke(command: string, request: unknown): Promise<unknown> {
     const input = (request ?? {}) as Record<string, unknown>;
     switch (command) {
+      case "report_annotations": {
+        const project = String(input.project ?? "");
+        const sha256 = String(input.doc_sha256 ?? "");
+        return ok(reportAnnotations(snapshot.state.projects[project], sha256));
+      }
+      case "mail_post": {
+        const mail = input as unknown as MailPostRequest;
+        const result = mailbox.post(snapshot.state.projects[mail.project], mail, snapshot.state.projects);
+        if (!isRefusal(result) && mail.handoff && mail.handoff.to_project !== mail.project) publish(mail.handoff.to_project, "local");
+        return mailResult(mail.project, result);
+      }
+      case "mail_edit": {
+        const mail = input as unknown as MailEditRequest;
+        return mailResult(mail.project, mailbox.edit(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_react": {
+        const mail = input as unknown as MailReactRequest;
+        return mailResult(mail.project, mailbox.react(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_set_status": {
+        const mail = input as unknown as MailSetStatusRequest;
+        return mailResult(mail.project, mailbox.setStatus(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_archive": {
+        const mail = input as unknown as MailArchiveRequest;
+        return mailResult(mail.project, mailbox.archive(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_delete": {
+        const mail = input as unknown as MailDeleteRequest;
+        return mailResult(mail.project, mailbox.remove(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_mark_read": {
+        const mail = input as unknown as MailMarkReadRequest;
+        return mailResult(mail.project, mailbox.markRead(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_set_tags": {
+        const mail = input as unknown as MailSetTagsRequest;
+        return mailResult(mail.project, mailbox.setTags(snapshot.state.projects[mail.project], mail));
+      }
+      case "mail_handoff_action": {
+        const mail = input as unknown as MailHandoffActionRequest;
+        const result = mailbox.handoffAction(snapshot.state.projects, mail);
+        if (!isRefusal(result)) {
+          const handoff = Object.values(snapshot.state.projects)
+            .flatMap((project) => Object.values(project.mail ?? {}))
+            .flatMap((thread) => thread.outgoing_handoffs ?? [])
+            .find((item) => item.id === mail.handoff_id);
+          const other = handoff ? (handoff.from_project === mail.project ? handoff.to_project : handoff.from_project) : undefined;
+          if (other && other !== mail.project) publish(other, "local");
+        }
+        return mailResult(mail.project, result);
+      }
+      case "mail_merge_tags": {
+        const mail = input as unknown as MailMergeTagsRequest;
+        return mailResult(mail.project, mailbox.mergeTags(snapshot.state.projects[mail.project], mail));
+      }
+      case "request_wake": {
+        const wakeRequest = input as unknown as RequestWakeRequest;
+        return mailResult(wakeRequest.project, wake.request(snapshot.state.projects[wakeRequest.project], wakeRequest));
+      }
+      case "get_wake_config":
+        return ok(wake.read(linked));
+      case "list_standalone_plugins":
+        return ok({ packs: [], warnings: [], attachments: fixturePluginAttachments });
+      case "set_plugin_attachment": {
+        const request = input as unknown as SetPluginAttachmentRequest;
+        const index = fixturePluginAttachments.findIndex((item) => item.theme === request.theme && item.slot === request.slot);
+        if (index >= 0) fixturePluginAttachments.splice(index, 1);
+        if (request.plugin) fixturePluginAttachments.push({ theme: request.theme, slot: request.slot, plugin: request.plugin });
+        return ok({ packs: [], warnings: [], attachments: fixturePluginAttachments });
+      }
+      case "remove_standalone_plugin":
+        return ok({ packs: [], warnings: [], attachments: fixturePluginAttachments });
+      case "list_theme_packs": {
+        const injected =
+          typeof window !== "undefined"
+            ? (window as { __AGENDAR_DEV_PACKS__?: unknown }).__AGENDAR_DEV_PACKS__
+            : undefined;
+        return ok({ packs: Array.isArray(injected) ? injected : [], warnings: [] });
+      }
+      case "set_wake_config": {
+        const result = wake.write(input as unknown as SetWakeConfigRequest, linked);
+        return isRefusal(result) ? refuse(result.refused.code, result.refused.message, result.refused.field) : ok(result);
+      }
       case "get_snapshot":
         return ok(snapshot);
       case "get_setup_locations":
@@ -309,6 +482,16 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
       case "open_report":
       case "open_release":
         return ok({ opened: true });
+      case "open_url": {
+        const url = typeof input.url === "string" ? input.url : "";
+        if (!url.startsWith("https://")) {
+          return refuse("E_VALIDATION", "Only a well-formed https URL may be opened.", "/url");
+        }
+        if (typeof window !== "undefined") {
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+        return ok({ opened: true });
+      }
       case "check_updates": {
         if (!snapshot.update || snapshot.preferences.update_check === false) {
           return {
@@ -317,9 +500,6 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
             error: { code: "E_POLICY", message: "Update checks are turned off.", hint: "", retryable: false },
           };
         }
-        // Simulate the host: a "started" event at once, the result after a
-        // beat. Each check flips between "0.2.0 is out" and "up to date", so
-        // repeated Check now clicks walk the footer tag through every state.
         const before = snapshot.update;
         snapshot.update = { ...before, checking: true };
         emit("agendar://update", { v: 1, phase: "started", update: snapshot.update });
@@ -336,21 +516,26 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
         return ok({ update: snapshot.update });
       }
       case "get_bindings":
-        return ok({
-          cli_path: "/Applications/Agendar.app/Contents/MacOS/agendar",
-          bindings: [
-            { harness: "claude_code", kind: "hooks", state: "bound", found: true, path: "~/.claude/settings.json", detail: "" },
-            { harness: "codex", kind: "hooks", state: "stale", found: true, path: "~/.codex/hooks.json", detail: "" },
-            { harness: "cursor", kind: "mcp", state: "bound", found: true, path: "~/.cursor/mcp.json", detail: "" },
-            { harness: "gemini", kind: "mcp", state: "not_bound", found: true, path: "~/.gemini/settings.json", detail: "" },
-            { harness: "agy", kind: "mcp", state: "unreadable", found: true, path: "~/.gemini/config/mcp_config.json", detail: "" },
-            { harness: "opencode", kind: "mcp", state: "not_bound", found: true, path: "~/.config/opencode/opencode.json", detail: "" },
-            { harness: "pi", kind: "mcp", state: "not_bound", found: false, path: "~/.pi/agent/mcp.json", detail: "" },
-            { harness: "dsh", kind: "manual", state: "manual", found: true, detail: "" },
-          ],
-        });
+        return ok(fixtureBindings(false));
       case "set_binding":
+        if (input.action === "bind_all") return ok(fixtureBindings(true));
         return ok({ binding: { harness: "cursor", kind: "mcp", state: "bound", found: true, detail: "" } });
+      case "skill":
+        return ok({
+          skill: {
+            version: "0.2.0",
+            sha256: "a".repeat(64),
+            local: {
+              path: "~/Library/Application Support/dev.agendar.app/skills/agendar",
+              state: input.action === "install" ? "current" : "stale",
+            },
+            agents: [
+              { agent: "claude", path: "~/.claude/skills/agendar", state: "linked" },
+              { agent: "agents", path: "~/.agents/skills/agendar", state: "other_install" },
+              { agent: "agy", path: "~/.gemini/config/skills/agendar", state: "no_agent" },
+            ],
+          },
+        });
       case "test_notice":
         return ok({ sent: true });
       case "get_local_config":
@@ -548,9 +733,6 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
           }
         }
         if (found.need) dropNeed(found.need);
-        // Dev-only fixture: the answered ask releases its dependents and they
-        // start with a live session, so the demo can show the unblock moment and
-        // one real pulse. A production build never contains this module.
         const released = releaseAfter(found.project, found.ask.node);
         const at = new Date().toISOString();
         const pulses: ChangedEvent["pulses"] = [];
@@ -1006,58 +1188,90 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
           feature.field_sources.priority = event;
           feature.field_revisions.priority = nextRevision();
         }
-        // Any owner event on the step clears `untouched` for good, as in the core.
         delete feature.untouched;
         publish(project.summary.slug, "local");
         return ok({ event_id: event });
       }
-      case "drop_steps": {
-        const refuse = (code: string, message: string, field?: string): ApiEnvelope<never> => ({
-          v: 1,
-          ok: false,
-          error: { code, message, ...(field ? { field } : {}), hint: "Refresh the project.", retryable: false },
+      case "drop_steps":
+        return ownerSteps(command, input, "drop", (feature) => {
+          if (feature.progress === "dropped") return ["already_dropped", `${feature.node} is already dropped.`];
+          if (feature.progress === "done" || feature.progress === "verified") {
+            return ["already_finished", `${feature.node} is already finished.`];
+          }
+          return null;
+        }, (feature, event, at, note) => {
+          feature.progress = "dropped";
+          feature.owner_drop = { event, at, ...(note ? { note } : {}) };
         });
+      case "close_steps": {
+        const reason = input.reason === "completed" || input.reason === "superseded" ? input.reason : null;
+        if (!reason) return refuse("E_VALIDATION", "reason is completed or superseded.", "/reason");
+        const supersededBy = typeof input.superseded_by === "string" ? input.superseded_by : undefined;
+        if (supersededBy && reason !== "superseded") {
+          return refuse("E_VALIDATION", "superseded_by applies only to reason superseded.", "/superseded_by");
+        }
+        return ownerSteps(command, input, "close", (feature) => {
+          if (feature.node === supersededBy) return ["supersedes_itself", `${feature.node} cannot be superseded by itself.`];
+          if (feature.progress === "done" || feature.progress === "verified") {
+            return ["already_finished", `${feature.node} is already finished.`];
+          }
+          if (feature.progress === "dropped" && reason === "superseded") {
+            return ["already_dropped", `${feature.node} is already dropped.`];
+          }
+          return null;
+        }, (feature, event, at, note) => {
+          feature.progress = reason === "completed" ? "done" : "dropped";
+          delete feature.owner_drop;
+          feature.owner_close = {
+            event,
+            at,
+            reason,
+            ...(supersededBy ? { superseded_by: supersededBy } : {}),
+            ...(note ? { note } : {}),
+          };
+        });
+      }
+      case "reopen_steps":
+        return ownerSteps(command, input, "reopen", (feature) => {
+          const abandoned = feature.progress === "doing" && feature.claim !== undefined && feature.claim.state !== "held";
+          if (feature.progress === "dropped" || feature.owner_close || abandoned) return null;
+          if (feature.progress === "done" || feature.progress === "verified") {
+            return ["already_finished", `${feature.node} is already finished.`];
+          }
+          if (feature.progress === "doing") return ["still_held", `${feature.node} is still held by its agent.`];
+          return ["not_closed", `${feature.node} is already planned.`];
+        }, (feature) => {
+          feature.progress = "planned";
+          delete feature.owner_drop;
+          delete feature.owner_close;
+          delete feature.attempt;
+          delete feature.session;
+        });
+      case "track_window": {
         const { request_id: requestId, ...rest } = input as { request_id?: string };
         const payload = JSON.stringify(rest);
         const replay = drops.get(String(requestId));
         if (replay) {
-          return replay.payload === payload
+          return replay.command === command && replay.payload === payload
             ? ok(replay.data)
             : refuse("E_REQUEST_CONFLICT", "This request id was already used with different input.");
         }
         const project = snapshot.state.projects[String(input.project)];
         if (!project) return refuse("E_NOT_FOUND", "That project is not projected.");
-        const nodes = Array.isArray(input.nodes) ? input.nodes.map(String) : [];
-        if (!nodes.length) return refuse("E_VALIDATION", "Name at least one step to drop.", "/nodes");
-        // Every node is checked before anything changes, as the core does.
-        for (const [index, node] of nodes.entries()) {
-          const feature = project.features[node];
-          if (!feature) return refuse("E_NOT_FOUND", `Feature ${node} was not found.`);
-          if (nodes.indexOf(node) !== index) {
-            return refuse("E_VALIDATION", `${node} is listed twice.`, `/nodes/${index}`);
-          }
-          if (feature.progress === "dropped") {
-            return refuse("E_VALIDATION", `${node} is already dropped.`, `/nodes/${index}`);
-          }
-          if (feature.progress === "done" || feature.progress === "verified") {
-            return refuse("E_VALIDATION", `${node} is already finished.`, `/nodes/${index}`);
-          }
+        const node = String(input.node ?? "");
+        const title = String(input.title ?? "").trim();
+        if (!title || title.length > 80) return refuse("E_VALIDATION", "A step title must be 1..=80 characters.", "/title");
+        if (project.features[node]) return refuse("E_VALIDATION", `Step ${node} already exists.`, "/node");
+        const template = Object.values(project.features)[0];
+        if (!template) return refuse("E_NOT_FOUND", "That project has no step to model a new one on.");
+        const feature: FeatureState = { ...structuredClone(template), node, title, progress: "planned" };
+        for (const field of ["attempt", "session", "eta", "claim", "phase", "owner_drop", "owner_close", "untouched"] as const) {
+          delete (feature as unknown as Record<string, unknown>)[field];
         }
-        const note = typeof input.note === "string" ? input.note.trim() : "";
-        const at = new Date().toISOString();
-        const eventIds = nodes.map((node, index) => {
-          const feature = project.features[node]!;
-          const event = ulid(Date.now() + index);
-          feature.progress = "dropped";
-          feature.owner_drop = { event, at, ...(note ? { note } : {}) };
-          delete feature.untouched;
-          delete feature.claim;
-          delete feature.phase;
-          delete feature.eta;
-          return event;
-        });
-        const data = { event_ids: eventIds };
-        drops.set(String(requestId), { payload, data });
+        project.features[node] = feature;
+        const event = ulid(Date.now());
+        const data = { event_id: event };
+        drops.set(String(requestId), { command, payload, data });
         publish(project.summary.slug, "local");
         return ok(data);
       }
@@ -1078,7 +1292,6 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
             },
           } satisfies ApiEnvelope<never>;
         }
-        // Images are served through the media protocol by opaque token.
         return ok({ mime: "image/png", media_token: sha256, sha256 });
       }
       case "approve_check": {
@@ -1096,8 +1309,6 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
           } satisfies ApiEnvelope<never>;
         }
         const expected = String(input.expected_approval_revision ?? "");
-        // The native command parses this field as a SHA-256 revision; the
-        // fixture refuses anything else instead of hiding a placeholder token.
         if (!/^[0-9a-f]{64}$/.test(expected)) {
           return {
             v: 1,
@@ -1201,6 +1412,48 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
           snapshot.preferences.language = input.language as NonNullable<typeof snapshot.preferences.language>;
         }
         if (typeof input.notifications === "boolean") snapshot.preferences.notifications = input.notifications;
+        if (typeof input.notification_sound === "boolean") {
+          snapshot.preferences.notification_sound = input.notification_sound;
+        }
+        if (typeof input.skin === "string") {
+          const skin = input.skin;
+          const valid =
+            skin === "calm" ||
+            skin === "cozy-studio" ||
+            skin === "warm-paper" ||
+            /^pack:[a-z0-9][a-z0-9_-]{0,47}$/.test(skin);
+          if (!valid) return refuse("E_VALIDATION", "skin must be calm, cozy-studio, warm-paper or pack:<slug>.", "/skin");
+          snapshot.preferences.skin = skin as SkinId;
+        }
+        if (typeof input.studio_mode === "string") {
+          const mode = input.studio_mode;
+          if (mode !== "off" && mode !== "strip" && mode !== "room") {
+            return refuse("E_VALIDATION", "studio_mode must be off, strip or room.", "/studio_mode");
+          }
+          snapshot.preferences.studio_mode = mode;
+        }
+        if (typeof input.layout === "string") {
+          const layout = input.layout;
+          if (layout !== "standard" && layout !== "studio") {
+            return refuse("E_VALIDATION", "layout must be standard or studio.", "/layout");
+          }
+          snapshot.preferences.layout = layout;
+        }
+        if (typeof input.studio_pack === "string") {
+          const pack = input.studio_pack;
+          const valid =
+            pack === "auto" ||
+            pack === "builtin:salon" ||
+            /^pack:[a-z0-9][a-z0-9_-]{0,47}$/.test(pack);
+          if (!valid) {
+            return refuse(
+              "E_VALIDATION",
+              "studio_pack must be auto, builtin:salon or pack:<slug>.",
+              "/studio_pack",
+            );
+          }
+          snapshot.preferences.studio_pack = pack as NonNullable<typeof snapshot.preferences.studio_pack>;
+        }
         if (typeof input.update_check === "boolean") {
           snapshot.preferences.update_check = input.update_check;
           if (snapshot.update) snapshot.update = { ...snapshot.update, enabled: input.update_check };
@@ -1220,7 +1473,6 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
       case "snooze_need": {
         const itemId = String(input.item_id);
         const until = String(input.until);
-        // As the reducer does: the row carries the snooze while it lasts.
         const rows = [
           ...snapshot.needs,
           ...Object.values(snapshot.state.projects).flatMap((project) => project.needs_you),
@@ -1253,5 +1505,26 @@ export function createFixtureTransport(dataset: "test" | "showcase" = "test"): T
         set.delete(handler as (payload: unknown) => void);
       };
     },
+  };
+}
+
+function fixtureBindings(all: boolean) {
+  const bindings = [
+    { harness: "claude_code", kind: "hooks", state: "bound", found: true, path: "~/.claude/settings.json", detail: "", older_path: true },
+    { harness: "codex", kind: "hooks", state: "stale", found: true, path: "~/.codex/hooks.json", detail: "" },
+    { harness: "cursor", kind: "mcp", state: "bound", found: true, path: "~/.cursor/mcp.json", detail: "" },
+    { harness: "agy", kind: "mcp", state: "unreadable", found: true, path: "~/.gemini/config/mcp_config.json", detail: "" },
+    { harness: "opencode", kind: "mcp", state: all ? "bound" : "not_bound", found: true, path: "~/.config/opencode/opencode.json", detail: "" },
+    { harness: "pi", kind: "mcp", state: "not_bound", found: false, path: "~/.pi/agent/mcp.json", detail: "" },
+    { harness: "dsh", kind: "manual", state: "manual", found: true, detail: "" },
+  ];
+  return {
+    cli_path: "~/.local/bin/agendar",
+    bindings,
+    results: all
+      ? [
+          { harness: "opencode", result: "bound" },
+        ]
+      : undefined,
   };
 }

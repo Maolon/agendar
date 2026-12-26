@@ -1,11 +1,3 @@
-//! The answer guard every host shares: how much care one card needs, which
-//! surface may answer it, the revision an answer is bound to, and what a
-//! notice may offer.
-//!
-//! Everything here is pure: it reads reduced state and writes nothing. The
-//! checks an answer must pass before it is written live in [`answer`], the
-//! ones a review verdict must pass in [`review`].
-
 mod answer;
 mod review;
 
@@ -19,20 +11,17 @@ use crate::reduce::attention::is_active_need;
 use crate::reduce::policy::risk_scan;
 
 pub use answer::{
-    AnswerDenial, AnswerRequest, CheckedAnswer, Choice, Refusal, check_answer, find_decision,
+    AnswerDenial, AnswerRequest, AnswerStage, CheckedAnswer, Choice, Refusal, answer_guard,
+    answer_stage, check_answer, find_decision, same_as_effective,
 };
 pub use review::{
     CheckedReview, ReviewDenial, check_review, current_receipt, delivery_revision, find_delivery,
 };
 
-/// How much care answering one card takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Guard {
-    /// One tap or key on a labelled option.
     Easy,
-    /// Pick an option, then press the answer button that names it.
     Choose,
-    /// Pick an option, then confirm it deliberately.
     Confirm,
 }
 
@@ -46,41 +35,34 @@ impl Guard {
     }
 }
 
-/// Where an answer comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Surface {
-    /// The app's own card.
     App,
-    /// A button on a system notification.
     Notification,
-    /// A button on the Dynamic Island or the Live Activity.
     Island,
+    Watch,
 }
 
 impl Surface {
-    pub const ALL: [Self; 3] = [Self::App, Self::Notification, Self::Island];
+    pub const ALL: [Self; 4] = [Self::App, Self::Notification, Self::Island, Self::Watch];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::App => "app",
             Self::Notification => "notification",
             Self::Island => "island",
+            Self::Watch => "watch",
         }
     }
 }
 
-/// Whether a surface may answer a card with this guard. The app answers every
-/// card; a notification or the island answers only easy cards, and offers
-/// Open for the rest.
 pub const fn surface_allows(guard: Guard, surface: Surface) -> bool {
     match surface {
         Surface::App => true,
-        Surface::Notification | Surface::Island => matches!(guard, Guard::Easy),
+        Surface::Notification | Surface::Island | Surface::Watch => matches!(guard, Guard::Easy),
     }
 }
 
-/// Worst-case effective risk of one card, including external effects and the
-/// conservative heuristic floor.
 pub fn effective_risk(card: &DecisionCard) -> Reversibility {
     let (risk, external, _) = risk_scan(card);
     if external {
@@ -90,11 +72,6 @@ pub fn effective_risk(card: &DecisionCard) -> Reversibility {
     }
 }
 
-/// The guard enforced for one card.
-///
-/// Easy risk is only one-key when the recommendation is at least medium
-/// confidence; an easy card with a low-confidence recommendation needs an
-/// explicit choice, exactly like a costly card.
 pub fn guard_for(card: &DecisionCard) -> Guard {
     let risk = effective_risk(card);
     if risk == Reversibility::Easy
@@ -111,16 +88,10 @@ pub fn guard_for(card: &DecisionCard) -> Guard {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Revisions
-// ---------------------------------------------------------------------------
-
-/// Lowercase SHA256 of compact canonical JSON.
 pub fn revision(value: Value) -> Sha256 {
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// The revision an answer is bound to: card, policy and effective receipt.
 pub fn decision_revision(
     project: &ProjectSlug,
     decision: &DecisionState,
@@ -131,17 +102,20 @@ pub fn decision_revision(
         |id| Value::String(id.as_str().to_owned()),
     );
     let card = serde_json::to_value(&decision.card).unwrap_or(Value::Null);
-    revision(json!([
-        "decision",
-        project.as_str(),
-        decision.id.as_str(),
+    let mut parts = vec![
+        json!("decision"),
+        json!(project.as_str()),
+        json!(decision.id.as_str()),
         card,
-        policy,
-        receipt
-    ]))
+        json!(policy),
+        receipt,
+    ];
+    if let Some(applied) = &decision.applied_answer {
+        parts.push(json!(["applied", applied.as_str()]));
+    }
+    revision(Value::Array(parts))
 }
 
-/// A rescue/attention revision for the row a host displays.
 pub fn need_revision(
     need: &NeedsYouItem,
     decision: Option<&DecisionState>,
@@ -160,15 +134,8 @@ pub fn need_revision(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Notice rules
-// ---------------------------------------------------------------------------
-
-/// Most answer buttons one notice offers next to Open.
 pub const MAX_NOTICE_CHOICES: usize = 3;
 
-/// Whether a question is still open with nothing answered, replaced or
-/// withdrawn, and so may be answered from a notice at all.
 fn open_and_unanswered(decision: &DecisionState) -> bool {
     decision.lifecycle == DecisionLifecycle::Open
         && decision.effective_receipt.is_none()
@@ -176,16 +143,11 @@ fn open_and_unanswered(decision: &DecisionState) -> bool {
         && decision.withdrawn_by.is_none()
 }
 
-/// Easy, local and free of risky words: the only cards a notice answers.
 fn plainly_easy(card: &DecisionCard) -> bool {
     let (risk, external, hits) = risk_scan(card);
     risk == Reversibility::Easy && !external && hits.is_empty()
 }
 
-/// The only approval a notification may offer: easy effective risk, current
-/// recommendation with confidence med/high, still open and unanswered.
-///
-/// Returns the recommended option and its label.
 pub fn approve_eligible(
     need: &NeedsYouItem,
     decision: Option<&DecisionState>,
@@ -214,11 +176,6 @@ pub fn approve_eligible(
     Some((recommended.id.clone(), recommended.label.clone()))
 }
 
-/// Buttons a question's notice may offer: every option of an open, easy
-/// (reversible, local, no risky words) question, recommended first, at most
-/// [`MAX_NOTICE_CHOICES`]. Each button carries the option's own label, so
-/// pressing one is an explicit choice. Costly and irreversible questions offer
-/// Open only.
 pub fn choice_options(
     need: &NeedsYouItem,
     decision: Option<&DecisionState>,
@@ -242,9 +199,6 @@ pub fn choice_options(
         .collect()
 }
 
-/// Whether an item is announced at all: every open question (once per
-/// revision), even while its agent still has other work, and every rescue row.
-/// Confirm/review rows are in-app only.
 pub fn notice_eligible(need: &NeedsYouItem) -> bool {
     matches!(need.kind, NeedsKind::Decide | NeedsKind::Rescue) && is_active_need(need)
 }

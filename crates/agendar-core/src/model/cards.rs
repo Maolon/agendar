@@ -1,5 +1,3 @@
-//! Decision cards, delivery demos, criteria and evidence wire types.
-
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -64,7 +62,6 @@ pub enum ReviewVerdict {
     SendBack,
 }
 
-/// Which side of a unified diff a commented line is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffSide {
@@ -72,9 +69,6 @@ pub enum DiffSide {
     New,
 }
 
-/// Where in a delivery's demos a review comment points. Integers only: a
-/// region is in per-mille of the image (0..=1000). `quote` is the exact text
-/// of the commented line, captured by the app from the demo blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewAnchor {
@@ -87,7 +81,6 @@ pub enum ReviewAnchor {
     },
     TranscriptLine {
         demo: u8,
-        /// 1-based.
         line: u32,
         quote: String,
     },
@@ -101,7 +94,6 @@ pub enum ReviewAnchor {
 }
 
 impl ReviewAnchor {
-    /// The index of the demo this anchor points into.
     pub fn demo(&self) -> u8 {
         match self {
             Self::DiffLine { demo, .. }
@@ -189,7 +181,6 @@ impl<'de> Deserialize<'de> for ReviewAnchor {
     }
 }
 
-/// One short human comment pinned to a place in a delivery's demos.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewComment {
@@ -238,27 +229,17 @@ pub struct DecisionOption {
     pub eta: Option<EtaRange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// A picture of this option (png, jpg or webp) for visual choices; the app
-    /// shows the options' images side by side and at full size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<BlobRef>,
 }
 
-/// The reserved option id for an answer in the human's own words. No card may
-/// declare it; only a human answer may choose it.
 pub const OWN_OPTION: &str = "own";
 
-/// The option id by which the owner lets the asking agent continue a step
-/// another agent holds. It has this meaning only on a question asked by an
-/// agent that is not the step's holder, after the holder's start; chosen by
-/// the owner, it admits that agent's start (`reduce::plan::takeover_answers`).
 pub const TAKEOVER_OPTION: &str = "takeover";
 
-/// Longest own answer, in Unicode characters.
 pub const OWN_ANSWER_MAX: usize = 600;
 
 impl DecisionCard {
-    /// The option a receipt shows for an answer in the human's own words.
     pub fn own_option(&self, text: &str) -> DecisionOption {
         DecisionOption {
             id: crate::model::ids::OptionId::parse(OWN_OPTION).expect("reserved option id parses"),
@@ -368,6 +349,20 @@ impl<'de> Deserialize<'de> for OnTimeout {
     }
 }
 
+pub const MAX_CARD_MEDIA: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardMedia {
+    pub blob: BlobRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionCard {
@@ -387,6 +382,8 @@ pub struct DecisionCard {
     pub on_timeout: OnTimeout,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<CardMedia>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -438,17 +435,14 @@ pub struct RecordingDemo {
     pub poster: BlobRef,
 }
 
-/// One hunk the agent picked, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffShown {
     pub path: String,
-    /// 1-based index of the hunk within that file's diff.
     pub hunk: u32,
     pub why: String,
 }
 
-/// A changed file none of whose hunks are shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffFile {
@@ -457,8 +451,6 @@ pub struct DiffFile {
     pub removed: u32,
 }
 
-/// The core of a commit's diff: the CLI cuts the picked hunks verbatim from
-/// `git show`, so `blob` holds unified-diff text of only those hunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffDemo {
@@ -484,7 +476,6 @@ pub enum Demo {
 }
 
 impl Demo {
-    /// Every Vault blob this demo references.
     pub fn blobs(&self) -> Vec<BlobRef> {
         match self {
             Self::Screenshot(value) => vec![value.blob.clone()],

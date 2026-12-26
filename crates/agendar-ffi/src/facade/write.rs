@@ -1,12 +1,3 @@
-//! Contract v1 writes: `answer_checked` and `rescue`, and the `receipt` they
-//! lead to. `review` (the verdict on a delivery) shares their refresh, their
-//! one-at-a-time lock and their refusals from `review.rs`.
-//!
-//! Both writes refresh first, inside [`WRITE_REFRESH_BOUND`], check the
-//! request against that read with the guard every host shares
-//! (`agendar_core::guard`), and only then write through the service calls the
-//! desktop uses. A request that does not pass is refused with a typed code and
-//! nothing is written. A mobile client writes human events only.
 #![forbid(unsafe_code)]
 
 use std::sync::{Mutex, PoisonError};
@@ -29,25 +20,13 @@ use agendar_core::{AgendarError, ErrorCode};
 use super::shared::{event_id, option_id, project_slug, revision};
 use super::{Choice, FfiError, Receipt, ReceiptStep, RefusalCode, RescueAction, Session, Surface};
 
-/// How long `answer_checked` and `rescue` wait for the refresh that precedes
-/// their checks. Past it the request is refused with `refresh_timeout`.
 pub const WRITE_REFRESH_BOUND: Duration = Duration::from_millis(2_000);
 
-/// Row id prefix of the one rescue row a hand-off still resolves: two agents
-/// on one step ("Who should continue?").
 const CONTESTED_ROW: &str = "rescue:start-conflict:";
 
-/// One checked write at a time in this process, so a repeated call sees the
-/// first one's answer instead of racing it.
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
 
 impl Session {
-    /// Answer an ask after a bounded refresh and the shared rechecks:
-    /// lifecycle, `expected_revision`, guard x surface, the choice, and the
-    /// echoed label of the chosen option (on every guard, as on the desktop).
-    ///
-    /// A repeat of an answer this device already gave returns that answer's
-    /// receipt and writes nothing.
     pub fn answer_checked(
         &self,
         ask_id: String,
@@ -79,11 +58,13 @@ impl Session {
                 Surface::App => guard::Surface::App,
                 Surface::Notification => guard::Surface::Notification,
                 Surface::Island => guard::Surface::Island,
+                Surface::Watch => guard::Surface::Watch,
             },
             echo_label: Some(&echo_label),
         };
         let checked = guard::check_answer(&fresh.state, &request).map_err(denied)?;
-        self.refuse_while_waiting(&fresh, &checked.project)?;
+        let asker = find_event(&fresh, &ask).map(|event| event.writer.clone());
+        self.refuse_while_waiting(&fresh, &checked.project, asker.as_ref())?;
         let own = OptionId::parse(OWN_OPTION)?;
         let written = self
             .service
@@ -100,12 +81,6 @@ impl Session {
         self.build_receipt(&after, &written.id)
     }
 
-    /// Resolve a rescue row; returns the event id.
-    ///
-    /// `Pause` works on every rescue row. `Handoff` is accepted only on a
-    /// contested step ("Who should continue?"); a free step is open to any
-    /// agent, so there is nobody to hand it to. A repeat of an action that
-    /// already holds returns the event that made it hold and writes nothing.
     pub fn rescue(
         &self,
         project: String,
@@ -119,8 +94,6 @@ impl Session {
         let fresh = self.write_refresh()?;
         let state = self.service.project(&fresh, &slug)?;
         let Some(need) = state.needs_you.iter().find(|need| need.id == need_id) else {
-            // The row is gone. When this very action is why, say so with the
-            // event that did it; otherwise the row moved on without us.
             let here = WriterId::new(self.service.host().clone(), WriterRole::Operator);
             return held_by(&fresh, state, &need_id, action, &here).ok_or_else(|| {
                 FfiError::refused(
@@ -155,7 +128,7 @@ impl Session {
                  let an agent pick it up.",
             ));
         }
-        self.refuse_while_waiting(&fresh, &slug)?;
+        self.refuse_while_waiting(&fresh, &slug, None)?;
         let feature = need.node.as_ref().and_then(|node| state.features.get(node));
         let held = feature.and_then(|feature| match action {
             RescueAction::Pause if feature.paused => feature.field_sources.get("paused"),
@@ -181,17 +154,12 @@ impl Session {
             })
     }
 
-    /// The receipt of one answer, with how far it got. A cached read: it sees
-    /// what the last refresh or write of this session read.
     pub fn receipt(&self, answer_id: String) -> Result<Receipt, FfiError> {
         let answer = event_id("/answer_id", &answer_id)?;
         let fresh = self.service.refresh(SystemClock.now(), true)?;
         self.build_receipt(&fresh, &answer)
     }
 
-    /// The refresh before a check. Only lock waits can be bounded: a refresh
-    /// that is still waiting for another reader at the bound is a
-    /// `refresh_timeout`; one that is ingesting runs to its end.
     pub(super) fn write_refresh(&self) -> Result<Fresh, FfiError> {
         let deadline = Instant::now() + WRITE_REFRESH_BOUND;
         self.service
@@ -205,12 +173,11 @@ impl Session {
             })
     }
 
-    /// `not_synced` while a writer file of the project has not been
-    /// downloaded: another host's answer or change may be in it.
     pub(super) fn refuse_while_waiting(
         &self,
         fresh: &Fresh,
         project: &ProjectSlug,
+        asker: Option<&WriterId>,
     ) -> Result<(), FfiError> {
         let QueryResult::Health { diagnostics, .. } =
             query(&fresh.index, Query::Health, fresh.now)?
@@ -218,24 +185,36 @@ impl Session {
             return Ok(());
         };
         let prefix = format!("projects/{}/", project.as_str());
-        let waiting = diagnostics
+        let waiting: Vec<&str> = diagnostics
             .iter()
             .filter(|note| note.code == SOURCE_WAITING && note.path.starts_with(&prefix))
-            .count();
-        if waiting == 0 {
-            return Ok(());
+            .map(|note| note.path.as_str())
+            .collect();
+        let answers = waiting.iter().filter(|path| human_writer(path)).count();
+        let asking = asker.is_some_and(|asker| {
+            waiting
+                .iter()
+                .any(|path| writer_of(path).is_some_and(|writer| &writer == asker))
+        });
+        if answers > 0 {
+            return Err(FfiError::refused(
+                RefusalCode::NotSynced,
+                format!(
+                    "Answers from another device are still downloading ({answers} file(s) of \
+                     this project). Nothing was written; try again when they have downloaded."
+                ),
+            ));
         }
-        Err(FfiError::refused(
-            RefusalCode::NotSynced,
-            format!(
-                "{waiting} file(s) of this project have not downloaded yet, so another device's \
-                 answer may be missing. Nothing was written; try again when the Vault has synced."
-            ),
-        ))
+        if asking {
+            return Err(FfiError::refused(
+                RefusalCode::NotSynced,
+                "The agent's latest changes to this question are still downloading. Nothing \
+                 was written; try again when they have downloaded.",
+            ));
+        }
+        Ok(())
     }
 
-    /// The answer this device already gave to `ask` with the same choice, if
-    /// it is the one in effect.
     fn repeated_answer(&self, fresh: &Fresh, ask: &EventId, choice: &Choice) -> Option<EventId> {
         let (slug, decision) = guard::find_decision(&fresh.state, ask)?;
         if !matches!(
@@ -285,8 +264,6 @@ impl Session {
                     DecisionLifecycle::Open | DecisionLifecycle::Withdrawn
                 )
         });
-        // The agent has the answer once it acknowledged it, or started work
-        // that cites it.
         let acked_at = decision.and_then(|decision| {
             fresh
                 .events
@@ -306,6 +283,11 @@ impl Session {
             Some(decision) if effective && agent_has_it => released(project, decision),
             _ => Vec::new(),
         };
+        let agent_still_on = decision
+            .filter(|decision| effective && !agent_has_it && decision.pending_pivot)
+            .and_then(|decision| decision.applied_answer.as_ref())
+            .and_then(|earlier| project.receipts.get(earlier))
+            .map(|earlier| earlier.chose.label.clone());
         Ok(Receipt {
             answer_id: answer.as_str().to_owned(),
             ask_id: receipt.ask.as_str().to_owned(),
@@ -322,11 +304,10 @@ impl Session {
             acked_at: acked_at.map(|at| at.to_string()),
             released,
             next_need_id: next_need(fresh, &receipt.ask),
+            agent_still_on,
         })
     }
 
-    /// The Vault-relative file `event` was appended to. A writer has one file
-    /// until it seals a segment; only then are its files read to find the one.
     pub(super) fn writer_file(&self, fresh: &Fresh, event: &Event) -> Result<String, FfiError> {
         let QueryResult::Health { files, .. } = query(&fresh.index, Query::Health, fresh.now)?
         else {
@@ -362,7 +343,16 @@ impl Session {
     }
 }
 
-/// The most urgent active need that is not about `settled`, to move on to.
+fn human_writer(path: &str) -> bool {
+    writer_of(path).is_none_or(|writer| writer.is_operator())
+}
+
+fn writer_of(path: &str) -> Option<WriterId> {
+    SourcePath::from_relative_path(path)
+        .ok()
+        .map(|source| source.writer)
+}
+
 pub(super) fn next_need(fresh: &Fresh, settled: &EventId) -> Option<String> {
     fresh
         .state
@@ -379,8 +369,6 @@ pub(super) fn find_event<'a>(fresh: &'a Fresh, id: &EventId) -> Option<&'a Event
     fresh.events.iter().find(|event| &event.id == id)
 }
 
-/// Titles of the steps an answer released: the question's own step and the
-/// steps after it, without the ones already verified or dropped.
 fn released(project: &ProjectState, decision: &DecisionState) -> Vec<String> {
     let Some(step) = project.features.get(&decision.node) else {
         return Vec::new();
@@ -393,9 +381,6 @@ fn released(project: &ProjectState, decision: &DecisionState) -> Vec<String> {
         .collect()
 }
 
-/// The pause this device already wrote for a rescue row that is no longer
-/// listed (a free step leaves the list once it is paused). The pause cites the
-/// row's source event, and the row id carries that event's id.
 fn held_by(
     fresh: &Fresh,
     state: &ProjectState,
@@ -427,9 +412,7 @@ fn invalid(pointer: &str, detail: &str, message: &str) -> FfiError {
     AgendarError::validation_at(pointer, detail, message).into()
 }
 
-/// What the shared check said, as the contract spells it: a typed refusal, or
-/// `E_VALIDATION` for a request that was malformed for this card.
-fn denied(denial: AnswerDenial) -> FfiError {
+pub(super) fn denied(denial: AnswerDenial) -> FfiError {
     let refusal = |code, message: &str| FfiError::refused(code, message);
     match denial {
         AnswerDenial::Refused { refusal: why, .. } => match why {
@@ -481,9 +464,6 @@ fn denied(denial: AnswerDenial) -> FfiError {
 
 const WITHDRAWN: &str = "The agent withdrew this question or replaced it with a new one.";
 
-/// A question withdrawn between the check and the write is the `withdrawn`
-/// refusal, like one withdrawn before the check. Own words the core refuses
-/// at the write (a NUL) are about `/choice`, as the checks before name it.
 fn write_error(error: AgendarError) -> FfiError {
     match error.code() {
         ErrorCode::Withdrawn => FfiError::refused(RefusalCode::Withdrawn, WITHDRAWN),

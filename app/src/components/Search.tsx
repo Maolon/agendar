@@ -6,20 +6,24 @@ import type { Snapshot } from "../api/types";
 import {
   GROUP_CAP,
   buildSearchIndex,
+  completeTag,
   runSearch,
+  tagFragmentAt,
   type HitKind,
   type SearchHit,
   type SearchTarget,
 } from "../state/search";
+import { filterTags, unionTags } from "../state/tags";
 import { shortcut } from "../state/shortcut";
+import { PresenceSurface } from "../motion";
 import { Icon, type IconName } from "./Icon";
+import { ProjectAvatar } from "./ProjectAvatar";
 
 interface SearchProps {
   inputRef: RefObject<HTMLInputElement | null>;
   value: string;
   onChange: (text: string) => void;
   snapshot: Snapshot | null;
-  /** Open one result in its best existing view. */
   onOpen: (target: SearchTarget) => void;
 }
 
@@ -27,12 +31,14 @@ const GROUP_LABEL: Record<HitKind, MessageKey> = {
   need: "search.g.need",
   project: "search.g.project",
   step: "search.g.step",
+  thread: "search.kind.thread",
   decision: "search.g.decision",
   report: "search.g.report",
   delivery: "search.g.delivery",
 };
 
 const DEBOUNCE_MS = 60;
+const TAG_SUGGESTIONS = 8;
 
 function rowIcon(hit: SearchHit): { name: IconName; tone: string } {
   const { kind, variant } = hit.item;
@@ -56,6 +62,8 @@ function rowIcon(hit: SearchHit): { name: IconName; tone: string } {
       if (variant === "doing") return { name: "circle-dot", tone: "sr-fg" };
       if (variant === "dropped") return { name: "x", tone: "" };
       return { name: "circle-dashed", tone: "" };
+    case "thread":
+      return { name: "message-square", tone: variant === "resolved" ? "sr-green" : "" };
     case "decision":
       return { name: "git-branch", tone: "" };
     case "report":
@@ -82,11 +90,6 @@ type Row =
   | { type: "hit"; id: string; hit: SearchHit }
   | { type: "more"; id: string; kind: HitKind; count: number };
 
-/**
- * The search field and its results panel: matches across every project,
- * grouped by type, opened in place. Cmd/Ctrl-K focuses and selects the field
- * (window keyboard policy); ↑/↓ move, Enter opens, Esc closes.
- */
 export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchProps) {
   const { language } = useI18n();
   const base = useId();
@@ -97,8 +100,10 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
   const [query, setQuery] = useState(value);
   const [active, setActive] = useState(0);
   const [expanded, setExpanded] = useState<ReadonlySet<HitKind>>(new Set());
+  const [caret, setCaret] = useState<number | null>(null);
+  const [tagActive, setTagActive] = useState(0);
+  const [tagDismissed, setTagDismissed] = useState(false);
 
-  // A light debounce; clearing the field closes at once.
   useEffect(() => {
     if (!value.trim()) {
       setQuery("");
@@ -113,9 +118,16 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
     setExpanded(new Set());
   }, [query]);
 
-  // Labels inside the index follow the language.
   const index = useMemo(() => (snapshot ? buildSearchIndex(snapshot) : []), [snapshot, language]);
   const groups = useMemo(() => runSearch(index, query), [index, query]);
+  const vocab = useMemo(
+    () => (snapshot ? unionTags(Object.values(snapshot.state.projects).filter((project) => !project.summary.archived)) : []),
+    [snapshot],
+  );
+  const fragment = tagFragmentAt(value, caret ?? value.length);
+  const tagOptions = fragment && !tagDismissed ? filterTags(vocab, fragment.prefix, TAG_SUGGESTIONS) : [];
+  const suggesting = focused && !dismissed && tagOptions.length > 0;
+  const tagIndex = Math.min(tagActive, Math.max(tagOptions.length - 1, 0));
 
   const rows: Row[] = [];
   const grouped = groups.map((group) => {
@@ -134,9 +146,10 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
     return { kind: group.kind, total: group.hits.length, rows: more ? [...groupRows, more] : groupRows };
   });
 
-  const open = focused && !dismissed && value.trim().length > 0 && query.trim().length > 0;
+  const open = !suggesting && focused && !dismissed && value.trim().length > 0 && query.trim().length > 0;
   const activeIndex = Math.min(active, Math.max(rows.length - 1, 0));
   const activeRow = open ? rows[activeIndex] : undefined;
+  const tagOptionId = (index: number) => `${base}-t${index}`;
 
   useEffect(() => {
     if (!activeRow) return;
@@ -154,7 +167,6 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
     if (row.type === "more") {
       const at = rows.indexOf(row);
       setExpanded((current) => new Set(current).add(row.kind));
-      // The first newly shown row takes the place of "N more".
       setActive(at);
       return;
     }
@@ -162,8 +174,40 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
     onOpen(row.hit.item.target);
   }
 
+  function pickTag(tag: string): void {
+    if (!fragment) return;
+    const next = completeTag(value, fragment, tag);
+    onChange(next.value);
+    setCaret(next.caret);
+    setTagActive(0);
+    const input = inputRef.current;
+    if (input) {
+      input.focus();
+      window.requestAnimationFrame(() => input.setSelectionRange?.(next.caret, next.caret));
+    }
+  }
+
   function onKeyDown(event: ReactKeyboardEvent<HTMLInputElement>): void {
     if (event.nativeEvent.isComposing || event.key === "Process") return;
+    if (suggesting) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setTagActive(Math.min(Math.max(tagIndex + step, 0), tagOptions.length - 1));
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const option = tagOptions[tagIndex];
+        if (option) pickTag(option.tag);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setTagDismissed(true);
+        return;
+      }
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       setDismissed(true);
@@ -193,6 +237,7 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
   return (
     <div
       className="search-wrap"
+      data-tauri-drag-region="false"
       ref={wrapRef}
       onBlur={(event) => {
         const next = event.relatedTarget;
@@ -207,10 +252,10 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
           ref={inputRef}
           type="text"
           role="combobox"
-          aria-expanded={open}
+          aria-expanded={open || suggesting}
           aria-controls={listId}
           aria-autocomplete="list"
-          aria-activedescendant={activeRow?.id}
+          aria-activedescendant={suggesting ? tagOptionId(tagIndex) : activeRow?.id}
           placeholder={tx("search.placeholder")}
           autoComplete="off"
           spellCheck={false}
@@ -221,8 +266,12 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
           }}
           onChange={(event) => {
             setDismissed(false);
+            setTagDismissed(false);
+            setTagActive(0);
+            setCaret(event.target.selectionStart);
             onChange(event.target.value);
           }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
         />
         {value ? (
@@ -231,7 +280,6 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
             className="search-clear"
             aria-label={tx("search.clear")}
             title={tx("search.clear")}
-            // Focus stays in the field.
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               onChange("");
@@ -243,13 +291,42 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
         ) : null}
         <kbd aria-hidden="true">{shortcut("mod+k")}</kbd>
       </label>
+      <PresenceSurface open={suggesting} preset="popover">
+      {suggesting ? (
+        <div
+          className="search-panel sr-tags"
+          id={listId}
+          role="listbox"
+          aria-label={tx("search.tags")}
+          onMouseDown={(event) => event.preventDefault()}
+        >
+          <div className="sr-gh" role="presentation">
+            {tx("search.tags")}
+          </div>
+          {tagOptions.map((option, index) => (
+            <div
+              key={option.tag}
+              id={tagOptionId(index)}
+              role="option"
+              aria-selected={index === tagIndex}
+              className="sr-row sr-tag"
+              onMouseMove={() => setTagActive(index)}
+              onClick={() => pickTag(option.tag)}
+            >
+              <span className="mb-tag topic">{option.tag}</span>
+              <span className="sr-n">{option.threads}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      </PresenceSurface>
+      <PresenceSurface open={open} preset="popover">
       {open ? (
         <div
           className="search-panel"
           id={listId}
           role="listbox"
           aria-label={tx("search.results")}
-          // Clicks keep focus in the field, so the panel stays the field's popup.
           onMouseDown={(event) => event.preventDefault()}
         >
           {rows.length === 0 ? (
@@ -285,6 +362,8 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
                     }
                     const { item } = row.hit;
                     const icon = rowIcon(row.hit);
+                    const hitProject =
+                      item.target.kind === "project" ? snapshot?.state.projects[item.target.project] : undefined;
                     const ago = item.ts ? formatAgo(item.ts, anchor) : "";
                     const context = [...item.context, ago].filter(Boolean).join(" · ");
                     return (
@@ -298,7 +377,11 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
                         onMouseMove={() => setActive(index)}
                         onClick={() => activate(row)}
                       >
-                        <Icon name={icon.name} className={`sr-ic ${icon.tone}`} />
+                        {hitProject ? (
+                          <ProjectAvatar glyph={hitProject.summary.glyph} size="sm" project={hitProject.summary} />
+                        ) : (
+                          <Icon name={icon.name} className={`sr-ic ${icon.tone}`} />
+                        )}
                         <span className="sr-text">
                           <span className="sr-title">
                             <Highlighted text={item.title} ranges={row.hit.ranges} />
@@ -314,6 +397,7 @@ export function Search({ inputRef, value, onChange, snapshot, onOpen }: SearchPr
           )}
         </div>
       ) : null}
+      </PresenceSurface>
     </div>
   );
 }

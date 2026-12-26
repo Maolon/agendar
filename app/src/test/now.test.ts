@@ -23,7 +23,6 @@ function step(node: string, overrides: Partial<FeatureState> = {}): FeatureState
   };
 }
 
-/** A ULID whose time part is `iso`. */
 function ulidAt(iso: string): string {
   const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   let time = Date.parse(iso);
@@ -61,7 +60,6 @@ function finished(node: string, ts: string): ActivityItem {
   };
 }
 
-/** One project, no needs, no brief rows: each test adds what it checks. */
 function bare(features: Record<string, FeatureState>): Snapshot {
   const snapshot = makeSnapshot({ withRescue: false });
   const project = makeProject("alpha", { features });
@@ -101,7 +99,26 @@ describe("now board", () => {
     expect(stalledCount(board)).toBe(3);
   });
 
-  it("names a quiet agent when the step's session is known, and paused before quiet", () => {
+  it("separates ten released claims from real deadline and dependency risks", () => {
+    const released = (node: string, overrides: Partial<FeatureState> = {}) => step(node, {
+      progress: "doing", dormant: true, liveness: "lost", eta: { ...ETA, late_by_s: 86400 },
+      claim: { state: "free", since: ETA.anchor, last_word: ETA.anchor }, ...overrides,
+    });
+    const snapshot = bare(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [String(i), released(String(i))])));
+    const board = nowBoard(snapshot);
+    expect(stalledCount(board)).toBe(0);
+    expect(board.unattended[0]?.steps).toHaveLength(10);
+    expect(board.unattended[0]?.steps.every((row) => row.lateS === 0)).toBe(true);
+    const features = snapshot.state.projects.alpha!.features;
+    features["0"]!.deadline = ETA.anchor;
+    features.next = step("next", { progress: "planned", gate: "awaiting_upstream", depends_on: ["1"] });
+    const changed = nowBoard(snapshot);
+    expect(changed.stalled[0]?.steps.map((row) => row.feature.node)).toEqual(["0", "1"]);
+    expect(changed.stalled[0]?.steps[1]?.blocking).toBe(true);
+    expect(changed.unattended[0]?.steps).toHaveLength(8);
+  });
+
+  it("names a quiet agent and excludes intentionally paused steps", () => {
     const snapshot = bare({
       q: step("q", { progress: "doing", liveness: "quiet", session: ulid(500) }),
       p: step("p", { progress: "doing", liveness: "quiet", paused: true }),
@@ -118,7 +135,6 @@ describe("now board", () => {
     const steps = nowBoard(snapshot).stalled[0]!.steps;
     expect(Object.fromEntries(steps.map((item) => [item.feature.node, item.agent]))).toEqual({
       q: "quiet",
-      p: "paused",
     });
   });
 
@@ -137,7 +153,6 @@ describe("now board", () => {
     expect(lateText(13 * 3600 + 120)).toBe("13h");
     expect(lateText(25 * 60)).toBe("25m");
     expect(lateText(5)).toBe("1m");
-    // Same day: a clock time; this week: a weekday; later: a date.
     expect(dueText("2026-02-10T15:30:00.000Z", EVALUATED_AT)).toMatch(/\d{2}:\d{2}/);
     expect(dueText("2026-02-12T12:00:00.000Z", EVALUATED_AT)).toBe(
       new Intl.DateTimeFormat(undefined, { weekday: "short" }).format(new Date("2026-02-12T12:00:00.000Z")),
@@ -153,7 +168,6 @@ describe("now board", () => {
       }),
     );
     const steps = board.stalled[0]!.steps;
-    // Most overdue first.
     expect(steps.map((item) => [item.feature.node, item.lateS, item.due])).toEqual([
       ["passed", 86400, undefined],
       ["eta", 7200, undefined],
@@ -190,8 +204,8 @@ describe("now board", () => {
     expect(riskChips(project)).toEqual([
       {
         level: "red",
-        text: "no demo for 2d",
-        why: "No demo for 2d (limit 4h): CLI ask is started, not delivered. Clears when the agent runs agendar deliver.",
+        text: "unverified for 2d",
+        why: "No verifiable checkpoint for 2d (limit 4h): CLI ask has been running without proof or a reviewable output yet. Clears with the next reviewable delivery.",
       },
       { level: "amber", text: "9/10 on unconfirmed choices" },
       { level: "red", text: "2 slices await review" },
@@ -281,7 +295,6 @@ describe("now board", () => {
     const row = board.needs.find((item) => item.need.id === "need-one");
     expect(row?.defaultAt).toBe("2026-02-10T18:22:00.000Z");
     expect(row?.defaultLabel).toBeTruthy();
-    // core/two is not a step of alpha in this fixture: nothing is named.
     expect(row?.holds).toEqual([]);
   });
 });

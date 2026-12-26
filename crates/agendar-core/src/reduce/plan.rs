@@ -1,15 +1,8 @@
-//! Plan and progress projection: field ownership, attempts, handoff intent and
-//! feature assembly.
-//!
-//! Every plan field is resolved by field ownership: a human patch outranks every
-//! agent patch permanently; otherwise a later patch from the same writer wins by
-//! sequence, and patches from different writers resolve by the causal order `O`.
-//! Missing fields are never reset by an unrelated patch.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::event::{
-    DeadlineUpdate, Event, EventPayload, PlanFeature, ProjectDeclared, WorkProgress, WorkStatus,
+    CloseReason, DeadlineUpdate, Event, EventPayload, FeatureKind, PlanFeature, ProjectDeclared,
+    WorkProgress, WorkStatus,
 };
 use crate::model::ids::{EtaRange, EventId, Harness, HostId, NodePath, SessionId, UtcTime};
 use crate::model::state::{
@@ -18,10 +11,6 @@ use crate::model::state::{
 };
 use crate::reduce::{CausalView, FoldNote};
 
-/// What touched one step: its latest event and whether the owner wrote any.
-/// "Any event" is any event of the project that refers to the node; "the
-/// owner" is an operator writer. One test for the reducer's `untouched` rule
-/// and for `settle`'s candidates (`owed.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Touch {
     pub last: UtcTime,
@@ -47,7 +36,6 @@ impl Touch {
     }
 }
 
-/// The steps a human answered: an answer receipt from the owner is theirs.
 pub fn human_decided<'a>(
     receipts: impl Iterator<Item = &'a crate::model::state::Receipt>,
 ) -> BTreeSet<NodePath> {
@@ -57,7 +45,6 @@ pub fn human_decided<'a>(
         .collect()
 }
 
-/// One winning field patch candidate.
 #[derive(Debug, Clone)]
 pub struct Patch<T> {
     pub value: T,
@@ -69,8 +56,6 @@ pub struct Patch<T> {
 }
 
 impl<T> Patch<T> {
-    /// Ownership comparison: human beats agent; same writer beats by sequence;
-    /// different writers resolve by the causal order.
     pub fn outranks(&self, other: &Self) -> bool {
         match (self.human, other.human) {
             (true, false) => true,
@@ -101,7 +86,6 @@ fn patch<T>(value: T, event: &Event, order: usize) -> Patch<T> {
     }
 }
 
-/// Project-level declaration patch fields.
 #[derive(Debug, Default)]
 pub struct Declaration {
     pub title: Option<Patch<String>>,
@@ -147,63 +131,35 @@ impl Declaration {
     }
 }
 
-/// One attempt (`work.progress` with status `started`).
 #[derive(Debug, Clone)]
 pub struct AttemptFold {
     pub id: EventId,
     pub session: SessionId,
-    /// The session that wrote the start. `session` moves to a continuation
-    /// (`apply_session_continued`); this never changes.
     pub started_by: SessionId,
-    /// Every session this attempt has belonged to: the one that started it
-    /// and each continuation. One agent conversation.
     pub sessions: BTreeSet<SessionId>,
-    /// The deliveries on this attempt.
     pub deliveries: Vec<EventId>,
     pub harness: Harness,
     pub started_at: UtcTime,
     pub order: usize,
-    /// The ETA the agent declared when it started. Pulses update `eta` but never
-    /// rewrite this original claim; calibration samples and receipt history use
-    /// it.
-    pub start_eta: EtaRange,
-    pub eta: EtaRange,
+    pub start_eta: Option<EtaRange>,
+    pub eta: Option<EtaRange>,
     pub eta_ts: UtcTime,
     pub eta_order: usize,
     pub status: WorkStatus,
     pub status_event: Option<EventId>,
     pub status_ts: Option<UtcTime>,
-    /// `O` index and timestamp of the first `done`/`verified` completion. A
-    /// later `verified` after `done` never moves it, so one attempt yields one
-    /// calibration sample.
     pub first_completion: Option<(usize, UtcTime)>,
     pub causes: BTreeSet<EventId>,
-    /// Receipts this attempt reported as applied through `causes`/`basis`.
     pub applied: BTreeSet<EventId>,
-    /// The start event's own `refs.basis`, kept immutable: only the explicit
-    /// restart can repair a carried taint, never a later completion that cites
-    /// a receipt.
     pub start_basis: BTreeSet<EventId>,
-    /// `O` index and timestamp of every pulse that set an ETA after the start:
-    /// the agent's work signals besides its deliveries.
     pub eta_signals: Vec<(usize, UtcTime)>,
-    /// What the fold held before a `dropped`, and the drop's `O` index: a drop
-    /// ordered after the accepting review is history only (`reduce::settle`).
     pub before_drop: Option<DropUndo>,
-    /// The derived settle from this attempt's deliveries and their reviews,
-    /// filled in when the project is finalized.
     pub settle: crate::reduce::settle::Settle,
-    /// The latest event on this attempt by its session (a pulse, a delivery,
-    /// a progress event or a question on the step): the claim lease runs from
-    /// it (`reduce::claim`).
     pub last_word: (UtcTime, EventId),
-    /// Every word its own session wrote on this attempt after the start, so
-    /// a takeover can tell whether it saw them (`contested_takeovers`).
     pub words: Vec<EventId>,
+    pub reconciled_by: Option<SessionId>,
 }
 
-/// The fold state a `dropped` replaced, kept so a drop the owner's accept
-/// outranks can be undone deterministically.
 #[derive(Debug, Clone)]
 pub struct DropUndo {
     pub order: usize,
@@ -214,7 +170,6 @@ pub struct DropUndo {
 }
 
 impl AttemptFold {
-    /// Record a word from the agent on this attempt; the latest one counts.
     pub fn heard(&mut self, event: &Event) {
         if event.ts >= self.last_word.0 {
             self.last_word = (event.ts, event.id.clone());
@@ -227,8 +182,6 @@ impl AttemptFold {
         }
     }
 
-    /// The latest live delivery the owner's accept closed, when the derived
-    /// settle is done (no work signal after it, every live delivery accepted).
     pub fn accepted_at(&self) -> Option<(usize, UtcTime)> {
         if self.status == WorkStatus::Dropped {
             return None;
@@ -238,8 +191,6 @@ impl AttemptFold {
             .flatten()
     }
 
-    /// Completion time for calibration and closing waits: the earlier of the
-    /// first done/verified event and the delivery a derived done rests on.
     pub fn completion(&self) -> Option<(usize, UtcTime)> {
         match (self.first_completion, self.accepted_at()) {
             (Some(done), Some(accepted)) => Some(if accepted.1.millis() < done.1.millis() {
@@ -252,15 +203,22 @@ impl AttemptFold {
     }
 }
 
-/// End `attempt` by the owner's drop.
-fn close_by_owner(attempt: &mut AttemptFold, drop: &OwnerDropFold) {
-    attempt.status = WorkStatus::Dropped;
-    attempt.status_event = Some(drop.event.clone());
-    attempt.status_ts = Some(drop.ts);
+fn close_by_owner(attempt: &mut AttemptFold, act: &OwnerActFold, seen_finish: bool) {
+    let status = match act.kind {
+        OwnerActKind::Drop | OwnerActKind::Supersede => WorkStatus::Dropped,
+        OwnerActKind::Reopen if attempt.status == WorkStatus::Started => WorkStatus::Dropped,
+        OwnerActKind::Reopen => return,
+        OwnerActKind::Complete => match attempt.status {
+            WorkStatus::Done | WorkStatus::Verified if seen_finish => return,
+            _ => WorkStatus::Done,
+        },
+    };
+    attempt.status = status;
+    attempt.status_event = Some(act.event.clone());
+    attempt.status_ts = Some(act.ts);
     attempt.before_drop = None;
 }
 
-/// One winning `depends_on` transition, in causal order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyChange {
     pub order: usize,
@@ -268,7 +226,6 @@ pub struct DependencyChange {
     pub depends_on: Vec<NodePath>,
 }
 
-/// Per-feature fold state.
 #[derive(Debug)]
 pub struct FeatureFold {
     pub node: NodePath,
@@ -280,31 +237,37 @@ pub struct FeatureFold {
     pub priority: Option<Patch<u8>>,
     pub paused: Option<Patch<bool>>,
     pub handoff: Option<Patch<bool>>,
+    pub kind: Option<Patch<FeatureKind>>,
+    pub watch_for: Option<Patch<String>>,
+    pub heartbeat_s: Option<Patch<u32>>,
     pub depends_on: Option<Patch<Vec<NodePath>>>,
-    /// Every time a `depends_on` patch became the winning value. Human waits
-    /// are replayed against this history so a later edit cannot rewrite a wait
-    /// that was already spent.
     pub depends_on_history: Vec<DependencyChange>,
     pub attempts: BTreeMap<EventId, AttemptFold>,
     pub current_attempt: Option<EventId>,
     pub start_conflicts: Vec<EventId>,
-    /// Every plan patch that asked for a hand-off: a start citing one is the
-    /// owner's choice, never a contested takeover.
     pub handoff_events: BTreeSet<EventId>,
     pub last_pulse: Option<(usize, EventId)>,
-    /// A `dropped` without an attempt: the step left the plan before anyone
-    /// started it. A later start brings it back.
     pub unstarted_drop: Option<EventId>,
-    /// The owner's drops of this step (`plan.dropped`), in `O`.
-    pub owner_drops: Vec<OwnerDropFold>,
+    pub owner_acts: Vec<OwnerActFold>,
+    pub owner_ruling: Option<OwnerActFold>,
+    pub reopened: Option<EventId>,
 }
 
-/// One `plan.dropped` on a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerActKind {
+    Drop,
+    Complete,
+    Supersede,
+    Reopen,
+}
+
 #[derive(Debug, Clone)]
-pub struct OwnerDropFold {
+pub struct OwnerActFold {
     pub event: EventId,
     pub ts: UtcTime,
+    pub kind: OwnerActKind,
     pub note: Option<String>,
+    pub superseded_by: Option<NodePath>,
 }
 
 impl Default for FeatureFold {
@@ -319,6 +282,9 @@ impl Default for FeatureFold {
             priority: None,
             paused: None,
             handoff: None,
+            kind: None,
+            watch_for: None,
+            heartbeat_s: None,
             depends_on: None,
             depends_on_history: Vec::new(),
             attempts: BTreeMap::new(),
@@ -327,7 +293,9 @@ impl Default for FeatureFold {
             handoff_events: BTreeSet::new(),
             last_pulse: None,
             unstarted_drop: None,
-            owner_drops: Vec::new(),
+            owner_acts: Vec::new(),
+            owner_ruling: None,
+            reopened: None,
         }
     }
 }
@@ -338,6 +306,12 @@ impl FeatureFold {
             node,
             ..Self::default()
         }
+    }
+
+    pub fn is_watch(&self) -> bool {
+        self.kind
+            .as_ref()
+            .is_some_and(|patch| patch.value.is_watch())
     }
 
     pub fn apply(&mut self, event: &Event, order: usize) {
@@ -354,6 +328,9 @@ impl FeatureFold {
             priority,
             paused,
             handoff,
+            kind,
+            watch_for,
+            heartbeat_s,
             ..
         } = body;
         if let Some(value) = title {
@@ -387,6 +364,15 @@ impl FeatureFold {
             }
             offer(&mut self.handoff, patch(*value, event, order));
         }
+        if let Some(value) = kind {
+            offer(&mut self.kind, patch(*value, event, order));
+        }
+        if let Some(value) = watch_for {
+            offer(&mut self.watch_for, patch(value.clone(), event, order));
+        }
+        if let Some(value) = heartbeat_s {
+            offer(&mut self.heartbeat_s, patch(*value, event, order));
+        }
         if let Some(value) = depends_on {
             let incoming = patch(value.clone(), event, order);
             let wins = self
@@ -418,15 +404,9 @@ impl FeatureFold {
         } = body;
         match status {
             WorkStatus::Started => {
-                let Some(eta) = eta else {
+                if eta.is_none() && !self.is_watch() {
                     return Some(FoldNote::invalid("a started attempt requires an ETA range"));
-                };
-                // A restart supersedes old work only when it explicitly cites the
-                // attempt it replaces. A causally later start that
-                // silently ignores the current attempt is rejected.
-                // An attempt the owner's drop closes need not be cited: the
-                // board shows another attempt there, and the service cites
-                // the one it shows.
+                }
                 if let Some(current) = self.current_attempt.clone()
                     && causal.before(&current, &event.id)
                     && !event.refs.causes.contains(&current)
@@ -436,6 +416,7 @@ impl FeatureFold {
                         "a restart must cite the current attempt in refs.causes",
                     ));
                 }
+                let start_eta = if self.is_watch() { None } else { *eta };
                 let attempt = AttemptFold {
                     id: event.id.clone(),
                     session: agent.session.clone(),
@@ -445,8 +426,8 @@ impl FeatureFold {
                     harness: agent.harness,
                     started_at: event.ts,
                     order,
-                    start_eta: *eta,
-                    eta: *eta,
+                    start_eta,
+                    eta: start_eta,
                     eta_ts: event.ts,
                     eta_order: order,
                     status: WorkStatus::Started,
@@ -467,12 +448,12 @@ impl FeatureFold {
                     settle: crate::reduce::settle::Settle::default(),
                     last_word: (event.ts, event.id.clone()),
                     words: Vec::new(),
+                    reconciled_by: None,
                 };
-                // A start the owner's drop closes (`settle_owner_drops`) is
-                // no start conflict: the owner settled it.
                 let closed = self.closed_by(&event.id, causal).is_some();
                 if let Some(current) = self.current_attempt.clone()
                     && !closed
+                    && !self.reopened_between(&current, &event.id, causal)
                     && !attempt.causes.contains(&current)
                     && !self.start_conflicts.contains(&current)
                 {
@@ -483,8 +464,6 @@ impl FeatureFold {
                 None
             }
             WorkStatus::Dropped if event.refs.attempt.is_none() => {
-                // Only a step nobody has started can leave the plan this way;
-                // running or finished work is dropped by its attempt.
                 if !self.attempts.is_empty() {
                     return Some(FoldNote::invalid(
                         "this step has an attempt; drop it by attempt reference",
@@ -536,52 +515,89 @@ impl FeatureFold {
                 attempt.status = *status;
                 attempt.status_event = Some(event.id.clone());
                 attempt.status_ts = Some(event.ts);
+                if !attempt.sessions.contains(&agent.session) {
+                    attempt.reconciled_by = Some(agent.session.clone());
+                }
                 None
             }
         }
     }
 
-    /// Record the owner's `plan.dropped`. Every drop of the project is
-    /// recorded before the fold starts, and none changes the fold: an agent's
-    /// event folds exactly as it would without the drop, so the drop never
-    /// makes it invalid and its place in `O` beside the drop never matters.
-    pub fn record_owner_drop(&mut self, event: &Event) {
-        let EventPayload::PlanDropped(body) = &event.payload else {
-            return;
+    pub fn record_owner_act(&mut self, event: &Event) {
+        let (kind, note, superseded_by) = match &event.payload {
+            EventPayload::PlanDropped(body) => (OwnerActKind::Drop, body.note.clone(), None),
+            EventPayload::PlanClosed(body) => match body.reason {
+                CloseReason::Completed => (OwnerActKind::Complete, body.note.clone(), None),
+                CloseReason::Superseded => (
+                    OwnerActKind::Supersede,
+                    body.note.clone(),
+                    body.superseded_by.clone(),
+                ),
+            },
+            EventPayload::PlanReopened(body) => (OwnerActKind::Reopen, body.note.clone(), None),
+            _ => return,
         };
-        self.owner_drops.push(OwnerDropFold {
+        self.owner_acts.push(OwnerActFold {
             event: event.id.clone(),
             ts: event.ts,
-            note: body.note.clone(),
+            kind,
+            note,
+            superseded_by,
         });
     }
 
-    /// The owner's drop that closes the attempt `start` began: the first one
-    /// in `O` that is not in the start's causal past. Owner > agent: only a
-    /// start that follows every drop is open.
-    pub fn closed_by(&self, start: &EventId, causal: &CausalView<'_>) -> Option<&OwnerDropFold> {
-        self.owner_drops
-            .iter()
-            .find(|drop| !causal.before(&drop.event, start))
+    fn ruling(&self, start: Option<&EventId>, causal: &CausalView<'_>) -> Option<&OwnerActFold> {
+        let mut ruling: Option<&OwnerActFold> = None;
+        for act in &self.owner_acts {
+            if start.is_some_and(|start| causal.before(&act.event, start)) {
+                continue;
+            }
+            if ruling.is_none_or(|current| current.kind != act.kind) {
+                ruling = Some(act);
+            }
+        }
+        ruling
     }
 
-    /// Apply the owner's drops once every event is folded. The step ends as
-    /// after an agent's drop, by the causal relation alone:
-    ///
-    /// - a step nobody started leaves the plan;
-    /// - an attempt a drop closes ends dropped by it, unless it had finished
-    ///   and was replaced before the drop (old history stays as it was). The
-    ///   owner's drop is never undone by an accept and outranks the agent's
-    ///   own drop;
-    /// - the step shows an open attempt when there is one (the fold's
-    ///   current attempt, else the latest open one), else the earliest
-    ///   closed attempt that no other attempt replaced.
+    pub fn closed_by(&self, start: &EventId, causal: &CausalView<'_>) -> Option<&OwnerActFold> {
+        self.ruling(Some(start), causal)
+    }
+
+    fn reopened_between(
+        &self,
+        current: &EventId,
+        start: &EventId,
+        causal: &CausalView<'_>,
+    ) -> bool {
+        self.owner_acts.iter().any(|act| {
+            act.kind == OwnerActKind::Reopen
+                && !causal.before(&act.event, current)
+                && causal.before(&act.event, start)
+        })
+    }
+
     pub fn settle_owner_drops(&mut self, causal: &CausalView<'_>) {
-        let Some(first) = self.owner_drops.first().cloned() else {
+        if self.owner_acts.is_empty() {
             return;
-        };
+        }
         if self.attempts.is_empty() {
-            self.unstarted_drop = Some(first.event);
+            let Some(ruling) = self.ruling(None, causal).cloned() else {
+                return;
+            };
+            match ruling.kind {
+                OwnerActKind::Drop | OwnerActKind::Supersede => {
+                    self.unstarted_drop = Some(ruling.event.clone());
+                    self.owner_ruling = Some(ruling);
+                }
+                OwnerActKind::Complete => {
+                    self.unstarted_drop = None;
+                    self.owner_ruling = Some(ruling);
+                }
+                OwnerActKind::Reopen => {
+                    self.unstarted_drop = None;
+                    self.reopened = Some(ruling.event);
+                }
+            }
             return;
         }
         let replaced: BTreeSet<EventId> = self
@@ -590,27 +606,29 @@ impl FeatureFold {
             .flat_map(|attempt| attempt.causes.iter().cloned())
             .filter(|cause| self.attempts.contains_key(cause))
             .collect();
-        let closing: BTreeMap<EventId, OwnerDropFold> = self
+        let closing: BTreeMap<EventId, OwnerActFold> = self
             .attempts
             .keys()
             .filter_map(|id| Some((id.clone(), self.closed_by(id, causal)?.clone())))
             .collect();
-        // Finished and replaced before the drop: by a start the same drop
-        // does not precede.
         let history: BTreeSet<EventId> = closing
             .iter()
-            .filter(|(id, drop)| {
+            .filter(|(id, act)| {
                 self.attempts.values().any(|later| {
-                    later.causes.contains(*id) && !causal.before(&drop.event, &later.id)
+                    later.causes.contains(*id) && !causal.before(&act.event, &later.id)
                 })
             })
             .map(|(id, _)| id.clone())
             .collect();
         for attempt in self.attempts.values_mut() {
-            if let Some(drop) = closing.get(&attempt.id)
+            if let Some(act) = closing.get(&attempt.id)
                 && (attempt.status == WorkStatus::Started || !history.contains(&attempt.id))
             {
-                close_by_owner(attempt, drop);
+                let seen_finish = attempt
+                    .status_event
+                    .as_ref()
+                    .is_some_and(|finish| causal.before(finish, &act.event));
+                close_by_owner(attempt, act, seen_finish);
             }
         }
         let open = |id: &EventId| !closing.contains_key(id);
@@ -632,26 +650,49 @@ impl FeatureFold {
         if shown.is_some() {
             self.current_attempt = shown;
         }
+        let Some(current) = self.current() else {
+            return;
+        };
+        let Some(act) = closing.get(&current.id) else {
+            return;
+        };
+        if act.kind == OwnerActKind::Reopen {
+            if current.status == WorkStatus::Dropped {
+                self.reopened = Some(act.event.clone());
+                self.current_attempt = None;
+            }
+        } else if current.status_event.as_ref() == Some(&act.event) {
+            self.owner_ruling = Some(act.clone());
+        }
     }
 
-    /// Whether the owner's drop is what ended `attempt`.
     pub fn dropped_by_owner(&self, attempt: &AttemptFold) -> bool {
-        attempt.status == WorkStatus::Dropped
+        attempt.status != WorkStatus::Started
             && attempt
                 .status_event
                 .as_ref()
-                .is_some_and(|id| self.owner_drops.iter().any(|drop| &drop.event == id))
+                .is_some_and(|id| self.owner_acts.iter().any(|act| &act.event == id))
     }
 
-    /// The owner's drop that closed this step, while it is what the step
-    /// shows.
-    pub fn owner_drop(&self) -> Option<&OwnerDropFold> {
-        let closing = match self.current() {
-            None => self.unstarted_drop.as_ref(),
-            Some(attempt) if attempt.status == WorkStatus::Dropped => attempt.status_event.as_ref(),
-            Some(_) => None,
-        }?;
-        self.owner_drops.iter().find(|drop| &drop.event == closing)
+    pub fn completed_by_owner(&self, attempt: &AttemptFold) -> bool {
+        attempt.status == WorkStatus::Done
+            && attempt.status_event.as_ref().is_some_and(|id| {
+                self.owner_acts
+                    .iter()
+                    .any(|act| &act.event == id && act.kind == OwnerActKind::Complete)
+            })
+    }
+
+    pub fn owner_drop(&self) -> Option<&OwnerActFold> {
+        self.owner_ruling
+            .as_ref()
+            .filter(|act| act.kind == OwnerActKind::Drop)
+    }
+
+    pub fn owner_close(&self) -> Option<&OwnerActFold> {
+        self.owner_ruling
+            .as_ref()
+            .filter(|act| matches!(act.kind, OwnerActKind::Complete | OwnerActKind::Supersede))
     }
 
     pub fn apply_pulse(&mut self, event: &Event, order: usize) {
@@ -662,13 +703,14 @@ impl FeatureFold {
             return;
         }
         self.heard(event);
-        if body.eta.is_some()
+        if !self.is_watch()
+            && body.eta.is_some()
             && let Some(attempt_id) = event.refs.attempt.clone()
             && let Some(attempt) = self.attempts.get_mut(&attempt_id)
             && attempt.status == WorkStatus::Started
             && let Some(eta) = body.eta
         {
-            attempt.eta = eta;
+            attempt.eta = Some(eta);
             attempt.eta_ts = event.ts;
             attempt.eta_order = order;
             attempt.eta_signals.push((order, event.ts));
@@ -682,8 +724,6 @@ impl FeatureFold {
         }
     }
 
-    /// Credit an agent event on this step to the attempt it is on: the one it
-    /// names, else the current attempt when the writer is its session.
     pub fn heard(&mut self, event: &Event) {
         if event.writer.is_operator() {
             return;
@@ -709,7 +749,6 @@ impl FeatureFold {
     }
 }
 
-/// Resolved plan fields for one feature.
 #[derive(Debug, Clone)]
 pub struct FeatureFields {
     pub title: String,
@@ -720,6 +759,9 @@ pub struct FeatureFields {
     pub priority: u8,
     pub paused: bool,
     pub handoff: bool,
+    pub kind: FeatureKind,
+    pub watch_for: Option<String>,
+    pub heartbeat_s: Option<u32>,
     pub depends_on: Vec<NodePath>,
     pub field_sources: BTreeMap<String, EventId>,
     pub complete: bool,
@@ -728,7 +770,6 @@ pub struct FeatureFields {
     pub handoff_pending: bool,
 }
 
-/// Resolve the winning plan fields, including handoff intent consumption.
 pub fn fields(fold: &FeatureFold) -> FeatureFields {
     let mut field_sources = BTreeMap::new();
     if let Some(patch) = &fold.title {
@@ -755,13 +796,21 @@ pub fn fields(fold: &FeatureFold) -> FeatureFields {
     if let Some(patch) = &fold.handoff {
         field_sources.insert("handoff".to_owned(), patch.source.clone());
     }
+    if let Some(patch) = &fold.kind {
+        field_sources.insert("kind".to_owned(), patch.source.clone());
+    }
+    if let Some(patch) = &fold.watch_for {
+        field_sources.insert("watch_for".to_owned(), patch.source.clone());
+    }
+    if let Some(patch) = &fold.heartbeat_s {
+        field_sources.insert("heartbeat_s".to_owned(), patch.source.clone());
+    }
     if let Some(patch) = &fold.depends_on {
         field_sources.insert("depends_on".to_owned(), patch.source.clone());
     }
 
     let (handoff_event, handoff_consumed_by, handoff_pending) = match &fold.handoff {
         Some(patch) if patch.value => {
-            // Ownership is the attempt that preceded the human handoff intent.
             let owner_attempt = fold
                 .attempts
                 .values()
@@ -769,9 +818,6 @@ pub fn fields(fold: &FeatureFold) -> FeatureFields {
                 .max_by_key(|attempt| attempt.order);
             let owner = owner_attempt.map(|attempt| attempt.session.clone());
             let owner_id = owner_attempt.map(|attempt| attempt.id.clone());
-            // The winning replacement (ordinary start-conflict rules) must cite
-            // the handoff, belong to another session, and prove the previous
-            // attempt it replaces; the earliest historical start never wins.
             let consumer = fold
                 .attempts
                 .values()
@@ -795,6 +841,11 @@ pub fn fields(fold: &FeatureFold) -> FeatureFields {
         None => (None, None, false),
     };
 
+    let kind = fold
+        .kind
+        .as_ref()
+        .map(|patch| patch.value)
+        .unwrap_or(FeatureKind::Task);
     FeatureFields {
         title: fold
             .title
@@ -816,28 +867,29 @@ pub fn fields(fold: &FeatureFold) -> FeatureFields {
         priority: fold.priority.as_ref().map(|patch| patch.value).unwrap_or(1),
         paused: fold.paused.as_ref().is_some_and(|patch| patch.value),
         handoff: fold.handoff.as_ref().is_some_and(|patch| patch.value),
+        kind,
+        watch_for: fold.watch_for.as_ref().map(|patch| patch.value.clone()),
+        heartbeat_s: fold.heartbeat_s.as_ref().map(|patch| patch.value),
         depends_on: fold
             .depends_on
             .as_ref()
             .map(|patch| patch.value.clone())
             .unwrap_or_default(),
         field_sources,
-        complete: fold.title.is_some() && fold.slice.is_some() && fold.demo_kind.is_some(),
+        complete: fold.title.is_some()
+            && (kind.is_watch() || (fold.slice.is_some() && fold.demo_kind.is_some())),
         handoff_event,
         handoff_consumed_by,
         handoff_pending,
     }
 }
 
-/// Progress contributed by the current attempt only; old attempts never
-/// complete a restart.
-///
-/// A started attempt whose live deliveries are all accepted, with no work
-/// signal after the latest one, is done: derived, never recorded.
 pub fn progress(fold: &FeatureFold, require_human_review: bool) -> Progress {
     let Some(current) = fold.current() else {
         return if fold.unstarted_drop.is_some() {
             Progress::Dropped
+        } else if fold.owner_close().is_some() {
+            Progress::Done
         } else {
             Progress::Planned
         };
@@ -857,9 +909,6 @@ pub fn progress(fold: &FeatureFold, require_human_review: bool) -> Progress {
     }
 }
 
-/// What the board shows for one step: progress, phase, claim and the
-/// correction when that differs from the agent's last self-report. The one
-/// place a reason is attached to a shown status.
 #[derive(Debug, Clone)]
 pub struct Shown {
     pub progress: Progress,
@@ -868,11 +917,6 @@ pub struct Shown {
     pub correction: Option<Correction>,
 }
 
-/// Resolve the shown state of a step from its settle and its claim (`claim`
-/// is the outcome for a started attempt the agent still holds open).
-///
-/// Rule 1b: when the claim on a step whose live deliveries are all accepted
-/// ends (lost or silent), the owner's verdict is the last fact: done.
 pub fn shown(
     fold: &FeatureFold,
     require_human_review: bool,
@@ -912,7 +956,6 @@ pub fn shown(
     }
 }
 
-/// Upstream facts needed for gates and waits_on.
 #[derive(Debug, Default)]
 pub struct DependencyView {
     pub accepted_upstreams: BTreeMap<NodePath, Vec<NodePath>>,
@@ -930,7 +973,6 @@ pub struct FeatureContext {
     pub sessions: BTreeMap<SessionId, Liveness>,
 }
 
-/// Compute one feature's gate and waits-on list.
 pub fn gate_and_waits(
     node: &NodePath,
     fields: &FeatureFields,
@@ -1004,13 +1046,9 @@ pub struct SessionFold {
     pub last_order: usize,
     pub current_node: Option<NodePath>,
     pub lost_event: Option<EventId>,
+    pub continued_by: Option<SessionId>,
 }
 
-/// Track an agent session from any event authored by its writer.
-///
-/// Execution focus follows only start/work-pulse/ask events; a
-/// plan patch, done pulse or unrelated fact updates freshness but must never
-/// move a blocked session's focus.
 pub fn touch_session(sessions: &mut BTreeMap<SessionId, SessionFold>, event: &Event, order: usize) {
     let Some(session) = event.writer.session() else {
         return;
@@ -1041,6 +1079,7 @@ pub fn touch_session(sessions: &mut BTreeMap<SessionId, SessionFold>, event: &Ev
         last_order: order,
         current_node: node.clone(),
         lost_event: None,
+        continued_by: None,
     });
     if order >= entry.last_order {
         entry.last_order = order;
@@ -1051,7 +1090,6 @@ pub fn touch_session(sessions: &mut BTreeMap<SessionId, SessionFold>, event: &Ev
     }
 }
 
-/// Apply a `session.lost` fact (the host/session match is resolved earlier).
 pub fn apply_session_lost(
     sessions: &mut BTreeMap<SessionId, SessionFold>,
     event: &Event,
@@ -1070,24 +1108,21 @@ pub fn apply_session_lost(
     }
 }
 
-/// Apply a `session.continued` fact (the host match is resolved earlier): the
-/// lost predecessor's running attempts now belong to its continuation, so the
-/// same agent conversation pulses and finishes its own steps after a restart.
-/// Finished history keeps its original session.
 pub fn apply_session_continued(
-    sessions: &BTreeMap<SessionId, SessionFold>,
+    sessions: &mut BTreeMap<SessionId, SessionFold>,
     features: &mut BTreeMap<NodePath, FeatureFold>,
     event: &Event,
 ) {
     let EventPayload::SessionContinued(body) = &event.payload else {
         return;
     };
-    let lost = sessions
-        .get(&body.previous)
-        .is_some_and(|fold| fold.lost_event.is_some());
-    if !lost {
+    let Some(previous) = sessions
+        .get_mut(&body.previous)
+        .filter(|fold| fold.lost_event.is_some())
+    else {
         return;
-    }
+    };
+    previous.continued_by = Some(body.session.clone());
     for feature in features.values_mut() {
         for attempt in feature.attempts.values_mut() {
             if attempt.session == body.previous && attempt.status == WorkStatus::Started {
@@ -1099,8 +1134,6 @@ pub fn apply_session_continued(
     }
 }
 
-/// Liveness of one session at `as_of`: a lost fact wins; otherwise the session
-/// is live while its last agent event is at most 15 minutes old.
 pub fn session_liveness(lost: bool, last_event_ts: UtcTime, as_of: UtcTime) -> Liveness {
     if lost {
         return Liveness::Lost;
@@ -1113,44 +1146,27 @@ pub fn session_liveness(lost: bool, last_event_ts: UtcTime, as_of: UtcTime) -> L
     }
 }
 
-/// ETA projection for the current attempt: original range, calibrated likely
-/// range when the project × harness has history, and lateness against it.
 pub fn attempt_eta(
     attempt: &AttemptFold,
     pauses: &[(UtcTime, Option<UtcTime>)],
     as_of: UtcTime,
     ratio: Option<u32>,
-) -> EtaState {
+) -> Option<EtaState> {
     crate::reduce::eta::compute(attempt, pauses, as_of, ratio)
 }
 
-/// The owner's answer that lets an agent continue a step another agent
-/// holds: the current answer of the owner to that agent's question on the
-/// step, choosing the `takeover` option. An answer the owner changed, and an
-/// answer to a withdrawn or superseded question, is none.
 #[derive(Debug, Clone)]
 pub struct TakeoverAnswer {
     pub ask: EventId,
-    /// The session that asked. The grant is its own: a continuation of that
-    /// session asks again.
     pub session: SessionId,
     pub answer: EventId,
 }
 
 impl TakeoverAnswer {
-    /// Whether this answer covers `held`: the question came after that
-    /// attempt started, from a session the attempt never belonged to (the
-    /// holder's conversation, under any of its session ids, cannot grant
-    /// itself), so the owner answered about it.
     pub fn covers(&self, held: &AttemptFold, causal: &CausalView<'_>) -> bool {
         !held.sessions.contains(&self.session) && causal.before(&held.id, &self.ask)
     }
 
-    /// Whether `start` replaced `held` by applying this answer: the session
-    /// that asked wrote the start, the start event itself cites the answer
-    /// (a later event of the attempt citing it changes nothing), the answer
-    /// covers `held`, and the start had seen every delivery on `held` (the
-    /// owner did not answer about a delivered step).
     pub fn lets(&self, start: &AttemptFold, held: &AttemptFold, causal: &CausalView<'_>) -> bool {
         self.session == start.started_by
             && (start.causes.contains(&self.answer) || start.start_basis.contains(&self.answer))
@@ -1163,7 +1179,6 @@ impl TakeoverAnswer {
     }
 }
 
-/// Every takeover answer of a project that is in force, by step.
 pub fn takeover_answers(
     asks: &BTreeMap<EventId, crate::reduce::decisions::AskFold>,
     receipts: &BTreeMap<EventId, crate::model::state::Receipt>,
@@ -1201,11 +1216,6 @@ pub fn takeover_answers(
     answers
 }
 
-/// Contested takeovers on one step: a start that replaced another session's
-/// attempt without a hand-off or the owner's answer, while that session wrote a word on the
-/// attempt the start had not seen (not in its causal past). Two agents
-/// racing, or a host whose file arrived late, both end here; the owner says
-/// who continues. Each is `(replaced attempt, the start that replaced it)`.
 pub fn contested_takeovers(
     fold: &FeatureFold,
     causal: &CausalView<'_>,
@@ -1226,8 +1236,6 @@ pub fn contested_takeovers(
             .filter(|previous| start.causes.contains(&previous.id))
             .filter(|previous| previous.session != start.session)
         {
-            // The owner let this agent continue it: their choice, as a
-            // hand-off is.
             if answers
                 .iter()
                 .any(|answer| answer.lets(start, replaced, causal))
@@ -1246,8 +1254,6 @@ pub fn contested_takeovers(
     contested
 }
 
-/// The other session's unfinished attempt the current attempt replaced (by
-/// citing it), for the returning agent's "freed, now with …" nudge.
 pub fn taken_from(fold: &FeatureFold) -> Option<TakenFrom> {
     let current = fold.current()?;
     fold.attempts
@@ -1264,7 +1270,6 @@ pub fn taken_from(fold: &FeatureFold) -> Option<TakenFrom> {
         })
 }
 
-/// Project a feature fold into its derived state.
 #[allow(clippy::too_many_arguments)]
 pub fn build_feature(
     fold: &FeatureFold,
@@ -1283,9 +1288,6 @@ pub fn build_feature(
 ) -> FeatureState {
     let current = fold.current();
     let _ = require_human_review;
-    // Basis is independent of progress: an unresolved assumption
-    // is assumed, an actually overridden one is tainted, and only work with no
-    // unconfirmed choice at all is firm.
     let basis = if !taints.is_empty() {
         crate::model::state::Basis::Tainted
     } else if !assumptions.is_empty() {
@@ -1328,6 +1330,7 @@ pub fn build_feature(
         handoff_consumed_by: fields.handoff_consumed_by,
         handoff_pending: fields.handoff_pending,
         untouched,
+        dormant: false,
         owner_drop: fold
             .owner_drop()
             .filter(|_| shown.progress == Progress::Dropped)
@@ -1336,5 +1339,35 @@ pub fn build_feature(
                 at: drop.ts,
                 note: drop.note.clone(),
             }),
+        owner_close: fold
+            .owner_close()
+            .filter(|close| match close.kind {
+                OwnerActKind::Complete => shown.progress == Progress::Done,
+                _ => shown.progress == Progress::Dropped,
+            })
+            .map(|close| crate::model::state::OwnerClose {
+                event: close.event.clone(),
+                at: close.ts,
+                reason: if close.kind == OwnerActKind::Complete {
+                    CloseReason::Completed
+                } else {
+                    CloseReason::Superseded
+                },
+                superseded_by: close.superseded_by.clone(),
+                note: close.note.clone(),
+            }),
+        watching_since: fields
+            .kind
+            .is_watch()
+            .then(|| {
+                current
+                    .filter(|attempt| attempt.status != WorkStatus::Dropped)
+                    .filter(|_| fold.owner_ruling.is_none())
+                    .map(|attempt| attempt.started_at)
+            })
+            .flatten(),
+        kind: fields.kind,
+        watch_for: fields.watch_for,
+        heartbeat_s: fields.heartbeat_s,
     }
 }

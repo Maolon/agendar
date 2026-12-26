@@ -1,0 +1,14 @@
+{
+  "name": "Standalone attachment fixture",
+  "preview_cast": true,
+  "room": { "modular": true },
+  "attach": [
+    {
+      "plugin": "fixture.standalone",
+      "slot": "studio.actors",
+      "assets": {
+        "room/lighting.json": "1fb9e9366b34a84dbeb0b5ab0179ceaf7a15c39d79487eb4f8aab1ab8feceb12"
+      }
+    }
+  ]
+}

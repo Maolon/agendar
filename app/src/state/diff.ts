@@ -1,9 +1,3 @@
-/**
- * Pure helpers for the `diff` demo: read its body defensively (it crosses the
- * IPC boundary) and split the excerpt into numbered hunks. Nothing is
- * reformatted: every line is shown as the CLI cut it from `git show`.
- */
-
 import type { BlobRef, Demo, DiffDemoBody, DiffFile, DiffShown } from "../api/types";
 
 export type DiffLineKind = "add" | "del" | "ctx" | "note";
@@ -16,9 +10,13 @@ export interface DiffLine {
 }
 
 export interface DiffHunk {
-  /** The `@@ … @@` line, verbatim. */
   header: string;
   lines: DiffLine[];
+}
+
+export interface DiffFileSection {
+  path: string;
+  hunks: DiffHunk[];
 }
 
 function isCount(value: unknown): value is number {
@@ -54,7 +52,6 @@ function readFile(value: unknown): DiffFile | null {
   return { path: record.path, added: record.added, removed: record.removed };
 }
 
-/** The diff demo body, or null when the shape is not the model's. */
 export function diffBody(demo: Demo): DiffDemoBody | null {
   const body = demo.body as Record<string, unknown>;
   const blob = readBlob(body.blob);
@@ -81,11 +78,6 @@ export function diffBody(demo: Demo): DiffDemoBody | null {
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-/**
- * Every hunk of the excerpt in order, with old/new line numbers from its `@@`
- * header. File header lines (`diff --git`, `index`, `---`, `+++`) are dropped:
- * the view names the file itself.
- */
 export function parseHunks(text: string): DiffHunk[] {
   const lines = text.split("\n");
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
@@ -123,7 +115,76 @@ export function parseHunks(text: string): DiffHunk[] {
   return hunks;
 }
 
-/** `crates/x/src/a.rs` → `["crates/x/src/", "a.rs"]`. */
+function parseFileHeaderPath(line: string): string {
+  if (line.startsWith("diff --git ")) {
+    const match = /^diff --git a\/.+ b\/(.+)$/.exec(line);
+    if (match?.[1]) return match[1];
+  }
+  if (line.startsWith("+++ ")) {
+    const raw = line.slice(4).split("\t")[0]!.trim();
+    if (raw && raw !== "/dev/null") return raw.startsWith("b/") ? raw.slice(2) : raw;
+  }
+  return "";
+}
+
+export function parseDiffFiles(text: string): DiffFileSection[] {
+  const lines = text.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  const sections: DiffFileSection[] = [];
+  let section: DiffFileSection | null = null;
+  let current: DiffHunk | null = null;
+  let oldLine = 0;
+  let newLine = 0;
+
+  for (const raw of lines) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("diff --git ")) {
+      section = { path: parseFileHeaderPath(line), hunks: [] };
+      sections.push(section);
+      current = null;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const path = parseFileHeaderPath(line);
+      if (!section) {
+        section = { path, hunks: [] };
+        sections.push(section);
+      } else if (!section.path && path) {
+        section.path = path;
+      }
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("index ")) {
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      const match = HUNK_HEADER.exec(line);
+      oldLine = match ? Number(match[1]) : 0;
+      newLine = match ? Number(match[2]) : 0;
+      if (!section) {
+        section = { path: "", hunks: [] };
+        sections.push(section);
+      }
+      current = { header: line, lines: [] };
+      section.hunks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const marker = line[0];
+    const body = line.slice(1);
+    if (marker === "+") {
+      current.lines.push({ kind: "add", text: body, new: newLine++ });
+    } else if (marker === "-") {
+      current.lines.push({ kind: "del", text: body, old: oldLine++ });
+    } else if (marker === "\\") {
+      current.lines.push({ kind: "note", text: line });
+    } else {
+      current.lines.push({ kind: "ctx", text: body, old: oldLine++, new: newLine++ });
+    }
+  }
+  return sections.filter((item) => item.hunks.length > 0);
+}
+
 export function splitPath(path: string): [string, string] {
   const slash = path.lastIndexOf("/");
   return slash < 0 ? ["", path] : [path.slice(0, slash + 1), path.slice(slash + 1)];

@@ -1,14 +1,6 @@
-//! Codex queue adapter.
-//!
-//! Delivery is one explicit `codex queue` invocation with the original thread
-//! id, never a shell command and never a replacement thread. A successful
-//! enqueue is not proof that the session continued: without an already-running
-//! local daemon Codex prints a resume warning and the message waits for the
-//! thread's next resume. This adapter never starts or installs that daemon.
-
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,22 +11,17 @@ use super::{
     Adapter, AdapterCapabilities, AutomaticWake, QueuedOutcome, ResumeStatus, TransportResult,
 };
 
-/// Default transport budget (10 s).
 pub const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One Codex queue transport bound to a durable thread id.
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
     pub executable: PathBuf,
     pub thread_id: String,
-    /// Platform-quoted `agendar --vault ... --project ... --session ...` prefix
-    /// the receiving session must use for inbox/wait/ack.
     pub context_prefix: String,
     pub timeout: Duration,
 }
 
 impl CodexAdapter {
-    /// Build an adapter for one local Codex session.
     pub fn new(
         executable: impl Into<PathBuf>,
         thread_id: impl Into<String>,
@@ -48,7 +35,6 @@ impl CodexAdapter {
         }
     }
 
-    /// The exact argv (without the executable) of one queue delivery.
     pub fn queue_argv(thread_id: &str, message: &str) -> Vec<OsString> {
         vec![
             OsString::from("queue"),
@@ -60,9 +46,6 @@ impl CodexAdapter {
         ]
     }
 
-    /// One UTF-8 message argument: framing, the canonical packet, the pivot
-    /// instruction when the packet is rework, and the explicit receiving-session
-    /// prefix.
     pub fn message(&self, packet: &InboxPacket) -> String {
         let packet_json = serde_json::to_value(packet)
             .map(|value| canonical_json(&value))
@@ -77,7 +60,6 @@ impl CodexAdapter {
         )
     }
 
-    /// Enqueue one packet and report only what the transport actually proved.
     pub fn queue(&self, packet: &InboxPacket) -> Result<TransportResult> {
         if self.thread_id.trim().is_empty() {
             return Ok(TransportResult::Unavailable(
@@ -230,8 +212,6 @@ enum RawQueue {
     Unavailable(String),
 }
 
-/// Parse the one accepted stdout line:
-/// `Queued message <msg-id> for thread <original-thread-id>.`
 pub fn parse_queued(stdout: &str, thread_id: &str) -> Option<String> {
     for line in stdout.lines() {
         let line = line.trim();
@@ -258,17 +238,8 @@ pub fn parse_queued(stdout: &str, thread_id: &str) -> Option<String> {
     None
 }
 
-/// The recorded resume warning without a daemon: queued, waiting for resume.
 pub fn could_not_resume(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("could not resume")
-}
-
-/// Resolve the local Codex executable: explicit local setting, then PATH.
-pub fn resolve_executable(configured: Option<&Path>) -> PathBuf {
-    match configured {
-        Some(path) => path.to_path_buf(),
-        None => PathBuf::from("codex"),
-    }
 }
 
 #[cfg(test)]

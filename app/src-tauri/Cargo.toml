@@ -20,17 +20,24 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 agendar-core = { path = "../../crates/agendar-core" }
 agendar-notify = { path = "../../crates/agendar-notify", default-features = false }
 agendar-chrome = { path = "../../crates/agendar-chrome" }
 agendar-materialize = { path = "../../crates/agendar-materialize" }
+agendar-icloud = { path = "../../crates/agendar-icloud" }
+agendar-peer = { path = "../../crates/agendar-peer" }
 directories.workspace = true
 # macos-private-api: a transparent window behind the native glass (no-op elsewhere).
 tauri = { workspace = true, features = ["macos-private-api"] }
 tauri-plugin-positioner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
 ulid.workspace = true
+# 128-bit mount, file and channel-binding tokens from the operating system.
+getrandom = "=0.4.4"
 
 # The iCloud upload flag of this host's own files (`src/uploads/icloud.rs`),
 # through objc2's safe NSURL calls.
@@ -45,5 +52,4 @@ agendar-cli = { path = "../../crates/agendar-cli" }
 # The UniFFI facade for mobile clients: a review written through it must be
 # the event this host writes for the same review (`tests/backend.rs`).
 agendar-ffi = { path = "../../crates/agendar-ffi" }
-tempfile.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,42 @@
+.dp-row, .dp-tray button, .dp-more summary {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  padding: 10px 6px;
+  cursor: default;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.dp-row:hover, .dp-row[aria-expanded=true], .dp-tray button:hover { background: var(--fill); }
+.dp-row > span:first-child, .dp-tray button { display: grid; gap: 4px; }
+.dp-row > span:last-child { margin-left: auto; flex-shrink: 0; font-size: 12px; }
+.dp small, .dp-tray small, .dp-more summary, .dp-card dt, .hl-meta, .hl-history summary { font-size: 12px; color: var(--fg2); }
+.dp-more summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dp-more summary::before { content: "›"; }
+.dp-more[open] summary::before { transform: rotate(90deg); }
+.dp-hold { color: var(--amber-ink); }
+.dp-card { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--tile); overflow-wrap: anywhere; }
+.dp-close { float: right; }
+.dp-card h3 { margin: 8px 0; }
+.dp-card dl { display: grid; grid-template-columns: minmax(68px, max-content) minmax(0, 1fr); gap: 10px 16px; }
+.dp-card dd { margin: 0; }
+.dp-card textarea { width: 100%; resize: vertical; border: 1px solid var(--line); border-radius: 8px; background: var(--win); color: inherit; padding: 10px; font: inherit; }
+.dp-actions { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.dp-actions button, .dp-confirm button { border: 1px solid var(--line); border-radius: 7px; padding: 5px 10px; color: var(--fg); background: var(--win); cursor: default; }
+.dp-actions button:last-child { margin-left: auto; color: var(--blue); }
+.dp-actions button:nth-child(2), .dp-confirm button:first-of-type, .hl-fail { color: var(--red); }
+.dp-actions button:disabled { opacity: .55; cursor: default; }
+.dp-tray { margin: 4px 10px; }
+.hl-list { display: grid; }
+.hl-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 4px 16px; padding: 12px 4px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.hl-row > div { min-width: 0; display: grid; gap: 5px; justify-items: start; }
+.hl-row > .hl-meta { text-align: right; display: grid; gap: 4px; }
+.hl-history { width: 100%; }
+.hl-history summary { cursor: default; }
+.hl-history[open] { margin-top: 6px; }
+.hl-fail { font-weight: 550; }

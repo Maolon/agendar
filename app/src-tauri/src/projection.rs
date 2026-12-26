@@ -1,9 +1,3 @@
-//! Projection from canonical core state to the frontend wire contract.
-//!
-//! The core state types already serialize most of the DTO. The app adds the
-//! mutation revision tokens, the diagnostics code fallback
-//! and the minimal graph/brief projections the app renders.
-
 use serde_json::{Value, json};
 
 use agendar_core::error::{AgendarError, ErrorCode, Result};
@@ -13,8 +7,6 @@ use agendar_core::model::{
 use agendar_core::reduce::activity::ActivityItem;
 use agendar_core::reduce::stats::ProjectStats;
 
-/// The revisions answers, rescues and reviews are bound to are shared with
-/// every host.
 pub use agendar_core::guard::{decision_revision, delivery_revision, need_revision, revision};
 
 fn graph_revision(project: &ProjectSlug, feature: &FeatureState) -> Sha256 {
@@ -24,8 +16,6 @@ fn graph_revision(project: &ProjectSlug, feature: &FeatureState) -> Sha256 {
 
 fn feature_value(project: &ProjectSlug, feature: &FeatureState, value: &mut Value) {
     if let Value::Object(object) = value {
-        // Per-field SHA256 tokens, not raw event IDs: `expected_fields` and
-        // `expected_graph_revision` are the mutation guards.
         let revisions = agendar_core::model::feature_field_revisions(project, feature);
         object.insert(
             "field_revisions".to_owned(),
@@ -39,21 +29,33 @@ fn feature_value(project: &ProjectSlug, feature: &FeatureState, value: &mut Valu
 }
 
 fn decision_value(
-    project: &ProjectSlug,
+    project: &ProjectState,
     decision: &DecisionState,
     policy: &Sha256,
     value: &mut Value,
 ) {
+    use agendar_core::guard::{AnswerStage, Surface, answer_guard, answer_stage};
     if let Value::Object(object) = value {
         object.insert(
             "revision".to_owned(),
-            json!(decision_revision(project, decision, policy)),
+            json!(decision_revision(&project.summary.slug, decision, policy)),
         );
+        object.insert(
+            "risk".to_owned(),
+            json!(agendar_core::guard::effective_risk(&decision.card)),
+        );
+        object.insert(
+            "guard".to_owned(),
+            json!(answer_guard(project, decision).as_str()),
+        );
+        let change = match answer_stage(project, decision, Surface::App) {
+            Ok(AnswerStage::Change { acked }) => json!({"acked": acked}),
+            Ok(AnswerStage::First) | Err(_) => Value::Null,
+        };
+        object.insert("change".to_owned(), change);
     }
 }
 
-/// The row's revision, and for a row with a default time `snooze_limit`: the
-/// latest time a snooze may hide it (the core's rule).
 fn need_value(
     need: &NeedsYouItem,
     decision: Option<&DecisionState>,
@@ -71,7 +73,6 @@ fn need_value(
     }
 }
 
-/// One project state plus every revision the UI must echo back.
 pub fn project_value(project: &ProjectState) -> Result<Value> {
     let mut value = serde_json::to_value(project).map_err(|error| {
         AgendarError::new(
@@ -92,7 +93,7 @@ pub fn project_value(project: &ProjectState) -> Result<Value> {
     let mut decisions = serde_json::Map::new();
     for (id, decision) in &project.decisions {
         let mut item = serde_json::to_value(decision).unwrap_or(Value::Null);
-        decision_value(&slug, decision, &policy, &mut item);
+        decision_value(project, decision, &policy, &mut item);
         decisions.insert(id.as_str().to_owned(), item);
     }
     let mut deliveries = serde_json::Map::new();
@@ -128,9 +129,6 @@ pub fn project_value(project: &ProjectState) -> Result<Value> {
     Ok(value)
 }
 
-/// Attach this host's local check proposals to each projected delivery.
-/// Proposals are local metadata (a cwd on this host); they are never Vault
-/// truth and are not visible on another host.
 pub fn attach_check_proposals(
     state_value: &mut Value,
     proposals: &std::collections::BTreeMap<String, Vec<Value>>,
@@ -155,7 +153,6 @@ pub fn attach_check_proposals(
     }
 }
 
-/// Attach proposals to one project JSON (the `get_project.project` shape).
 pub fn attach_project_check_proposals(
     project_value: &mut Value,
     proposals: &std::collections::BTreeMap<String, Vec<Value>>,
@@ -175,15 +172,10 @@ pub fn attach_project_check_proposals(
     }
 }
 
-/// Attach the local activity feed to every projected project. The feed is a
-/// non-canonical UI extra (never Vault truth, never in `state export`); every
-/// project object carries `activity`, empty when nothing is known.
-/// Host-local, non-canonical extras of one project.
 #[derive(Debug, Clone)]
 pub struct ProjectExtras {
     pub activity: Vec<ActivityItem>,
     pub stats: ProjectStats,
-    /// Unacked questions: is an agent waiting for the answer right now?
     pub listening: std::collections::BTreeMap<
         agendar_core::model::EventId,
         agendar_core::reduce::attention::Listening,
@@ -209,7 +201,6 @@ pub fn attach_activity(
     }
 }
 
-/// Attach the activity feed to one project JSON (the `get_project.project` shape).
 pub fn attach_project_activity(project_value: &mut Value, extras: &ProjectExtras) {
     if let Value::Object(object) = project_value {
         object.insert(
@@ -226,7 +217,6 @@ pub fn attach_project_activity(project_value: &mut Value, extras: &ProjectExtras
     }
 }
 
-/// The whole canonical state in frontend shape.
 pub fn state_value(state: &State) -> Result<Value> {
     let mut value = serde_json::to_value(state).map_err(|error| {
         AgendarError::new(
@@ -261,8 +251,6 @@ pub fn state_value(state: &State) -> Result<Value> {
     Ok(value)
 }
 
-/// All attention rows, ranked across projects by the shared cost-of-delay order,
-/// each with its revision token.
 pub fn all_needs(state: &State) -> Vec<Value> {
     let mut rows: Vec<(&NeedsYouItem, Value)> = Vec::new();
     for project in state.projects.values() {
@@ -280,8 +268,6 @@ pub fn all_needs(state: &State) -> Vec<Value> {
     rows.into_iter().map(|(_, value)| value).collect()
 }
 
-/// The six-section brief, projected from converged state and the "last looked"
-/// watermark. Rows carry the same ranking as the sidebar.
 pub fn brief(
     state: &State,
     events: &[agendar_core::model::Event],
@@ -301,14 +287,11 @@ pub fn brief(
     }
 }
 
-/// The semantic graph DTO, produced by the reducer so the app
-/// and the CLI can never disagree about nodes, accepted edges or need ids.
 pub fn graph(project: &ProjectState) -> Value {
     serde_json::to_value(agendar_core::reduce::graph::build_graph(project))
         .unwrap_or_else(|_| json!({"nodes": [], "edges": []}))
 }
 
-/// The frontend project summary map for search, in the shared project order.
 pub fn summaries(state: &State) -> Vec<Value> {
     let needs: Vec<NeedsYouItem> = state
         .projects
@@ -330,7 +313,6 @@ pub fn summaries(state: &State) -> Vec<Value> {
     values.into_iter().map(|(_, value)| value).collect()
 }
 
-/// Lowercased scalar-safe haystack for search.
 pub fn matches(text: &str, haystacks: &[&str]) -> bool {
     if text.trim().is_empty() {
         return true;

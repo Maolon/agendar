@@ -1,11 +1,3 @@
-//! A free step is open to any agent: agent A starts and goes silent, a day
-//! later agent B finds the step in `board`'s runnable list and starts it with
-//! no hand-off, and A's next word is refused with a pointer to the board.
-//!
-//! A's start is written two days in the past (as if its host's file synced
-//! late), so the test does not wait a day. Set `AGENDAR_TAKEOVER_TRANSCRIPT`
-//! to a file path to save the CLI transcript.
-
 mod support;
 
 use std::fmt::Write as _;
@@ -27,7 +19,6 @@ use support::{CliEnv, expect_error, expect_success};
 
 const NODE: &str = "core/wake";
 
-/// A fixed clock for the one backdated event.
 struct At(UtcTime);
 
 impl Clock for At {
@@ -62,7 +53,6 @@ fn write_json(env: &CliEnv, name: &str, value: &Value) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Agent A's `progress started` on `core/wake`, written `days_ago` in the past.
 fn backdated_start(env: &CliEnv, session: &str, days_ago: i64) -> String {
     let vault = Vault::open(&env.vault).expect("vault");
     let local = LocalPaths::new(&env.data).expect("local paths");
@@ -220,7 +210,6 @@ fn an_abandoned_step_is_picked_up_by_another_agent_without_a_hand_off() {
         "{nudge}"
     );
 
-    // A hook shows it once: after it is marked shown, it is not fresh again.
     let service = env.service();
     let slug = ProjectSlug::parse("demo").expect("slug");
     let a_id: SessionId = a.parse().expect("session");
@@ -246,7 +235,6 @@ fn an_abandoned_step_is_picked_up_by_another_agent_without_a_hand_off() {
     }
 }
 
-/// A project with one step, and two agent sessions (A, then B).
 fn two_agents() -> (CliEnv, String, String) {
     let mut env = CliEnv::new("demo");
     env.init();
@@ -276,7 +264,6 @@ fn two_agents() -> (CliEnv, String, String) {
 }
 
 impl Transcript {
-    /// A refused command: its error envelope goes to the transcript.
     fn refused(&mut self, env: &CliEnv, who: &str, session: &str, args: &[&str]) -> Value {
         let output = env.run_as(session, args);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -290,12 +277,6 @@ impl Transcript {
     }
 }
 
-/// The path for a step that is stopped but not free: agent A holds it,
-/// agent B is refused with the exact way to ask, asks the owner saying what
-/// it read, and the owner's answer lets it start with `--applies`.
-///
-/// Set `AGENDAR_TAKEOVER_ASK_TRANSCRIPT` to a file path to save the CLI
-/// transcript.
 #[test]
 fn another_agent_asks_the_owner_for_a_held_step_and_the_answer_lets_it_start() {
     let (env, a, b) = two_agents();
@@ -390,7 +371,6 @@ fn another_agent_asks_the_owner_for_a_held_step_and_the_answer_lets_it_start() {
             .text
             .starts_with("Read A's last pulse")
     );
-    // The question cites what B read: A's attempt.
     let asked_line = env
         .event_lines()
         .into_iter()
@@ -560,7 +540,6 @@ fn the_owner_leaving_a_held_step_with_its_agent_keeps_the_other_agent_out() {
         "{refused}"
     );
 
-    // The takeover form is for a step another agent holds, and needs it named.
     let own = env.run_as(&a, &["ask", "--node", NODE, "--takeover", "It is mine."]);
     let refused = expect_error(&own, "E_VALIDATION", 2);
     assert!(
@@ -571,7 +550,6 @@ fn the_owner_leaving_a_held_step_with_its_agent_keeps_the_other_agent_out() {
     );
     let unnamed = env.run_as(&b, &["ask", "--takeover", "Which step?"]);
     assert_ne!(unnamed.status.code(), Some(0));
-    // A policy answer is not the owner's: the question must reach them.
     let assumed = env.run_as(
         &b,
         &[
@@ -587,9 +565,6 @@ fn the_owner_leaving_a_held_step_with_its_agent_keeps_the_other_agent_out() {
     assert_ne!(assumed.status.code(), Some(0));
 }
 
-/// The holder delivers after the owner let another agent continue: the step
-/// is in review, the owner's. The granted start is refused with the reason,
-/// the review stays, and a takeover question on it is refused too.
 #[test]
 fn a_grant_does_not_pass_a_delivery_in_review() {
     let (env, a, b) = two_agents();
@@ -702,7 +677,6 @@ fn a_grant_does_not_pass_a_delivery_in_review() {
         project_state.needs_you
     );
 
-    // Asking again on a step in review is refused with the reason.
     let again = env.run_as(
         &b,
         &["ask", "--node", NODE, "--takeover", "Read the delivery."],
@@ -756,4 +730,199 @@ fn a_takeover_question_on_a_paused_step_is_refused_with_the_reason() {
         "{refused}"
     );
     assert_eq!(env.count_kind("decision.ask"), 0);
+}
+
+#[test]
+fn another_session_reconciles_free_steps_as_done_or_dropped_with_proof_and_refuses_holds() {
+    let (env, a, b) = two_agents();
+    let old_attempt = backdated_start(&env, &a, 2);
+
+    let board = expect_success(&env.run_as(&b, &["board"]), "board");
+    let free = board["data"]["free"].as_array().expect("free array");
+    let entry = free
+        .iter()
+        .find(|item| item["node"] == NODE)
+        .expect("free step surfaced on board");
+    assert_eq!(entry["attempt"], old_attempt);
+    assert_eq!(entry["title"], "Wake an idle agent");
+    assert_eq!(entry["runnable"], true);
+    assert!(entry["abandoned_for"].as_str().is_some());
+
+    let no_note = env.run_as(&b, &["progress", "done", "--node", NODE]);
+    expect_error(&no_note, "E_VALIDATION", 2);
+
+    let done = expect_success(
+        &env.run_as(
+            &b,
+            &[
+                "progress",
+                "done",
+                "--node",
+                NODE,
+                "--note",
+                "Verified merged in 29802ecf0; cargo test green.",
+            ],
+        ),
+        "progress",
+    );
+    assert_eq!(done["data"]["reconciled"], true);
+    assert_eq!(done["data"]["attempt"], old_attempt);
+
+    let state = env
+        .service()
+        .export_state(SystemClock.now())
+        .expect("state");
+    let step = &state.projects[&ProjectSlug::parse("demo").expect("slug")].features
+        [&NodePath::parse(NODE).expect("node")];
+    assert_eq!(step.progress, agendar_core::model::Progress::Done);
+    let board_after = expect_success(&env.run_as(&b, &["board"]), "board");
+    assert!(
+        board_after["data"]
+            .get("free")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+
+    let (env2, a2, b2) = two_agents();
+    let old_attempt2 = backdated_start(&env2, &a2, 2);
+    let no_note_drop = env2.run_as(&b2, &["progress", "dropped", "--node", NODE]);
+    expect_error(&no_note_drop, "E_VALIDATION", 2);
+    let dropped = expect_success(
+        &env2.run_as(
+            &b2,
+            &[
+                "progress",
+                "dropped",
+                "--node",
+                NODE,
+                "--note",
+                "Superseded by core/wake-v2.",
+            ],
+        ),
+        "progress",
+    );
+    assert_eq!(dropped["data"]["reconciled"], true);
+    assert_eq!(dropped["data"]["attempt"], old_attempt2);
+    let state2 = env2
+        .service()
+        .export_state(SystemClock.now())
+        .expect("state2");
+    assert_eq!(
+        state2.projects[&ProjectSlug::parse("demo").expect("slug")].features
+            [&NodePath::parse(NODE).expect("node")]
+            .progress,
+        agendar_core::model::Progress::Dropped
+    );
+
+    let (env3, a3, b3) = two_agents();
+    expect_success(
+        &env3.run_as(
+            &a3,
+            &["progress", "started", "--node", NODE, "--eta", "20m..40m"],
+        ),
+        "progress",
+    );
+    expect_error(
+        &env3.run_as(
+            &b3,
+            &[
+                "progress",
+                "done",
+                "--node",
+                NODE,
+                "--note",
+                "Attempt hijack",
+            ],
+        ),
+        "E_VALIDATION",
+        2,
+    );
+    expect_error(
+        &env3.run_as(
+            &b3,
+            &[
+                "progress",
+                "dropped",
+                "--node",
+                NODE,
+                "--note",
+                "Attempt hijack drop",
+            ],
+        ),
+        "E_VALIDATION",
+        2,
+    );
+
+    let (env4, a4, b4) = two_agents();
+    let _ = backdated_start(&env4, &a4, 2);
+    let slug = ProjectSlug::parse("demo").expect("slug");
+    let node_path = NodePath::parse(NODE).expect("node");
+    let expected = std::collections::BTreeMap::from([(
+        "paused".to_owned(),
+        agendar_core::model::feature_field_revision(&slug, &node_path, "paused", None),
+    )]);
+    env4.service()
+        .update_feature(
+            &slug,
+            &node_path,
+            agendar_core::model::PlanFeature {
+                paused: Some(true),
+                ..agendar_core::model::PlanFeature::default()
+            },
+            &expected,
+            None,
+        )
+        .expect("pause");
+    expect_error(
+        &env4.run_as(
+            &b4,
+            &[
+                "progress",
+                "done",
+                "--node",
+                NODE,
+                "--note",
+                "Merged while paused",
+            ],
+        ),
+        "E_VALIDATION",
+        2,
+    );
+
+    let (env5, a5, b5) = two_agents();
+    let _ = backdated_start(&env5, &a5, 2);
+    expect_success(
+        &env5.run_as(
+            &a5,
+            &[
+                "ask",
+                "--node",
+                NODE,
+                "--question",
+                "Ship option A or B?",
+                "--option",
+                "A: First",
+                "--option",
+                "B: Second",
+                "--recommend",
+                "1",
+            ],
+        ),
+        "ask",
+    );
+    expect_error(
+        &env5.run_as(
+            &b5,
+            &[
+                "progress",
+                "done",
+                "--node",
+                NODE,
+                "--note",
+                "Trying to bypass ask",
+            ],
+        ),
+        "E_VALIDATION",
+        2,
+    );
 }

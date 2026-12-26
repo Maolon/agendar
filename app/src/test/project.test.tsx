@@ -14,7 +14,6 @@ describe("project view repository links", () => {
       </ClientContext.Provider>,
     );
 
-    // Repositories live in the collapsed "Decisions · House rules · …" fold.
     fireEvent.click(screen.getByRole("button", { name: /Repositories/ }));
     fireEvent.change(screen.getByLabelText("Repository path"), {
       target: { value: "/tmp/example-repo" },

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { BlobRef, ProjectSummary } from "../api/types";
 import { useBlob } from "../hooks/useBlob";
 import { mediaUrl } from "../state/delivery";
@@ -7,15 +7,9 @@ import { Icon, isProjectGlyph } from "./Icon";
 interface ProjectAvatarProps {
   glyph: string | undefined;
   size?: "sm" | "md" | "lg";
-  /** The project, so its own icon (set by an agent or a human) can show. */
   project?: ProjectSummary | undefined;
 }
 
-/**
- * Identity tile. The project's own icon shows in full colour, as drawn (the
- * user's choice); without one, a monochrome glyph: shape is the identity,
- * never a status.
- */
 export function ProjectAvatar({ glyph, size = "md", project }: ProjectAvatarProps) {
   const name = isProjectGlyph(glyph) ? glyph : "radar";
   const classes = ["av"];
@@ -25,7 +19,12 @@ export function ProjectAvatar({ glyph, size = "md", project }: ProjectAvatarProp
   return (
     <span className={classes.join(" ")} aria-hidden="true">
       {project?.icon ? (
-        <ProjectIcon slug={project.slug} icon={project.icon} fallback={fallback} />
+        <ProjectIcon
+          key={`${project.slug}:${project.icon.sha256}`}
+          slug={project.slug}
+          icon={project.icon}
+          fallback={fallback}
+        />
       ) : (
         fallback
       )}
@@ -33,9 +32,24 @@ export function ProjectAvatar({ glyph, size = "md", project }: ProjectAvatarProp
   );
 }
 
-/** Mounted only when an icon exists, so avatars without one never read blobs. */
 function ProjectIcon({ slug, icon, fallback }: { slug: string; icon: BlobRef; fallback: ReactNode }) {
-  const view = useBlob(slug, icon);
-  if (view.phase !== "ready" || !view.token) return <>{fallback}</>;
-  return <img className="av-img" src={mediaUrl(view.token)} alt="" draggable={false} />;
+  const [attempt, setAttempt] = useState(0);
+  const [broken, setBroken] = useState(false);
+  const view = useBlob(slug, icon, attempt, !broken);
+  if (broken || view.phase === "error" || (view.phase === "ready" && !view.token)) return <>{fallback}</>;
+  if (view.phase === "loading" || !view.token) return null;
+  const onError = () => {
+    if (attempt === 0) setAttempt(1);
+    else setBroken(true);
+  };
+  return (
+    <img
+      className="av-img"
+      src={mediaUrl(view.token)}
+      alt=""
+      draggable={false}
+      decoding="sync"
+      onError={onError}
+    />
+  );
 }

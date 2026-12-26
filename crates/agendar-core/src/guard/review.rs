@@ -1,10 +1,3 @@
-//! The checks one review verdict passes before any host writes it.
-//!
-//! [`check_review`] reads reduced state and decides; the caller refreshes the
-//! state first and writes the review afterwards
-//! (`Service::review_delivery_events`). The desktop and mobile clients map a
-//! denial to their own errors.
-
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
@@ -13,8 +6,6 @@ use crate::model::{DeliveryState, EventId, ProjectSlug, ProjectState, Sha256, St
 
 use super::revision;
 
-/// Delivery revision: identity, receipt binding, every projected Seen result and
-/// the current review frontier. A new observation or review changes this token.
 pub fn delivery_revision(
     project: &ProjectSlug,
     delivery: &DeliveryState,
@@ -51,7 +42,6 @@ pub fn delivery_revision(
     ]))
 }
 
-/// The delivery `id` with its project, searched across every project.
 pub fn find_delivery<'a>(
     state: &'a State,
     id: &EventId,
@@ -64,8 +54,6 @@ pub fn find_delivery<'a>(
     })
 }
 
-/// The receipt in effect for the question a delivery answers; `None` for a
-/// delivery no decision asked for.
 pub fn current_receipt<'a>(
     project: &'a ProjectState,
     delivery: &DeliveryState,
@@ -77,34 +65,22 @@ pub fn current_receipt<'a>(
         .and_then(|decision| decision.effective_receipt.as_ref())
 }
 
-/// Why a verdict is not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReviewDenial {
-    /// This host has not read the delivery.
     NotFound,
-    /// An observation or a review changed the delivery after the caller read
-    /// it; a verdict already given is one such change.
     Changed,
-    /// A newer delivery replaced this one.
     Superseded,
-    /// The answer this delivery was made for is no longer the current one.
     ReceiptNotCurrent,
 }
 
-/// A verdict that passed every check, with what the write needs.
 #[derive(Debug, Clone)]
 pub struct CheckedReview<'a> {
     pub slug: &'a ProjectSlug,
     pub project: &'a ProjectState,
     pub delivery: &'a DeliveryState,
-    /// What the review rests on: the receipts, the observations it saw and
-    /// the review frontier it replaces.
     pub causes: Vec<EventId>,
 }
 
-/// Check one verdict against reduced state: the delivery is known, it is the
-/// revision the caller rendered, it was not superseded and its receipt is
-/// still the current one.
 pub fn check_review<'a>(
     state: &'a State,
     delivery_id: &EventId,

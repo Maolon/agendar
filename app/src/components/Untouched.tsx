@@ -15,6 +15,7 @@ interface UntouchedProps {
   onSelect: (node: string | null) => void;
   canMutate: boolean;
   onRefresh?: (() => void) | undefined;
+  openSignal?: number | undefined;
 }
 
 type Choice = "keep" | "drop";
@@ -30,14 +31,7 @@ function applyLabel(drops: number, keeps: number): string {
   return keeps ? tx("plan.tidy_keep", { n: keeps }) : tx("plan.tidy_drop", { n: drops });
 }
 
-/**
- * The last lane of the plan: planned steps only agents wrote that nobody
- * touched for 14 days. Folded; still work left. Keep puts a step back in its
- * milestone for good. Tidy goes down the list with Keep / Drop on each row,
- * then one confirm sends every Drop in a single `drop_steps` call and each
- * Keep as the usual patch; a row without a choice stays as it is.
- */
-export function Untouched({ project, steps, selected, onSelect, canMutate, onRefresh }: UntouchedProps) {
+export function Untouched({ project, steps, selected, onSelect, canMutate, onRefresh, openSignal }: UntouchedProps) {
   const client = useClient();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
@@ -46,7 +40,6 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
   const [choices, setChoices] = useState<Record<string, Choice>>({});
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  /** Rows the last confirm could not apply, with the reason. */
   const [refused, setRefused] = useState<Record<string, string>>({});
   const [failure, setFailure] = useState<string | null>(null);
   const request = useRef(dropRequests());
@@ -54,6 +47,18 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
   useEffect(() => {
     if (holdsSelection) setOpen(true);
   }, [holdsSelection]);
+  const section = useRef<HTMLElement>(null);
+  const answered = useRef(openSignal);
+  const [reveal, setReveal] = useState(0);
+  useEffect(() => {
+    if (!openSignal || openSignal === answered.current) return;
+    answered.current = openSignal;
+    setOpen(true);
+    setReveal(openSignal);
+  }, [openSignal]);
+  useEffect(() => {
+    if (reveal) section.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }, [reveal]);
   if (!steps.length) return null;
 
   const slug = project.summary.slug;
@@ -90,6 +95,15 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
     setFailure(null);
   }
 
+  const allDropped = drops.length === steps.length;
+
+  function dropAll(): void {
+    setTidy(true);
+    setChoices(allDropped ? {} : Object.fromEntries(steps.map((step) => [step.node, "drop" as const])));
+    setRefused({});
+    setFailure(null);
+  }
+
   function leave(): void {
     setTidy(false);
     setChoices({});
@@ -110,7 +124,6 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
         try {
           await client.dropSteps(request.current(slug, nodes, note));
         } catch (cause) {
-          // All or none: nothing was dropped. The named row is marked; every choice stays.
           const node = nodes[refusedIndex(cause) ?? -1];
           if (node) setRefused({ [node]: reason(cause) });
           else setFailure(reason(cause));
@@ -139,7 +152,7 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
   }
 
   return (
-    <section className="plane plane-untouched" data-testid="untouched" aria-label={tx("plan.untouched")}>
+    <section ref={section} className="plane plane-untouched" data-testid="untouched" aria-label={tx("plan.untouched")}>
       <span className="plane-dot gd todo" aria-hidden="true" />
       <div className="plane-top">
         <button type="button" className="plane-h" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -150,6 +163,11 @@ export function Untouched({ project, steps, selected, onSelect, canMutate, onRef
         {open && !tidy ? (
           <button type="button" className="link tidy-start" disabled={!canMutate} onClick={() => setTidy(true)}>
             {tx("plan.tidy")}
+          </button>
+        ) : null}
+        {open && canMutate && steps.length > 1 ? (
+          <button type="button" className="link tidy-all" disabled={busy} onClick={dropAll}>
+            {tx(tidy && allDropped ? "plan.tidy_clear" : "plan.tidy_drop_all")}
           </button>
         ) : null}
       </div>

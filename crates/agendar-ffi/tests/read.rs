@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Contract v1 reads (`refresh`, `now`, `projects`, `project`, `card`) on an
-//! empty Vault, on the generated workload, and on hand-built states. A second
-//! host reads the same Vault through the core, and the rows must agree with
-//! it: order, counts and revisions.
-
-// The synthetic workload the iOS fixture Vault is generated from.
 #[path = "../../agendar-core/tests/support/mod.rs"]
 mod support;
 #[path = "../../agendar-core/tests/workload/mod.rs"]
@@ -22,8 +16,8 @@ use agendar_core::reduce::{activity, brief, ordering, stats};
 use agendar_core::service::{Fresh, Service};
 use agendar_core::vault::{Clock, SystemClock, Vault};
 use agendar_ffi::{
-    ActivityKind, AskMode, CardStatus, Confidence, FactClaim, FfiError, Guard, NeedKind,
-    RefusalCode, Risk, Session, StepGate, StepProgress,
+    ActivityKind, AskMode, CardStatus, Choice, Confidence, FactClaim, FfiError, Guard, NeedKind,
+    RefusalCode, Risk, Session, StepGate, StepProgress, Surface,
 };
 use serde_json::{Value, json};
 
@@ -31,8 +25,6 @@ const MAC: &str = "h-00000000000000000000000001";
 const SESSION: &str = "00000000000000000000000101";
 const PROJECT: &str = "mobile";
 
-/// One Vault made by the Mac, read by a mobile client (the facade) and by a
-/// third host through the core (what the desktop reads).
 struct World {
     dir: tempfile::TempDir,
     next_id: u64,
@@ -56,7 +48,6 @@ impl World {
         self.dir.path().join("vault")
     }
 
-    /// The facade as one more host with its own data directory.
     fn open(&self, name: &str) -> Session {
         Session::open(
             self.vault().display().to_string(),
@@ -65,7 +56,6 @@ impl World {
         .expect("open")
     }
 
-    /// The same Vault as the core reduces it for the desktop.
     fn core(&self) -> Fresh {
         Service::open(&self.vault(), &self.dir.path().join("mac"))
             .expect("core")
@@ -73,7 +63,6 @@ impl World {
             .expect("core refresh")
     }
 
-    /// Append one event line `age_s` seconds old, as its writer's host would.
     fn push_in(
         &mut self,
         project: &str,
@@ -151,7 +140,6 @@ impl World {
         )
     }
 
-    /// A declared project with one started step and one open ask on it.
     fn with_open_ask(card: Value) -> (Self, String) {
         let mut world = Self::new();
         world.declare(600);
@@ -174,7 +162,6 @@ fn agent() -> Value {
     json!({"harness": "generic", "session": SESSION})
 }
 
-/// The policy evaluation an ask declares: the card's worst-case risk.
 fn policy(card: &Value) -> Value {
     let options = card["options"].as_array().expect("options");
     let rank = |value: &Value| match value["reversibility"].as_str() {
@@ -195,7 +182,6 @@ fn policy(card: &Value) -> Value {
     })
 }
 
-/// Two easy options with a medium-confidence recommendation: guard `easy`.
 fn card() -> Value {
     json!({
         "already_checked": [{"text": "Hooks are installed.", "claim": "agent_says"}],
@@ -221,7 +207,6 @@ fn core_code(error: FfiError) -> String {
     }
 }
 
-/// The core's active Needs-you list across projects, in the core's order.
 fn core_needs(fresh: &Fresh) -> Vec<NeedsYouItem> {
     let mut needs: Vec<NeedsYouItem> = fresh
         .state
@@ -245,7 +230,6 @@ fn every_read_works_on_an_empty_vault() {
     let world = World::new();
     let mobile = world.open("mobile");
 
-    // Before the first refresh the cached index is empty, not an error.
     assert!(mobile.projects().expect("projects").is_empty());
     assert!(mobile.now(None).expect("now").needs.is_empty());
 
@@ -300,7 +284,6 @@ fn only_refresh_reads_the_vault() {
     assert_eq!(first.events, 4);
     assert_eq!(mobile.now(None).expect("now").needs.len(), 1);
 
-    // New lines in the Vault are not seen until the next refresh.
     world.step(10, "n1", "Second step", &["n0"]);
     assert_eq!(
         mobile
@@ -375,8 +358,6 @@ fn an_open_ask_is_a_row_and_a_card_with_the_desktop_revision() {
     );
     assert!(board.snoozed.is_empty() && board.done_since.is_empty());
 
-    // The one session is in exactly one list, and the lists agree with the
-    // project row.
     let rows = mobile.projects().expect("projects");
     assert_eq!(rows.len(), 1);
     let summary = &project.summary;
@@ -385,7 +366,6 @@ fn an_open_ask_is_a_row_and_a_card_with_the_desktop_revision() {
     assert_eq!(rows[0].glyph, summary.glyph);
     assert_eq!(rows[0].needs, 1);
     assert_eq!(rows[0].needs, summary.needs_count);
-    // Stalled on the ask: counted as stalled only, though still live.
     assert_eq!((summary.active_agents, summary.stalled_agents), (1, 1));
     assert_eq!(rows[0].moving as usize, board.moving.len());
     assert_eq!(rows[0].stalled as usize, board.stalled.len());
@@ -473,7 +453,6 @@ fn the_guard_follows_the_core_for_costly_and_external_cards() {
         (card.guard, card.risk, card.external),
         (Guard::Confirm, Risk::Irreversible, true)
     );
-    // The option keeps its declared reversibility; `external` is beside it.
     assert_eq!(card.options[0].risk, Risk::Easy);
     assert!(card.options[0].external);
     let card = mobile.card(low.clone()).expect("card");
@@ -500,9 +479,17 @@ fn an_answer_is_here_on_its_host_and_elsewhere_on_the_others() {
     mobile.refresh(2_000).expect("refresh");
     let open_revision = mobile.card(ask.clone()).expect("card").revision;
     let answer = mobile
-        .answer(ask.clone(), "inbox".to_owned())
-        .expect("answer");
-    // The cards read the index: the answer shows after the next refresh.
+        .answer_checked(
+            ask.clone(),
+            Choice::Option {
+                id: "inbox".to_owned(),
+            },
+            open_revision.clone(),
+            Surface::App,
+            "Use inbox on next start".to_owned(),
+        )
+        .expect("answer")
+        .answer_id;
     mobile.refresh(2_000).expect("refresh");
 
     let here = mobile.card(ask.clone()).expect("card");
@@ -513,7 +500,6 @@ fn an_answer_is_here_on_its_host_and_elsewhere_on_the_others() {
             answer_id: answer.clone(),
         }
     );
-    // The receipt is part of the revision, as on the desktop.
     assert_ne!(here.revision, open_revision);
     assert!(mobile.now(None).expect("now").needs.is_empty());
     assert_eq!(mobile.projects().expect("projects")[0].needs, 0);
@@ -526,7 +512,6 @@ fn an_answer_is_here_on_its_host_and_elsewhere_on_the_others() {
         .iter()
         .map(|host| (host.host.as_str(), host.is_self))
         .collect();
-    // Newest first: the mobile client answered after the Mac's last event.
     assert_eq!(hosts, [(mobile_host.as_str(), false), (MAC, false)]);
     let elsewhere = tablet.card(ask.clone()).expect("card");
     assert_eq!(
@@ -545,7 +530,6 @@ fn an_answer_is_here_on_its_host_and_elsewhere_on_the_others() {
             .any(|host| host.is_self && host.host == mobile_host)
     );
 
-    // The agent's ack keeps the status.
     world.push(
         0,
         &agent_writer(),
@@ -642,7 +626,6 @@ fn a_timed_out_ask_shows_its_default_then_is_defaulted() {
 #[test]
 fn a_rescue_row_has_no_guard_and_the_need_revision() {
     let (mut world, ask) = World::with_open_ask(card());
-    // A dependency cycle the reducer rejects: an active rescue row.
     world.step(300, "n1", "Second step", &["n2"]);
     world.step(290, "n2", "Third step", &["n1"]);
     let mobile = world.open("mobile");
@@ -677,14 +660,12 @@ fn a_rescue_row_has_no_guard_and_the_need_revision() {
         serde_json::from_str(row.question_msg_json.as_deref().expect("question msg"))
             .expect("json");
     assert_eq!(question["key"], "need.q.cycle");
-    // A rescue row has no card.
     assert_eq!(
         core_code(mobile.card(row.source.clone()).expect_err("no card")),
         "E_NOT_FOUND"
     );
     assert!(mobile.card(ask).is_ok());
 
-    // Nobody snoozed anything in this Vault (`tests/snooze.rs` does).
     assert!(board.snoozed.is_empty());
     assert!(board.needs.iter().all(|row| row.snoozed_until.is_none()));
     let page = mobile.project(PROJECT.to_owned()).expect("page");
@@ -700,8 +681,6 @@ fn a_rescue_row_has_no_guard_and_the_need_revision() {
 fn a_project_page_lists_the_plan_in_order_with_the_desktop_forecast() {
     let mut world = World::new();
     world.declare(40_000);
-    // Three steps finished after an hour or more each, one in progress, one
-    // not started. `a-last` depends on `z-first`, so it comes after it.
     for (index, node) in ["d1", "d2", "d3"].into_iter().enumerate() {
         let age = 30_000 - 8_000 * index as i64;
         world.step(age + 10, node, &format!("Done {node}"), &[]);
@@ -752,7 +731,6 @@ fn a_project_page_lists_the_plan_in_order_with_the_desktop_forecast() {
         (None, None)
     );
 
-    // The forecast is the one the desktop's statistics build.
     let core = world.core();
     let project = &core.state.projects[&ProjectSlug::parse(PROJECT).expect("slug")];
     let expected = stats::build(project, &core.events, core.now)
@@ -792,8 +770,6 @@ fn a_project_page_carries_the_desktop_activity_and_header_numbers() {
                "deadline": {"op": "set", "value": "2030-01-01T00:00:00.000Z"}}),
     );
     world.step(29_940, "n1", "Second step", &["n0"]);
-    // A step finished in 90 minutes inside the last day, then a question the
-    // owner answers, then a progress update.
     let first = world.start(20_000, "n0");
     world.push(
         14_600,
@@ -823,7 +799,6 @@ fn a_project_page_carries_the_desktop_activity_and_header_numbers() {
     mobile.refresh(2_000).expect("refresh");
     let page = mobile.project(PROJECT.to_owned()).expect("page");
 
-    // The feed and the numbers are the ones the desktop host builds.
     let core = world.core();
     let slug = ProjectSlug::parse(PROJECT).expect("slug");
     let project = &core.state.projects[&slug];
@@ -916,7 +891,6 @@ fn a_project_page_carries_the_desktop_activity_and_header_numbers() {
     }
     assert!(page.deliveries.is_empty());
 
-    // The step fields the desktop's plan shows.
     let first = &page.steps[0];
     assert_eq!(first.milestone.as_deref(), Some("Beta"));
     assert_eq!(first.priority, 2);
@@ -940,7 +914,6 @@ fn the_activity_is_capped_at_forty_lines_newest_first() {
     world.declare(100_000);
     world.step(99_000, "n0", "First step", &[]);
     let attempt = world.start(98_000, "n0");
-    // Sixty updates ten minutes apart: none folds into its neighbour.
     for index in 0..60 {
         world.push(
             36_000 - 600 * index,
@@ -973,7 +946,6 @@ fn projects_come_in_the_core_order_without_archived_ones() {
             json!({"brief": "Fixture", "goal": "Order", "title": title}),
         );
     }
-    // Only `beta` needs the owner: it sorts before its quiet neighbours.
     for (seconds, node) in [(800, "n0"), (700, "n1")] {
         world.push_in(
             "beta",
@@ -1017,15 +989,44 @@ fn projects_come_in_the_core_order_without_archived_ones() {
     assert_eq!(slugs, expected);
     assert_eq!(slugs, ["beta", "alpha"], "{:?}", core.state.diagnostics);
     assert_eq!(rows[0].needs, 1);
-    // An archived project still has a page, and is on no list.
     assert_eq!(
         mobile.project("gamma".to_owned()).expect("page").row.slug,
         "gamma"
     );
 }
 
-/// The workload the iOS fixture Vault is generated from, at a size a test
-/// can afford: 120 features from three agent hosts, one open ask.
+#[test]
+fn a_project_row_carries_its_icon_once_one_is_declared() {
+    let mut world = World::new();
+    world.declare(900);
+    let mobile = world.open("mobile");
+    mobile.refresh(2_000).expect("refresh");
+    assert_eq!(mobile.projects().expect("projects")[0].icon, None);
+
+    let sha = "ab".repeat(32);
+    world.push(
+        800,
+        &operator(),
+        "project.declared",
+        json!({}),
+        json!({"icon": {"host": MAC, "sha256": sha, "ext": "svg", "bytes": 120}, "glyph": "server"}),
+    );
+    mobile.refresh(2_000).expect("refresh");
+    let row = mobile.projects().expect("projects").remove(0);
+    let icon = row.icon.clone().expect("icon");
+    assert_eq!(icon.ext, "svg");
+    assert_eq!(icon.sha256, sha);
+    assert_eq!(icon.bytes, 120);
+    assert!(icon.path.ends_with(".svg"), "{}", icon.path);
+    assert!(icon.path.contains(PROJECT), "{}", icon.path);
+    assert_eq!(row.glyph, "server");
+    assert_eq!(
+        mobile.project(PROJECT.to_owned()).expect("page").row,
+        row,
+        "the page row is the list row"
+    );
+}
+
 fn generated(vault: &Path, now: UtcTime) -> usize {
     let shape = |base: UtcTime| workload::Shape {
         features: 120,
@@ -1034,7 +1035,6 @@ fn generated(vault: &Path, now: UtcTime) -> usize {
         open_ask: Some(100),
         base,
     };
-    // The last event is ten minutes old, as in the fixture.
     let (dry, as_of) = workload::workload(&shape(now));
     let span = (as_of.millis() - now.millis()) / 1000;
     let (events, _) = workload::workload(&shape(now.add_seconds(-span)));
@@ -1081,8 +1081,6 @@ fn the_generated_fixture_reads_like_the_desktop() {
     let project = &core.state.projects[&slug];
     let policy = &project.policy.revision;
 
-    // Needs you: the core's active rows, in the core's order, with the
-    // desktop's revisions.
     let expected = core_needs(&core);
     let board = mobile.now(None).expect("now");
     assert_eq!(board.needs.len(), expected.len());
@@ -1125,7 +1123,6 @@ fn the_generated_fixture_reads_like_the_desktop() {
     assert_eq!(board.stalled.len(), summary.stalled_agents as usize);
     assert!(board.moving.len() <= summary.active_agents as usize);
 
-    // Every card of the project opens, with the desktop's revision.
     for (id, decision) in &project.decisions {
         let card = mobile.card(id.as_str().to_owned()).expect("card");
         assert_eq!(
@@ -1135,7 +1132,6 @@ fn the_generated_fixture_reads_like_the_desktop() {
         let open = decision.lifecycle == agendar_core::model::DecisionLifecycle::Open;
         assert_eq!(card.status == CardStatus::Open, open, "{id}");
         if !open {
-            // The Mac's operator answered them all.
             assert!(
                 matches!(&card.status, CardStatus::AnsweredElsewhere { host, .. } if host == MAC),
                 "{card:?}"
@@ -1143,8 +1139,6 @@ fn the_generated_fixture_reads_like_the_desktop() {
         }
     }
 
-    // The page: every step once, each after the steps it depends on unless
-    // the plan has them in a cycle.
     let page = mobile.project(workload::PROJECT.to_owned()).expect("page");
     assert_eq!(page.steps.len(), project.features.len());
     let listed = |rows: &[agendar_ffi::NeedRow]| -> Vec<(String, String)> {
@@ -1174,20 +1168,56 @@ fn the_generated_fixture_reads_like_the_desktop() {
         .collect();
     assert!(late.is_empty(), "{late:?}");
 
-    // Done since: the brief's Delivered rows after the mark, newest first.
     let mark = world.now.add_seconds(-86_400);
     let delivered = brief::build(&core.state, &core.events, Some(mark)).delivered;
     assert!(!delivered.is_empty());
     let done = mobile.now(Some(mark.canonical())).expect("now").done_since;
-    let ids: Vec<&str> = done.iter().map(|row| row.id.as_str()).collect();
-    let expected_ids: Vec<&str> = delivered.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(ids, expected_ids);
-    assert_eq!(done[0].text, delivered[0].text);
-    assert_eq!(done[0].project, workload::PROJECT);
+    let delivered_ids: Vec<&str> = delivered.iter().map(|row| row.id.as_str()).collect();
+    let listed: Vec<&str> = done
+        .iter()
+        .map(|row| row.id.as_str())
+        .filter(|id| id.starts_with("delivered:"))
+        .collect();
+    assert_eq!(listed, delivered_ids);
+    for row in &delivered {
+        let found = done.iter().find(|done| done.id == row.id).expect("row");
+        assert_eq!(found.text, row.text);
+    }
+    let delivered_nodes: Vec<&NodePath> = delivered
+        .iter()
+        .flat_map(|row| &row.source_ids)
+        .filter_map(|id| project.deliveries.get(id))
+        .map(|delivery| &delivery.node)
+        .collect();
+    let finished: Vec<&agendar_ffi::DoneRow> = done
+        .iter()
+        .filter(|row| row.id.starts_with("done:"))
+        .collect();
+    assert_eq!(finished.len() + listed.len(), done.len());
+    for row in &finished {
+        let node = row
+            .id
+            .strip_prefix(&format!("done:{}:", workload::PROJECT))
+            .expect("finished row");
+        let node = NodePath::parse(node).expect("node");
+        let feature = &project.features[&node];
+        assert!(
+            matches!(
+                feature.progress,
+                agendar_core::model::Progress::Done | agendar_core::model::Progress::Verified
+            ),
+            "{node:?}"
+        );
+        assert_eq!(row.text, feature.title);
+        assert!(!delivered_nodes.contains(&&node), "{node:?} twice");
+    }
+    let mut unique: Vec<&str> = done.iter().map(|row| row.id.as_str()).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), done.len());
+    assert!(done.iter().all(|row| row.project == workload::PROJECT));
     assert!(done.windows(2).all(|pair| pair[0].at >= pair[1].at));
     assert!(done.iter().all(|row| row.at > mark.canonical()));
-    // A mark without a fraction of a second is accepted, and nothing is
-    // newer than now.
     let whole = format!("{}Z", &world.now.add_seconds(60).canonical()[..19]);
     assert!(mobile.now(Some(whole)).expect("now").done_since.is_empty());
 }
@@ -1213,7 +1243,6 @@ fn a_file_that_is_not_downloaded_is_waiting() {
         freshness.waiting,
         [format!("projects/{PROJECT}/{MAC}/s-{SESSION}.jsonl")]
     );
-    // What was read stays.
     assert_eq!(freshness.events, 4);
     assert_eq!(mobile.card(ask).expect("card").status, CardStatus::Open);
 }
@@ -1224,8 +1253,6 @@ fn a_refresh_that_cannot_take_the_index_lock_in_time_is_refused() {
     let mobile = world.open("mobile");
     assert_eq!(mobile.refresh(2_000).expect("refresh").events, 4);
 
-    // Another process of this device holds the ingest lock while the Vault
-    // has a new line to read.
     world.step(10, "n1", "Second step", &[]);
     let other = Service::open(&world.vault(), &world.dir.path().join("mobile")).expect("service");
     let index = agendar_core::index::open_index(other.local(), other.vault()).expect("index");
@@ -1235,7 +1262,6 @@ fn a_refresh_that_cannot_take_the_index_lock_in_time_is_refused() {
         panic!("a refusal, not {refused}");
     };
     assert_eq!(code, RefusalCode::RefreshTimeout);
-    // The cached reads still answer with what was read before.
     assert_eq!(
         mobile
             .project(PROJECT.to_owned())
@@ -1251,7 +1277,6 @@ fn a_refresh_that_cannot_take_the_index_lock_in_time_is_refused() {
 
 #[test]
 fn an_assumption_the_owner_may_still_replace_is_defaulted() {
-    // A costly local choice: the balanced policy lets the agent assume.
     let mut costly = card();
     costly["options"][1]["reversibility"] = json!("costly");
     let mut assume = policy(&costly);
@@ -1279,7 +1304,6 @@ fn an_assumption_the_owner_may_still_replace_is_defaulted() {
     mobile.refresh(2_000).expect("refresh");
     let core = world.core();
     let (_, decision) = find_decision(&core.state, &event(&ask)).expect("decision");
-    // The core keeps the ask open and answerable.
     assert_eq!(
         decision.lifecycle,
         agendar_core::model::DecisionLifecycle::Open,
@@ -1298,4 +1322,176 @@ fn an_assumption_the_owner_may_still_replace_is_defaulted() {
             at: world.now.add_seconds(-400).canonical(),
         }
     );
+}
+
+fn steward() -> String {
+    format!("{MAC}/steward")
+}
+
+#[test]
+fn observed_windows_at_work_are_moving_once() {
+    let (mut world, _ask) = World::with_open_ask(card());
+    let observe = |world: &mut World, key: &str, state: &str, extra: Value| {
+        let mut body = json!({"observer_key": key, "harness": "claude_code", "state": state});
+        for (field, value) in extra.as_object().expect("extra") {
+            body[field] = value.clone();
+        }
+        world.push(120, &steward(), "session.observed", json!({}), body);
+    };
+    observe(&mut world, "w1", "working", json!({"worktree": "feat-now"}));
+    observe(&mut world, "w2", "permission", json!({"context": "t9"}));
+    observe(
+        &mut world,
+        "w3",
+        "waiting",
+        json!({"session": "00000000000000000000000103"}),
+    );
+    observe(&mut world, "w4", "working", json!({"session": SESSION}));
+    let mobile = world.open("mobile");
+    mobile.refresh(2_000).expect("refresh");
+
+    let core = world.core();
+    let slug = ProjectSlug::parse(PROJECT).expect("slug");
+    let project = &core.state.projects[&slug];
+    let keys: Vec<&str> = project
+        .observed_agents
+        .iter()
+        .map(|agent| agent.observer_key.as_str())
+        .collect();
+    assert!(keys.contains(&"w4"), "{keys:?}");
+    let shown: Vec<&str> = agendar_core::reduce::motion::active_observed(project)
+        .iter()
+        .map(|agent| agent.observer_key.as_str())
+        .collect();
+    assert_eq!(shown, ["w1", "w2"]);
+
+    let board = mobile.now(None).expect("now");
+    assert_eq!(board.stalled.len(), 1, "{:?}", board.stalled);
+    assert_eq!(board.stalled[0].session, SESSION);
+    let mut moving: Vec<(&str, Option<&str>, &str, Option<_>)> = board
+        .moving
+        .iter()
+        .map(|row| {
+            assert_eq!(row.project, PROJECT);
+            (
+                row.session.as_str(),
+                row.step_title.as_deref(),
+                row.harness.as_str(),
+                row.stall,
+            )
+        })
+        .collect();
+    moving.sort_by_key(|row| row.0);
+    assert_eq!(
+        moving,
+        [
+            ("observed:w1", Some("feat-now"), "claude_code", None),
+            ("observed:w2", Some("t9"), "claude_code", None),
+        ]
+    );
+    let observed_since = project
+        .observed_agents
+        .iter()
+        .find(|agent| agent.observer_key == "w1")
+        .expect("w1")
+        .since;
+    let w1 = board.moving.iter().find(|row| row.session == "observed:w1");
+    assert_eq!(w1.expect("w1").since, observed_since.to_string());
+
+    let rows = mobile.projects().expect("projects");
+    assert_eq!((rows[0].moving, rows[0].stalled), (2, 1));
+    assert_eq!(rows[0].moving as usize, board.moving.len());
+    assert_eq!(rows[0].stalled as usize, board.stalled.len());
+}
+
+#[test]
+fn done_since_lists_accepted_deliveries_and_finished_steps_once() {
+    let mut world = World::new();
+    world.declare(9_000);
+    for (node, title) in [
+        ("n0", "Finished early"),
+        ("n1", "Delivered"),
+        ("n2", "Finished late"),
+        ("n3", "Reopened"),
+        ("n4", "Finished before the mark"),
+    ] {
+        world.step(8_900, node, title, &[]);
+    }
+    let finish = |world: &mut World, age_s: i64, node: &str, attempt: &str| {
+        world.push(
+            age_s,
+            &agent_writer(),
+            "work.progress",
+            json!({"node": node, "attempt": attempt}),
+            json!({"agent": agent(), "evidence": [], "status": "done"}),
+        )
+    };
+    let n0 = world.start(8_000, "n0");
+    finish(&mut world, 3_000, "n0", &n0);
+    let n1 = world.start(7_900, "n1");
+    let delivery = world.push(
+        3_500,
+        &agent_writer(),
+        "delivery",
+        json!({"node": "n1", "attempt": n1}),
+        json!({
+            "agent": agent(),
+            "name": "Delivered screen",
+            "demos": [{"kind": "preview_url", "body": {"url": "http://localhost:3000/"}}],
+            "criteria": [],
+            "disclosure": {"proven": ["It renders."], "not_proven_yet": [], "faked_for_now": []},
+        }),
+    );
+    finish(&mut world, 3_200, "n1", &n1);
+    let n2 = world.start(7_800, "n2");
+    finish(&mut world, 2_000, "n2", &n2);
+    let n3 = world.start(7_700, "n3");
+    finish(&mut world, 2_500, "n3", &n3);
+    world.push(
+        1_000,
+        &agent_writer(),
+        "work.progress",
+        json!({"node": "n3", "causes": [n3]}),
+        json!({"agent": agent(), "eta": {"max_s": 900, "min_s": 300}, "evidence": [], "status": "started"}),
+    );
+    let n4 = world.start(7_600, "n4");
+    finish(&mut world, 6_000, "n4", &n4);
+
+    let mobile = world.open("mobile");
+    mobile.refresh(2_000).expect("refresh");
+    let read = mobile.delivery(delivery.clone()).expect("delivery");
+    mobile
+        .review(delivery, read.revision, agendar_ffi::Verdict::Accept)
+        .expect("review");
+    mobile.refresh(2_000).expect("refresh");
+
+    let core = world.core();
+    let slug = ProjectSlug::parse(PROJECT).expect("slug");
+    let project = &core.state.projects[&slug];
+    let progress = |node: &str| project.features[&NodePath::parse(node).expect("node")].progress;
+    assert!(!progress("n3").is_terminal(), "{:?}", progress("n3"));
+    assert!(progress("n0").is_terminal() && progress("n2").is_terminal());
+
+    let mark = world.now.add_seconds(-4_000);
+    let delivered = brief::build(&core.state, &core.events, Some(mark)).delivered;
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    let done = mobile.now(Some(mark.canonical())).expect("now").done_since;
+    let rows: Vec<(&str, &str)> = done
+        .iter()
+        .map(|row| (row.id.as_str(), row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("done:mobile:n2", "Finished late"),
+            ("done:mobile:n0", "Finished early"),
+            (delivered[0].id.as_str(), delivered[0].text.as_str()),
+        ]
+    );
+    assert!(done.iter().all(|row| row.project == PROJECT));
+    assert!(done.windows(2).all(|pair| pair[0].at > pair[1].at));
+    assert!(done.iter().all(|row| row.at > mark.canonical()));
+    assert_eq!(done[0].at, world.now.add_seconds(-2_000).canonical());
+    assert_eq!(done[1].at, world.now.add_seconds(-3_000).canonical());
+    assert_eq!(done[2].at, world.now.add_seconds(-3_500).canonical());
 }

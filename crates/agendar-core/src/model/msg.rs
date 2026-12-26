@@ -1,15 +1,7 @@
-//! Language-neutral display messages for text the core writes for humans.
-//!
-//! The core keeps its English `text` (agents and the CLI read it). Next to it, a
-//! [`Msg`] names a key in the app's message catalog plus typed arguments, so the
-//! app renders the same line in the human's chosen language without the core
-//! knowing that language, and a language switch needs no new projection.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// One catalog key with its arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Msg {
@@ -18,19 +10,13 @@ pub struct Msg {
     pub args: BTreeMap<String, MsgArg>,
 }
 
-/// A typed argument; the app formats each kind for the active language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum MsgArg {
-    /// Shown as written: titles, names, questions.
     Text(String),
-    /// A count. An argument named `n` also picks the `.one`/`.other` key.
     Count(u64),
-    /// An age or duration in whole minutes.
     Minutes(u64),
-    /// A nested message.
     Msg(Box<Msg>),
-    /// Messages joined with the language's list separator.
     List(Vec<Msg>),
 }
 

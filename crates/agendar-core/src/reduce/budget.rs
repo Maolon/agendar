@@ -1,30 +1,21 @@
-//! Speculation budget projection and admission.
-//!
-//! Usage is derived from the full converged event set at one `as_of`, never
-//! from a snapshot another writer claimed. Defaults: 10 features built on
-//! unconfirmed choices, 2 slices awaiting review, 4 h without a demo.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::event::{Budget, BudgetUsage};
 use crate::model::ids::{EventId, NodePath, UtcTime};
 use crate::model::state::{
-    DecisionState, DeliveryState, FeatureState, Progress, Receipt, ReviewStatus,
+    DecisionState, DeliveryState, FeatureState, Lease, Progress, Receipt, ReviewStatus,
 };
 use crate::reduce::assumptions;
 
-/// Counts derived from one converged project state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Activity<'a> {
     pub speculative_features: u32,
     pub pending_slices: u32,
     pub demo_gap_s: u64,
-    /// The step the demo clock runs for, when one is in progress.
     pub demo_step: Option<DemoStep<'a>>,
 }
 
-/// The started, undelivered step the demo clock runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemoStep<'a> {
     pub node: &'a NodePath,
@@ -33,7 +24,6 @@ pub struct DemoStep<'a> {
 }
 
 impl<'a> DemoStep<'a> {
-    /// The step as the board holds it; `None` for a node the board lacks.
     pub fn of(
         node: Option<&NodePath>,
         features: &'a BTreeMap<NodePath, FeatureState>,
@@ -47,18 +37,8 @@ impl<'a> DemoStep<'a> {
     }
 }
 
-impl Activity<'_> {
-    pub fn into_usage(self, budget: &Budget) -> BudgetUsage {
-        usage(budget, self)
-    }
-}
+impl Activity<'_> {}
 
-/// Features whose current attempt still carries an unconfirmed assumption.
-///
-/// A dropped attempt is abandoned work: it never counts against the cap and
-/// keeps no live assumption, even though the receipt IDs stay on the attempt
-/// for history. The same predicate drives both the projected
-/// usage and admission, so a confirmed feature is a new admission again.
 pub fn speculative_nodes(
     features: &BTreeMap<NodePath, FeatureState>,
     decisions: &BTreeMap<EventId, DecisionState>,
@@ -74,7 +54,6 @@ pub fn speculative_nodes(
         .collect()
 }
 
-/// Count of features whose current attempt is still speculative.
 pub fn speculative_features(
     features: &BTreeMap<NodePath, FeatureState>,
     decisions: &BTreeMap<EventId, DecisionState>,
@@ -86,9 +65,6 @@ pub fn speculative_features(
         .unwrap_or(u32::MAX)
 }
 
-/// Distinct `(slice, receipt)` pairs whose latest delivery still awaits review.
-/// Several demos on one delivery count once, and a superseded delivery never
-/// occupies the budget.
 pub fn pending_slices(
     deliveries: &BTreeMap<EventId, DeliveryState>,
     features: &BTreeMap<NodePath, FeatureState>,
@@ -107,11 +83,6 @@ pub fn pending_slices(
     keys.len().try_into().unwrap_or(u32::MAX)
 }
 
-/// Wall-clock seconds since the last demo while speculative work is in flight.
-///
-/// Before the first delivery the earliest active start is the baseline. With no
-/// current doing/done-awaiting-review work the gap is zero: an idle project is
-/// not "due a demo".
 pub fn demo_gap(
     as_of: UtcTime,
     last_demo: Option<UtcTime>,
@@ -121,11 +92,15 @@ pub fn demo_gap(
     if !active {
         return 0;
     }
-    let base = last_demo.or(earliest_active_start).unwrap_or(as_of);
+    let base = match (last_demo, earliest_active_start) {
+        (Some(demo), Some(start)) => demo.max(start),
+        (Some(demo), None) => demo,
+        (None, Some(start)) => start,
+        (None, None) => as_of,
+    };
     u64::try_from((as_of.millis() - base.millis()).max(0) / 1000).unwrap_or(0)
 }
 
-/// The demo-gap reason: how long, the limit, and the step to deliver.
 fn demo_gap_reason(activity: Activity<'_>, max_gap: u64) -> String {
     let gap = duration_label(activity.demo_gap_s);
     let limit = duration_label(max_gap);
@@ -139,8 +114,6 @@ fn demo_gap_reason(activity: Activity<'_>, max_gap: u64) -> String {
     }
 }
 
-/// The refusal's hint: the delivery that restarts the clock when the demo gap
-/// is among the reasons and a step is in progress.
 fn refusal_hint(demo_step: Option<DemoStep<'_>>) -> String {
     match demo_step {
         Some(step) => format!(
@@ -162,7 +135,6 @@ fn duration_label(seconds: u64) -> String {
     }
 }
 
-/// Project the usage DTO and its blocking reasons.
 pub fn usage(budget: &Budget, activity: Activity<'_>) -> BudgetUsage {
     let mut reasons = Vec::new();
     if activity.speculative_features > budget.max_speculative_features {
@@ -191,11 +163,6 @@ pub fn usage(budget: &Budget, activity: Activity<'_>) -> BudgetUsage {
     }
 }
 
-/// Refuse a new speculative admission that the budget cannot absorb.
-///
-/// `projected_speculative` already includes the feature this operation would
-/// introduce. An operation at exactly the cap is admitted only while it does
-/// not raise the count; the next unrelated speculative feature fails.
 pub fn refuse_new_speculation(
     budget: &Budget,
     activity: Activity<'_>,
@@ -233,7 +200,6 @@ pub fn refuse_new_speculation(
     )
 }
 
-/// Admission check for one proposed speculative operation.
 pub fn admit_speculation(
     budget: &Budget,
     activity: Activity<'_>,
@@ -250,17 +216,21 @@ pub fn admit_speculation(
     }
 }
 
-/// Whether a feature counts as in-flight work for the demo-gap clock.
-///
-/// `review_pending` is [`review_pending_nodes`] of the project's deliveries.
 pub fn in_flight(feature: &FeatureState, review_pending: &BTreeSet<&NodePath>) -> bool {
-    let doing = feature.progress == Progress::Doing;
+    if feature.kind.is_watch() {
+        return false;
+    }
+    let claimed = feature
+        .claim
+        .as_ref()
+        .is_none_or(|claim| claim.state != Lease::Free);
+    let doing =
+        feature.progress == Progress::Doing && claimed && !feature.paused && !feature.dormant;
     let awaiting_review =
         feature.progress == Progress::Done && review_pending.contains(&feature.node);
     doing || awaiting_review
 }
 
-/// Nodes with a current (not superseded) delivery still awaiting review.
 pub fn review_pending_nodes(deliveries: &BTreeMap<EventId, DeliveryState>) -> BTreeSet<&NodePath> {
     deliveries
         .values()

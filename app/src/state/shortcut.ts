@@ -1,9 +1,3 @@
-/**
- * Keyboard shortcut labels for the platform the app runs on. The handlers
- * accept Meta or Ctrl everywhere; only the hint differs: macOS shows glyphs
- * (⌘K), Windows and Linux spell the key out (Ctrl+K).
- */
-
 export type Shortcut =
   | "mod+k"
   | "mod+enter"
@@ -60,7 +54,6 @@ interface NavigatorLike {
   userAgentData?: { platform?: string };
 }
 
-/** macOS and iOS read as mac; everything else gets the Ctrl spelling. */
 export function detectMac(nav: NavigatorLike | undefined = globalThis.navigator): boolean {
   if (!nav) return false;
   const platform = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
@@ -69,13 +62,11 @@ export function detectMac(nav: NavigatorLike | undefined = globalThis.navigator)
 
 let cached: boolean | undefined;
 
-/** The platform, detected once per window. */
 export function isMac(): boolean {
   cached ??= detectMac();
   return cached;
 }
 
-/** Tests only: detect again on the next call. */
 export function resetShortcutPlatform(): void {
   cached = undefined;
 }

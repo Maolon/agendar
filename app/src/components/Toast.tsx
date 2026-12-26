@@ -1,3 +1,4 @@
+import { PresenceSurface } from "../motion";
 import { Icon } from "./Icon";
 
 export interface ToastAction {
@@ -8,7 +9,6 @@ export interface ToastAction {
 export interface ToastMessage {
   id: number;
   message: string;
-  /** `warn`: a caution the person must read now (a second confirmation). */
   tone: "status" | "alert" | "warn";
   action?: ToastAction;
 }
@@ -17,9 +17,15 @@ interface ToastProps {
   toast: ToastMessage | null;
 }
 
-/** Polite status for saved receipts, alert for recoverable errors. */
 export function Toast({ toast }: ToastProps) {
-  if (!toast) return null;
+  return (
+    <PresenceSurface open={toast !== null} preset="toast">
+      {toast ? <ToastBody toast={toast} /> : null}
+    </PresenceSurface>
+  );
+}
+
+function ToastBody({ toast }: { toast: ToastMessage }) {
   return (
     <div
       className={`toast on${toast.action ? " act" : ""}${toast.tone === "alert" ? " error" : ""}${toast.tone === "warn" ? " warn" : ""}`}

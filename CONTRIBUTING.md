@@ -29,7 +29,8 @@ cd app && VITE_AGENDAR_FIXTURES=1 pnpm dev   # the app with sample data
    `chore: ...` or `perf: ...`. Pull requests are squash-merged, so the title
    becomes the commit on `main`.
 3. The checks must pass: format, clippy and tests on macOS, Windows and Linux,
-   the frontend type-check and tests, the seed oracles and the version check.
+   the frontend type-check and tests, the comment check (no code comments), the
+   seed oracles and the version check.
    Each pull request also builds installable apps for every platform; find them
    under the run's artifacts.
 4. Squash-merge once the checks are green.

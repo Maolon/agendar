@@ -1,10 +1,3 @@
-/**
- * The Agendar mark: the step strip — two finished steps, the amber one that
- * needs you and a planned one, as in the project view. Sources:
- * app/src-tauri/icons/source.
- */
-
-/** The full app icon, for the setup screen. */
 export function AppLogo({ size = 64 }: { size?: number }) {
   return (
     <svg className="app-logo" width={size} height={size} viewBox="100 100 824 824" role="img" aria-label="Agendar">

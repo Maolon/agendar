@@ -9,7 +9,6 @@ interface ErrorStateProps {
   onRetry?: () => void;
 }
 
-/** Recoverable whole-window error; never pretends a mutation succeeded. */
 export function ErrorState({ title, message, hint, retryable, onRetry }: ErrorStateProps) {
   return (
     <div className="state-screen" data-tauri-drag-region>

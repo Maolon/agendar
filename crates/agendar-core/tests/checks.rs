@@ -1,6 +1,3 @@
-//! Approved Seen checks: profile binding, bounded execution and observation
-//! publication.
-
 mod support;
 
 use std::fs;
@@ -80,6 +77,7 @@ fn scratch() -> Scratch {
             process_start: agendar_core::runtime::sessions::process_identity(pid)
                 .expect("process identity"),
             repo_root: repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register session");
@@ -117,6 +115,7 @@ fn scratch() -> Scratch {
                     priority: None,
                     paused: None,
                     handoff: None,
+                    ..Default::default()
                 },
                 None,
             )
@@ -253,10 +252,6 @@ fn append_output(scratch: &Scratch, output: &[u8]) -> BlobRef {
     .expect("publish output")
 }
 
-/// The "not approved yet" revision is a real SHA-256 of the documented rule,
-/// not a sentinel: the UI computes the same two hashes itself before it asks a
-/// human to approve a profile. These goldens are also
-/// asserted by the frontend test `approval payload`.
 #[test]
 fn the_absent_approval_revision_is_the_documented_hash() {
     let normalized = checks::NormalizedProfile {
@@ -368,7 +363,6 @@ fn an_approved_check_records_seen_and_a_causal_review_accepts_it() {
         "a pending delivery is routed to the human review queue"
     );
 
-    // A review that does not see the observation stays pending.
     scratch
         .service
         .review_delivery(
@@ -426,7 +420,6 @@ fn an_approved_check_records_seen_and_a_causal_review_accepts_it() {
     assert_eq!(delivery.review_event.as_ref(), Some(&review));
     assert_eq!(project_state.rules[0].value.rule_id.as_str(), "check-bytes");
 
-    // A causally later explicit rereview can reverse the send-back.
     let (rereview, _) = scratch
         .service
         .review_delivery(
@@ -595,7 +588,7 @@ fn a_pending_review_blocks_downstream_until_accepted() {
             &scratch.project,
             &scratch.session,
             &scratch.node,
-            &scratch.attempt,
+            Some(&scratch.attempt),
             WorkStatus::Verified,
             vec![CriterionResult {
                 criterion: agendar_core::model::CriterionId::parse("bytes").expect("criterion"),
@@ -695,10 +688,6 @@ fn concurrent_observations_are_visible_as_a_frontier() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Review intents reach the step owner's inbox
-// ---------------------------------------------------------------------------
-
 fn review_packets(scratch: &Scratch) -> Vec<agendar_core::model::InboxPacket> {
     let (packets, _, _) = scratch
         .service
@@ -784,8 +773,6 @@ fn a_sent_back_delivery_reaches_the_step_owner_until_it_works_on_the_step_again(
     assert_eq!(body.verdict, ReviewVerdict::SendBack);
     assert_eq!(body.reason.as_deref(), Some("The screenshot is cropped"));
 
-    // Reading it is checkpointed with a delivered record the Vault accepts; a
-    // review has no ack, so the inbox keeps showing it.
     let written = scratch
         .service
         .mark_delivered(
@@ -811,7 +798,6 @@ fn a_sent_back_delivery_reaches_the_step_owner_until_it_works_on_the_step_again(
     )));
     assert_eq!(review_packets(&scratch).len(), 1);
 
-    // Starting the fix is the continuation that retires it.
     scratch
         .service
         .progress_started_applying(
@@ -861,7 +847,7 @@ fn an_accept_reaches_the_step_owner_until_it_marks_the_step_done() {
             &scratch.project,
             &scratch.session,
             &scratch.node,
-            &scratch.attempt,
+            Some(&scratch.attempt),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -880,7 +866,7 @@ fn a_finished_step_hears_a_send_back_but_not_an_accept() {
             &scratch.project,
             &scratch.session,
             &scratch.node,
-            &scratch.attempt,
+            Some(&scratch.attempt),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -927,10 +913,6 @@ fn a_finished_step_hears_a_send_back_but_not_an_accept() {
         Some("Wrong window")
     );
 }
-
-// ---------------------------------------------------------------------------
-// Finished work no decision asked for is delivered without a receipt
-// ---------------------------------------------------------------------------
 
 fn deliver_without_receipt(
     scratch: &Scratch,
@@ -1131,11 +1113,9 @@ fn detail(error: &agendar_core::error::AgendarError) -> Option<&str> {
 #[test]
 fn a_redelivery_replies_to_the_send_back_it_supersedes() {
     let scratch = scratch();
-    // Replies need a delivery to supersede.
     let error = redeliver(&scratch, None, vec![reply(None, "Fixed")]).expect_err("no supersedes");
     assert_eq!(error.code(), ErrorCode::Validation);
     assert_eq!(detail(&error), Some("delivery_replies_without_supersedes"));
-    // ... and that delivery must have been sent back.
     let error = redeliver(
         &scratch,
         Some(&scratch.delivery),
@@ -1170,7 +1150,6 @@ fn a_redelivery_replies_to_the_send_back_it_supersedes() {
         )
         .expect("send back");
 
-    // A comment number past the send-back's comments is refused.
     let error = redeliver(
         &scratch,
         Some(&scratch.delivery),
@@ -1179,7 +1158,6 @@ fn a_redelivery_replies_to_the_send_back_it_supersedes() {
     .expect_err("past the count");
     assert_eq!(error.code(), ErrorCode::Validation);
     assert_eq!(detail(&error), Some("reply_comment_out_of_range"));
-    // Wire rules: one reply per target, numbers from 1, short text.
     for (replies, code) in [
         (vec![reply(None, "a"), reply(None, "b")], "duplicate_reply"),
         (vec![reply(Some(0), "zero")], "reply_comment_out_of_range"),
@@ -1223,8 +1201,6 @@ fn a_redelivery_replies_to_the_send_back_it_supersedes() {
     );
     assert!(new.sent_back.is_none());
 
-    // The new fields are skipped when empty, so a first delivery projects
-    // and stores the same bytes as before.
     let old_json = serde_json::to_value(old).expect("json");
     assert!(old_json.get("supersedes").is_none());
     assert!(old_json.get("replies").is_none());
@@ -1255,7 +1231,7 @@ fn finish(scratch: &Scratch, status: WorkStatus) -> agendar_core::Result<serde_j
         &scratch.project,
         &scratch.session,
         &scratch.node,
-        &scratch.attempt,
+        Some(&scratch.attempt),
         status,
         Vec::new(),
         None,

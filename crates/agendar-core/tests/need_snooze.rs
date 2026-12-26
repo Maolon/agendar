@@ -1,12 +1,3 @@
-//! The owner snoozes a Needs-you row (`need.snoozed`, written by the operator).
-//!
-//! The row carries `snoozed_until` on every host while the snooze lasts and
-//! the row has not changed. The latest snooze of a row in the reducer's order
-//! is the one in effect, so two hosts that snooze at once agree in whatever
-//! order their events arrive. Nothing else in the state depends on a snooze,
-//! and nothing an agent reads does. The reducer tests build events in memory;
-//! the service tests use a temporary Vault and data root.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -35,7 +26,6 @@ use serde_json::{Value, json};
 const P: &str = "p";
 const S1: &str = "00000000000000000000000101";
 const S2: &str = "00000000000000000000000102";
-/// The owner at the Mac (host 1) and at a mobile client (host 3).
 const MAC: &str = "h-00000000000000000000000001/operator";
 const MOBILE: &str = "h-00000000000000000000000003/operator";
 const MIN: i64 = 60;
@@ -85,7 +75,6 @@ fn row<'a>(state: &'a State, id: &str) -> &'a NeedsYouItem {
         .unwrap_or_else(|| panic!("no row {id} in {:?}", project(state).needs_you))
 }
 
-/// The revision a host shows for the row, and a snooze of it carries.
 fn revision(state: &State, id: &str) -> String {
     let project = project(state);
     let need = row(state, id);
@@ -106,8 +95,6 @@ struct World {
 }
 
 impl World {
-    /// A declared project with steps `a` and `b` (`b` follows `a`), two
-    /// sessions, `a` started by S1 and an open question on it.
     fn new() -> (Self, String) {
         let mut world = Self {
             events: Vec::new(),
@@ -180,7 +167,6 @@ impl World {
         )
     }
 
-    /// A question whose default goes ahead `after_s` after it is asked.
     fn ask_with_default(&mut self, by: &str, step: &str, s: i64, after_s: i64) -> String {
         let mut card = support::card();
         card["on_timeout"] = json!({"kind": "proceed_as_assumption", "after_s": after_s});
@@ -194,8 +180,6 @@ impl World {
         format!("decide:{}", uid(ask))
     }
 
-    /// The owner at `operator` snoozes `need`, as that host shows it at `s`,
-    /// until `until_s`.
     fn snooze(&mut self, operator: &str, need: &str, s: i64, until_s: i64) -> u64 {
         let revision = revision(&reduce_at(&self.events, s), need);
         self.snooze_with(operator, need, &revision, s, until_s)
@@ -227,7 +211,6 @@ fn text(state: &State) -> String {
     canonical_json(&serde_json::to_value(state).expect("state"))
 }
 
-/// Every permutation of `items`.
 fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     if items.len() <= 1 {
         return vec![items.to_vec()];
@@ -244,9 +227,6 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     all
 }
 
-/// The same state whatever order the events arrive in: every permutation of
-/// the snoozes before, after and inside the other events, and every rotation
-/// of the whole set.
 fn assert_any_arrival_order(events: &[Event], s: i64) -> State {
     let expected = reduce_at(events, s);
     let expected_text = text(&expected);
@@ -276,10 +256,6 @@ fn assert_any_arrival_order(events: &[Event], s: i64) -> State {
     expected
 }
 
-// ---------------------------------------------------------------------
-// Reduced state
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_snooze_hides_the_row_until_its_time() {
     let (mut world, need) = World::new();
@@ -291,9 +267,7 @@ fn a_snooze_hides_the_row_until_its_time() {
 
     let during = assert_any_arrival_order(&world.events, 10 * MIN);
     assert_eq!(snoozed_until(&during, &need), Some(at(65 * MIN)));
-    // The row is still there, ranked and counted as before.
     assert_eq!(project(&during).summary.needs_count, 1);
-    // At its time, and after it, the row is no longer snoozed.
     for s in [65 * MIN, 66 * MIN, 2 * DAY] {
         assert_eq!(snoozed_until(&reduce_at(&world.events, s), &need), None);
     }
@@ -303,28 +277,23 @@ fn a_snooze_hides_the_row_until_its_time() {
 fn a_snooze_written_past_the_default_is_cut_when_it_is_read() {
     let (mut world, without_default) = World::new();
     world.start(S2, "b", 3 * MIN);
-    // Asked at 0:04, the default goes ahead at 2:04: the row is back at 1:49.
     let need = world.ask_with_default(S2, "b", 4 * MIN, 2 * HOUR);
     let back = 4 * MIN + 2 * HOUR - BEFORE_DEFAULT_S;
-    // An older build wrote both snoozes with the time the owner chose.
     world.snooze(MOBILE, &need, 10 * MIN, DAY);
     world.snooze(MOBILE, &without_default, 10 * MIN, DAY);
 
     let during = assert_any_arrival_order(&world.events, 20 * MIN);
     assert_eq!(snoozed_until(&during, &need), Some(at(back)));
-    // A row with no default time is hidden as long as the event says.
     assert_eq!(snoozed_until(&during, &without_default), Some(at(DAY)));
     assert_eq!(
         snoozed_until(&reduce_at(&world.events, back - 1), &need),
         Some(at(back))
     );
-    // From then on the row is waiting again, before and after the default.
     for s in [back, back + MIN, 4 * MIN + 2 * HOUR, 3 * HOUR] {
         let state = assert_any_arrival_order(&world.events, s);
         assert_eq!(snoozed_until(&state, &need), None, "at {s}");
         assert_eq!(snoozed_until(&state, &without_default), Some(at(DAY)));
     }
-    // A snooze that ends before the limit is not moved.
     world.snooze(MAC, &need, 30 * MIN, HOUR);
     assert_eq!(
         snoozed_until(&reduce_at(&world.events, 40 * MIN), &need),
@@ -335,25 +304,19 @@ fn a_snooze_written_past_the_default_is_cut_when_it_is_read() {
 #[test]
 fn two_hosts_snoozing_at_once_converge_in_every_arrival_order() {
     let (mut world, need) = World::new();
-    // Both snooze in the same millisecond: the order `O` breaks the tie by
-    // writer, so the mobile client's (host 3) is the later one on every host.
     world.snooze(MAC, &need, 10 * MIN, HOUR);
     world.snooze(MOBILE, &need, 10 * MIN, 3 * HOUR);
     let state = assert_any_arrival_order(&world.events, 20 * MIN);
     assert_eq!(snoozed_until(&state, &need), Some(at(3 * HOUR)));
 
-    // The Mac ends it later: the un-snooze is the latest word.
     world.snooze(MAC, &need, 20 * MIN, 20 * MIN);
     let state = assert_any_arrival_order(&world.events, 25 * MIN);
     assert_eq!(snoozed_until(&state, &need), None);
 
-    // The mobile client snoozes again after that.
     world.snooze(MOBILE, &need, 30 * MIN, 2 * HOUR);
     let state = assert_any_arrival_order(&world.events, 35 * MIN);
     assert_eq!(snoozed_until(&state, &need), Some(at(2 * HOUR)));
 
-    // A snooze and an un-snooze in the same millisecond: again the later
-    // writer, whichever of the two it is.
     let mut ended = world.clone();
     ended.snooze(MAC, &need, 40 * MIN, 5 * HOUR);
     ended.snooze(MOBILE, &need, 40 * MIN, 40 * MIN);
@@ -397,7 +360,6 @@ fn seven_days_at_most_and_a_time_in_the_past_ends_the_snooze() {
             "body": {"need": need, "revision": revision, "until": until},
         })
     };
-    // Seven days after the event's own time is the longest snooze.
     support::parse_value(&line(at(5 * MIN + 7 * DAY))).expect("seven days");
     let error = support::parse_value(&line(at(5 * MIN + 7 * DAY).add_millis(1)))
         .expect_err("more than seven days");
@@ -416,7 +378,6 @@ fn seven_days_at_most_and_a_time_in_the_past_ends_the_snooze() {
         None
     );
 
-    // A time that has passed (here: long before the event) ends it at once.
     world.snooze(MOBILE, &need, HOUR, 0);
     let state = assert_any_arrival_order(&world.events, 2 * HOUR);
     assert_eq!(snoozed_until(&state, &need), None);
@@ -429,8 +390,6 @@ fn a_changed_row_is_shown_again() {
     world.snooze(MAC, &need, 5 * MIN, 6 * HOUR);
     assert!(snoozed_until(&reduce_at(&world.events, 10 * MIN), &need).is_some());
 
-    // The owner changes the decision policy: the card's revision moves (an
-    // answer is bound to it), so the snooze of the old one hides nothing.
     let mut changed = world.clone();
     changed.push(
         MAC,
@@ -442,13 +401,10 @@ fn a_changed_row_is_shown_again() {
     let state = assert_any_arrival_order(&changed.events, 30 * MIN);
     assert_ne!(revision(&state, &need), before);
     assert_eq!(snoozed_until(&state, &need), None);
-    // Snoozed again as it is now, it is hidden again.
     changed.snooze(MOBILE, &need, 40 * MIN, 6 * HOUR);
     let state = assert_any_arrival_order(&changed.events, 50 * MIN);
     assert_eq!(snoozed_until(&state, &need), Some(at(6 * HOUR)));
 
-    // A snooze that names another revision of the row never hides it, and
-    // it is still the latest word: it replaces the one that did.
     let mut stale = world.clone();
     stale.snooze_with(MOBILE, &need, support::DIGEST, 20 * MIN, 6 * HOUR);
     let state = assert_any_arrival_order(&stale.events, 30 * MIN);
@@ -481,7 +437,6 @@ fn a_question_withdrawn_and_asked_again_is_a_new_row() {
 #[test]
 fn a_rescue_row_is_snoozed_like_a_question_and_another_rescue_is_not() {
     let (mut world, _) = World::new();
-    // Two agents start `b`'s sibling at once: "Who should continue?".
     world.push(
         MAC,
         3 * MIN,
@@ -502,7 +457,6 @@ fn a_rescue_row_is_snoozed_like_a_question_and_another_rescue_is_not() {
     world.snooze(MOBILE, &rescue, 6 * MIN, HOUR);
     let state = assert_any_arrival_order(&world.events, 10 * MIN);
     assert_eq!(snoozed_until(&state, &rescue), Some(at(HOUR)));
-    // Only that row: every other row of the project is as it was.
     for need in &project(&state).needs_you {
         assert_eq!(
             need.snoozed_until.is_some(),
@@ -511,19 +465,12 @@ fn a_rescue_row_is_snoozed_like_a_question_and_another_rescue_is_not() {
             need.id
         );
     }
-    // The same id under another revision (a rescue whose cause changed).
     let mut other = world.clone();
     other.snooze_with(MAC, &rescue, support::DIGEST, 7 * MIN, HOUR);
     let state = assert_any_arrival_order(&other.events, 10 * MIN);
     assert_eq!(snoozed_until(&state, &rescue), None);
 }
 
-// ---------------------------------------------------------------------
-// Display only
-// ---------------------------------------------------------------------
-
-/// The state without the one thing a snooze may change, and without the
-/// digest of the event set (which names the events themselves).
 fn without_snoozes(state: &State) -> String {
     let mut state = state.clone();
     state.event_set_digest = agendar_core::model::Sha256::from_bytes(b"");
@@ -535,8 +482,6 @@ fn without_snoozes(state: &State) -> String {
     text(&state)
 }
 
-/// What the reducer hands an agent, as text: what it owes, its nudges, the
-/// steps it may start and the owner's plan edits.
 fn agent_reads(events: &[Event], who: &str, s: i64) -> String {
     let state = reduce_at(events, s);
     let ordered = resolve(events).ordered;
@@ -554,9 +499,6 @@ fn agent_reads(events: &[Event], who: &str, s: i64) -> String {
 fn a_snooze_changes_nothing_but_the_rows_own_mark() {
     let (plain, need) = World::new();
     let mut snoozed = plain.clone();
-    // Both hosts snooze and un-snooze, long after the agents' last word: a
-    // snooze must not count as a host's sign of life or the project's last
-    // event, nor move ranking, gates, stalls, defaults or folds.
     snoozed.snooze(MAC, &need, 5 * MIN, 6 * HOUR);
     snoozed.snooze(MOBILE, &need, 3 * HOUR, 3 * HOUR);
     snoozed.snooze(MOBILE, &need, 4 * HOUR, 5 * DAY);
@@ -588,7 +530,6 @@ fn a_snooze_changes_nothing_but_the_rows_own_mark() {
             );
         }
     }
-    // And the mark itself is there when it should be.
     assert!(snoozed_until(&reduce_at(&snoozed.events, 2 * DAY), &need).is_some());
     assert!(snoozed_until(&reduce_at(&snoozed.events, 4 * DAY), &need).is_none());
 }
@@ -606,13 +547,8 @@ fn a_snooze_alone_does_not_make_a_project() {
     events.push(support::parse_value(&stray).expect("decodes"));
     let state = reduce_at(&events, 10 * MIN);
     assert_eq!(state.projects.len(), 1, "no project `elsewhere`");
-    // A snooze written in another project hides nothing here.
     assert_eq!(snoozed_until(&state, &need), None);
 }
-
-// ---------------------------------------------------------------------
-// The service call
-// ---------------------------------------------------------------------
 
 struct Desk {
     _dir: tempfile::TempDir,
@@ -629,14 +565,10 @@ fn eta() -> EtaRange {
     }
 }
 
-/// One host with a registered agent that started `a` and asked on it. The
-/// plan is the owner's, written days ago at another computer, so that the
-/// texts that count time ("untouched 3d") do not move while a test runs.
 fn desk() -> Desk {
     desk_asking(support::card())
 }
 
-/// [`desk`] with a question whose default goes ahead `after_s` from now.
 fn desk_with_default(after_s: i64) -> Desk {
     let mut card = support::card();
     card["on_timeout"] = json!({"kind": "proceed_as_assumption", "after_s": after_s});
@@ -704,6 +636,7 @@ fn register(service: &Service, repo: &Path) -> SessionId {
             pid,
             process_start: process_identity(pid).expect("process identity"),
             repo_root: repo.to_path_buf(),
+            terminal_id: None,
         },
     )
     .expect("register")
@@ -719,7 +652,6 @@ impl Desk {
         self.service.snooze_need(&fresh, need, until)
     }
 
-    /// When the question's default goes ahead.
     fn default_at(&self) -> UtcTime {
         let state = self.service.export_state(SystemClock.now()).expect("state");
         project(&state).decisions[&self.ask]
@@ -727,7 +659,6 @@ impl Desk {
             .expect("a default time")
     }
 
-    /// The `until` of the latest snooze line in the Vault.
     fn stored_until(&self) -> Value {
         let fresh = self
             .service
@@ -758,10 +689,6 @@ impl Desk {
             .count()
     }
 
-    /// Everything the agent's commands print, as text: `board` (the default
-    /// page and `--all`), `settle`, `inbox`, the facts its hooks read
-    /// (`loop_status`, nudges, unseen packets), what it owes, the project's
-    /// history, and a `wait` on its question that runs into its timeout.
     fn agent_outputs(&self) -> String {
         let service = &self.service;
         let (project, session) = (slug(), &self.session);
@@ -871,7 +798,6 @@ fn the_call_checks_the_row_and_the_time_and_repeats_write_nothing() {
         .expect_err("only a row that is waiting");
     assert_eq!(unknown.code(), ErrorCode::NotFound);
     assert_eq!(unknown.detail(), Some("need_not_waiting"));
-    // Ending the snooze of a row that is gone is refused the same way.
     let gone = desk
         .snooze("decide:not-waiting", now.add_seconds(-MIN))
         .expect_err("nothing to end");
@@ -885,7 +811,6 @@ fn the_call_checks_the_row_and_the_time_and_repeats_write_nothing() {
     assert_eq!(desk.snooze_lines(), 1);
     assert_eq!(desk.until(), Some(until));
 
-    // The operator wrote it, in the row's project, with the row's revision.
     let fresh = desk
         .service
         .refresh(SystemClock.now(), false)
@@ -903,7 +828,6 @@ fn the_call_checks_the_row_and_the_time_and_repeats_write_nothing() {
     assert_eq!(body["revision"], json!(revision(&fresh.state, &desk.need)));
     assert_eq!(body["until"], json!(until));
 
-    // A different time is a new event, and the latest one holds.
     let shorter = now.add_seconds(HOUR);
     let second = desk.snooze(&desk.need, shorter).expect("shorter");
     assert_ne!(second, first);
@@ -917,33 +841,28 @@ fn a_snooze_past_the_default_is_written_with_the_cut_time() {
     let now = SystemClock.now();
     let back = desk.default_at().add_seconds(-BEFORE_DEFAULT_S);
 
-    // Tomorrow is past the default: the row returns 15 minutes before it.
     let cut = desk.snoozed(&desk.need, now.add_seconds(DAY)).expect("cut");
     assert_eq!(cut.until, back);
     assert_eq!(desk.stored_until(), json!(back));
     assert_eq!(desk.until(), Some(back));
-    // Another choice past the default is the snooze in effect: nothing new.
     let again = desk
         .snoozed(&desk.need, now.add_seconds(2 * DAY))
         .expect("the same cut");
     assert_eq!(again, cut);
     assert_eq!(desk.snooze_lines(), 1);
 
-    // A time before the limit is kept as it is.
     let sooner = now.add_seconds(HOUR);
     let kept = desk.snoozed(&desk.need, sooner).expect("an hour");
     assert_eq!(kept.until, sooner);
     assert_eq!(desk.stored_until(), json!(sooner));
     assert_eq!(desk.until(), Some(sooner));
 
-    // The seven-day limit is checked as before, default or not.
     let too_long = desk
         .snooze(&desk.need, now.add_seconds(7 * DAY + MIN))
         .expect_err("more than seven days");
     assert_eq!(too_long.detail(), Some("snooze_too_long"));
     assert_eq!(desk.snooze_lines(), 2);
 
-    // A need with no default is written as asked.
     let plain = self::desk();
     let until = now.add_seconds(DAY);
     assert_eq!(
@@ -970,12 +889,10 @@ fn a_snooze_is_refused_when_the_default_is_under_fifteen_minutes_away() {
         );
     }
     assert_eq!(desk.snooze_lines(), 0, "a refusal writes nothing");
-    // The seven-day limit answers first.
     let too_long = desk
         .snooze(&desk.need, now.add_seconds(8 * DAY))
         .expect_err("more than seven days");
     assert_eq!(too_long.detail(), Some("snooze_too_long"));
-    // A time that has passed still ends a snooze (here: none to end).
     desk.snooze(&desk.need, now.add_seconds(-MIN))
         .expect("ending is never refused for the default");
     assert_eq!(desk.until(), None);

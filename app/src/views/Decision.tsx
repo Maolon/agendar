@@ -1,6 +1,6 @@
 import { tx } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
-import { cardRisk, guardFor, isRecommendation, optionById, OWN_OPTION, ownOption } from "../api/format";
+import { decisionGuard, isRecommendation, optionById, OWN_OPTION, ownOption } from "../api/format";
 import { useClient } from "../api/store";
 import type { DecisionState, NeedsYouItem, ProjectState } from "../api/types";
 import { decisionNodeId, indexGraph, unblockText } from "../graph/traversal";
@@ -19,16 +19,19 @@ interface DecisionProps {
   ui: UiState;
   onSelectOption: (optionId: string) => void;
   onSeeGraph: () => void;
-  /** Shared answer action: one authoritative guard for keys, view and receipt. */
   action: AnswerAction;
 }
 
-/**
- * The decision view reads the authoritative prepared guard from the shared
- * action state, not only the client-derived card risk. A backend escalation to
- * `choose` or `confirm` therefore governs the buttons, the hints and the
- * keyboard at the same time.
- */
+export function useLabel(label: string): string {
+  const text = label.trim();
+  const verb = tx("dv.use", { option: "" }).trim();
+  if (verb && text.toLocaleLowerCase().startsWith(verb.toLocaleLowerCase())) {
+    const next = text.charAt(verb.length);
+    if (!/[a-z]/i.test(verb) || next === "" || /\s/.test(next)) return text;
+  }
+  return tx("dv.use", { option: text });
+}
+
 export function Decision({
   project,
   decision,
@@ -51,12 +54,9 @@ export function Decision({
     : null;
   const unblockLabels =
     reachable?.labels ?? need.unblocks.map((node) => project.features[node]?.title ?? node);
-  // The implicit recommended choice follows the card the human sees; the
-  // effective guard below decides whether it may commit without a choice.
-  const cardGuard = guardFor(cardRisk(card));
+  const cardGuard = decisionGuard(decision);
   const chosenId =
     ui.option_by_ask[decision.id] ?? (cardGuard === "confirm" ? undefined : card.recommended.option);
-  // An answer in the human's own words, kept per question while it is open.
   const [ownTexts, setOwnTexts] = useState<Record<string, string>>({});
   const ownText = ownTexts[decision.id] ?? "";
   const own = chosenId === OWN_OPTION;
@@ -64,6 +64,7 @@ export function Decision({
   const explicit = ui.explicit_selection_by_ask[decision.id] ?? false;
   const guard = action.guard(decision);
   const criteria = action.criteria(decision);
+  const sending = answer.pending || action.isAnswered(decision);
 
   const feature = project.features[decision.node];
   const slice = feature?.slice ?? decision.node;
@@ -105,11 +106,11 @@ export function Decision({
     label: own
       ? tx("dv.send_own")
       : chosen && (guard === "easy" || explicit)
-        ? chosen.label
+        ? useLabel(chosen.label)
         : tx("dv.pick"),
     onClick: () => submit("pointer"),
     disabled:
-      !chosen || answer.pending || (guard !== "easy" && !explicit) || (own && !ownText.trim()),
+      !chosen || sending || (guard !== "easy" && !explicit) || (own && !ownText.trim()),
     kbd: guard === "easy" && isRecommendation(card, chosen?.id) ? "enter" : "mod-enter",
     hint:
       guard === "confirm"
@@ -136,6 +137,7 @@ export function Decision({
         project={project.summary.slug}
         needId={need.id}
         glyph={project.summary.glyph}
+        projectSummary={project.summary}
         slice={slice}
         card={card}
         mode={decision.mode}
@@ -174,7 +176,7 @@ export function Decision({
         onSeeGraph={onSeeGraph}
         primary={primary}
         confirm={confirmState}
-        pending={answer.pending}
+        pending={sending}
         canMutate={canMutate}
         disabledReason={disabledReason}
         error={answer.error}

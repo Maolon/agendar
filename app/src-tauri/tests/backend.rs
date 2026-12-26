@@ -1,8 +1,5 @@
 #![allow(clippy::result_large_err)]
 
-//! App backend tests: temp Vault commands, the rubber-stamp guard, stale
-//! prepare tokens and the notification dispatcher with a fake transport.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,10 +24,6 @@ use agendar_core::runtime::checks::{self as check_runtime, CheckProfile};
 use agendar_core::runtime::steward::{SessionRegistration, register_session};
 use agendar_core::service::Service;
 use agendar_core::vault::blobs::put_blob;
-
-// ---------------------------------------------------------------------------
-// Test doubles
-// ---------------------------------------------------------------------------
 
 struct ManualClock {
     now: Mutex<UtcTime>,
@@ -61,6 +54,7 @@ struct FakeUi {
     hidden: AtomicUsize,
     focus: Mutex<Vec<Value>>,
     settings: Mutex<Vec<String>>,
+    inbox: AtomicUsize,
     changed: Mutex<Vec<Value>>,
     unblock: Mutex<Vec<Value>>,
     started: AtomicUsize,
@@ -86,6 +80,10 @@ impl Ui for FakeUi {
 
     fn open_settings(&self, tab: &str) {
         self.settings.lock().expect("settings").push(tab.to_owned());
+    }
+
+    fn open_inbox(&self) {
+        self.inbox.fetch_add(1, Ordering::SeqCst);
     }
 
     fn emit_changed(&self, event: &Value) {
@@ -186,16 +184,13 @@ impl NoticeSink for FakeSink {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scratch Vault fixtures
-// ---------------------------------------------------------------------------
-
 struct Scratch {
     _root: TempDir,
     data: PathBuf,
     vault: PathBuf,
     project: ProjectSlug,
     asks: Vec<(EventId, String)>,
+    session: agendar_core::model::SessionId,
 }
 
 fn card(reversibility: &str, confidence: &str, external: bool, why_now: &str) -> DecisionCard {
@@ -240,7 +235,6 @@ fn card(reversibility: &str, confidence: &str, external: bool, why_now: &str) ->
     serde_json::from_value(value).expect("valid card")
 }
 
-/// Build one scratch Vault with one feature and one ask per card.
 fn scratch(cards: Vec<(&str, DecisionCard, bool)>) -> Scratch {
     let root = tempfile::tempdir().expect("root");
     let vault = root.path().join("vault");
@@ -266,6 +260,7 @@ fn scratch(cards: Vec<(&str, DecisionCard, bool)>) -> Scratch {
             pid,
             process_start,
             repo_root: repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register session");
@@ -305,6 +300,7 @@ fn scratch(cards: Vec<(&str, DecisionCard, bool)>) -> Scratch {
                     priority: None,
                     paused: None,
                     handoff: None,
+                    ..Default::default()
                 },
                 None,
             )
@@ -336,6 +332,7 @@ fn scratch(cards: Vec<(&str, DecisionCard, bool)>) -> Scratch {
         vault,
         project,
         asks,
+        session,
     }
 }
 
@@ -425,10 +422,6 @@ fn revision(snapshot: &Value, project: &str, ask: &EventId) -> String {
         .to_owned()
 }
 
-// ---------------------------------------------------------------------------
-// Commands against a temp Vault
-// ---------------------------------------------------------------------------
-
 #[test]
 fn an_unconfigured_host_reports_the_setup_revision_tokens() {
     let root = tempfile::tempdir().expect("root");
@@ -455,6 +448,18 @@ fn the_tray_update_button_opens_settings_about_in_the_main_window() {
         *ui.settings.lock().expect("settings"),
         vec!["about".to_owned()]
     );
+    assert!(ui.focus.lock().expect("focus").is_empty());
+}
+
+#[test]
+fn the_tray_inbox_button_opens_the_inbox_in_the_main_window() {
+    let root = tempfile::tempdir().expect("root");
+    let ui = Arc::new(FakeUi::default());
+    let sink = FakeSink::available();
+    let host = Host::new(root.path(), ManualClock::new(), ui.clone(), sink).expect("host");
+    host.show_inbox();
+    assert_eq!(ui.inbox.load(Ordering::SeqCst), 1);
+    assert!(ui.settings.lock().expect("settings").is_empty());
     assert!(ui.focus.lock().expect("focus").is_empty());
 }
 
@@ -529,10 +534,6 @@ fn an_identical_request_retry_replays_the_committed_result() {
     assert_eq!(fixture.answer_count(&host), 1, "one event for the retry");
 }
 
-// ---------------------------------------------------------------------------
-// Rubber-stamp guard and stale tokens
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_backend_refuses_an_answer_that_does_not_match_the_guard() {
     let fixture = scratch(vec![(
@@ -545,9 +546,6 @@ fn the_backend_refuses_an_answer_that_does_not_match_the_guard() {
     let (ask, _) = fixture.asks[0].clone();
     let rev = revision(&snapshot, "demo", &ask);
 
-    // Easy risk but a non-recommended option: a human who deliberately picks
-    // the other option from the main window answers the real question. Only
-    // the shortcut (recommendation) is recommendation-only.
     let prepared = fixture.prepare(&host, &ask, "inbox", &rev);
     assert_eq!(prepared["guard"], "easy");
     let token = prepared["token"].as_str().expect("token").to_owned();
@@ -560,8 +558,6 @@ fn the_backend_refuses_an_answer_that_does_not_match_the_guard() {
     );
     assert_eq!(fixture.answer_count(&host), 1);
 
-    // The popover (and a notification) only ever offer the current easy
-    // recommendation; the alternative is refused before a token exists.
     let assistant = scratch(vec![(
         "core/wake",
         card("easy", "med", false, "Wake is blocked."),
@@ -584,8 +580,6 @@ fn the_backend_refuses_an_answer_that_does_not_match_the_guard() {
     assert_eq!(popover_error.code, "E_CONSENT");
     assert_eq!(assistant.answer_count(&assistant_host), 0);
 
-    // A costly card needs the echoed chosen label; a mismatched echo writes
-    // nothing and the exact echo is accepted.
     let costly = scratch(vec![(
         "core/wake",
         card("costly", "med", false, "Wake is blocked."),
@@ -618,6 +612,61 @@ fn the_backend_refuses_an_answer_that_does_not_match_the_guard() {
         .answer(&costly_host, &token, "Use harness adapters")
         .expect("the exact echo is accepted");
     assert_eq!(costly.answer_count(&costly_host), 1);
+}
+
+#[test]
+fn the_snapshot_guard_matches_what_the_popover_may_prepare() {
+    let fixture = scratch(vec![
+        (
+            "core/easy",
+            card("easy", "med", false, "Wake is blocked."),
+            true,
+        ),
+        (
+            "core/deploy",
+            card("easy", "high", false, "Fix memory, deploy r80, then retry."),
+            false,
+        ),
+        (
+            "core/unsure",
+            card("easy", "low", false, "Wake is blocked."),
+            false,
+        ),
+    ]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let snapshot = fixture.snapshot(&host);
+    let expected = [
+        ("easy", "easy", true),
+        ("irreversible", "confirm", false),
+        ("easy", "choose", false),
+    ];
+    for ((ask, _), (risk, guard, one_key)) in fixture.asks.iter().zip(expected) {
+        let decision = &snapshot["state"]["projects"]["demo"]["decisions"][ask.as_str()];
+        assert_eq!(decision["risk"], risk, "risk of {ask}");
+        assert_eq!(decision["guard"], guard, "guard of {ask}");
+        let prepared = host.prepare_answer(
+            "popover",
+            &json!({
+                "ask_id": ask.as_str(),
+                "option_id": "adapters",
+                "expected_decision_revision": revision(&snapshot, "demo", ask),
+            }),
+        );
+        match prepared {
+            Ok(data) => {
+                assert!(one_key, "the popover prepared a {guard} card");
+                assert_eq!(data["guard"], guard);
+            }
+            Err(error) => {
+                assert!(
+                    !one_key,
+                    "the popover refused an easy card: {}",
+                    error.message
+                );
+                assert_eq!(error.code, "E_CONSENT");
+            }
+        }
+    }
 }
 
 #[test]
@@ -656,7 +705,6 @@ fn a_changed_decision_rejects_the_stale_prepare_token() {
     let prepared = fixture.prepare(&host, &ask, "adapters", &rev);
     let token = prepared["token"].as_str().expect("token").to_owned();
 
-    // A direct operator answer through the shared service changes the revision.
     let service = fixture.service();
     let project = ProjectSlug::parse("demo").expect("project");
     let option = agendar_core::model::OptionId::parse("adapters").expect("option");
@@ -674,6 +722,114 @@ fn a_changed_decision_rejects_the_stale_prepare_token() {
         1,
         "only the direct answer exists"
     );
+}
+
+#[test]
+fn the_main_window_changes_an_answer_and_the_popover_and_notifications_never_do() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let (ask, _) = fixture.asks[0].clone();
+    let snapshot = fixture.snapshot(&host);
+    assert_eq!(fixture.decision(&snapshot, &ask)["change"], Value::Null);
+    let prepared = fixture.prepare(&host, &ask, "adapters", &revision(&snapshot, "demo", &ask));
+    fixture
+        .answer(
+            &host,
+            prepared["token"].as_str().expect("token"),
+            "Use harness adapters",
+        )
+        .expect("first answer");
+
+    let snapshot = fixture.snapshot(&host);
+    let decision = fixture.decision(&snapshot, &ask);
+    assert_eq!(decision["lifecycle"], "answered");
+    assert_eq!(
+        decision["guard"], "choose",
+        "an easy card is never one tap to change"
+    );
+    assert_eq!(decision["change"], json!({"acked": false}));
+    let request = |snapshot: &Value, option: &str| {
+        let decision = fixture.decision(snapshot, &ask);
+        json!({
+            "ask_id": ask.as_str(),
+            "option_id": option,
+            "expected_decision_revision": decision["revision"],
+            "expected_receipt": decision["effective_receipt"],
+        })
+    };
+    for surface in ["popover", "notification"] {
+        let error = host
+            .prepare_answer(surface, &request(&snapshot, "inbox"))
+            .expect_err("only the main window changes an answer");
+        assert_eq!(error.code, "E_STALE_ANSWER", "{surface}");
+    }
+    let same = host
+        .prepare_answer("main", &request(&snapshot, "adapters"))
+        .expect_err("the same option is no change");
+    assert_eq!(same.code, "E_STALE_ANSWER");
+    let prepared = host
+        .prepare_answer("main", &request(&snapshot, "inbox"))
+        .expect("main prepares a change");
+    assert_eq!(prepared["guard"], "choose");
+    let token = prepared["token"].as_str().expect("token");
+    let other = host
+        .answer_decision(
+            "popover",
+            &json!({
+                "request_id": ulid::Ulid::generate().to_string(),
+                "token": token,
+                "echo_label": "Use inbox on next start",
+            }),
+        )
+        .expect_err("popover commit");
+    assert_eq!(other.code, "E_STALE_ANSWER");
+    let changed = fixture
+        .answer(&host, token, "Use inbox on next start")
+        .expect("change");
+    assert_eq!(fixture.answer_count(&host), 2);
+    let changed_id = EventId::parse(changed["event_id"].as_str().expect("id")).expect("id");
+
+    let snapshot = fixture.snapshot(&host);
+    let before_ack = request(&snapshot, "adapters");
+    fixture
+        .service()
+        .ack(
+            &fixture.project,
+            &fixture.session,
+            &changed_id,
+            Vec::new(),
+            None,
+        )
+        .expect("ack");
+    let snapshot = fixture.snapshot(&host);
+    let decision = fixture.decision(&snapshot, &ask);
+    assert_eq!(decision["lifecycle"], "acked");
+    assert_eq!(decision["guard"], "confirm");
+    assert_eq!(decision["change"], json!({"acked": true}));
+    let stale = host
+        .prepare_answer("main", &before_ack)
+        .expect_err("a screen from before the ack");
+    assert_eq!(stale.code, "E_STALE_ANSWER");
+    let prepared = host
+        .prepare_answer("main", &request(&snapshot, "adapters"))
+        .expect("main prepares a pivot");
+    assert_eq!(prepared["guard"], "confirm");
+    fixture
+        .answer(
+            &host,
+            prepared["token"].as_str().expect("token"),
+            "Use harness adapters",
+        )
+        .expect("pivot");
+    let snapshot = fixture.snapshot(&host);
+    let decision = fixture.decision(&snapshot, &ask);
+    assert_eq!(decision["lifecycle"], "amended");
+    assert_eq!(decision["pending_pivot"], true);
+    assert_eq!(fixture.answer_count(&host), 3);
 }
 
 #[test]
@@ -697,10 +853,6 @@ fn prepare_rejects_a_wrong_expected_revision() {
         .expect_err("stale revision");
     assert_eq!(error.code, "E_STALE_ANSWER");
 }
-
-// ---------------------------------------------------------------------------
-// Notification eligibility, routing and dedupe
-// ---------------------------------------------------------------------------
 
 fn synthetic_need(ask: &EventId, kind: NeedsKind, stalled: u32) -> NeedsYouItem {
     NeedsYouItem {
@@ -765,7 +917,6 @@ fn the_approve_eligibility_matrix() {
     let decision = |node: &str| {
         let feature = &project.features[&NodePath::parse(node).expect("node")];
         let _ = feature;
-        // Decisions are keyed by ask id; find the one whose node matches.
         project
             .decisions
             .values()
@@ -798,8 +949,6 @@ fn the_approve_eligibility_matrix() {
     let mut need = synthetic_need(&easy.id, NeedsKind::Decide, 1);
     need.node = Some(easy.node.clone());
     assert!(approve_eligible(&need, Some(&answered)).is_none());
-    // An open easy question is announced, and may be approved, even while its
-    // agent still has other work: being stalled is not a safety fact.
     let unstalled = synthetic_need(&easy.id, NeedsKind::Decide, 0);
     assert!(notice_eligible(&unstalled));
     assert!(approve_eligible(&unstalled, Some(easy)).is_some());
@@ -1073,7 +1222,6 @@ fn snooze_need_writes_the_owners_event_and_only_for_a_waiting_item() {
         .snooze_need(&request)
         .expect("no preferences revision is needed");
     let event = snoozed["event_id"].as_str().expect("event id").to_owned();
-    // The event is in the Vault, written by this computer's operator.
     let lines: Vec<String> = host
         .event_lines()
         .into_iter()
@@ -1091,7 +1239,6 @@ fn snooze_need_writes_the_owners_event_and_only_for_a_waiting_item() {
             .expect("writer")
             .ends_with("/operator")
     );
-    // The state carries it on the row, in the list and in its project.
     let after = fixture.snapshot(&host);
     assert_eq!(
         need_in(&after, &item)["snoozed_until"],
@@ -1100,7 +1247,6 @@ fn snooze_need_writes_the_owners_event_and_only_for_a_waiting_item() {
     let in_project = &after["state"]["projects"][fixture.project.as_str()]["needs_you"];
     assert_eq!(in_project[0]["snoozed_until"], "2026-01-01T01:00:00.000Z");
     assert!(after["preferences"].get("snoozed").is_none());
-    // The same request again is the same answer, and nothing is written.
     assert_eq!(host.snooze_need(&request).expect("replay"), snoozed);
     let unknown = host
         .snooze_need(&json!({
@@ -1150,7 +1296,6 @@ fn an_item_with_a_default_is_snoozed_until_fifteen_minutes_before_it() {
             true,
         ),
     ]);
-    // The question was asked just now by the real clock.
     let clock = ManualClock::new();
     let real = agendar_core::vault::Clock::now(&agendar_core::vault::SystemClock);
     clock.advance((real.millis() - clock.now().millis()) / 1_000);
@@ -1166,7 +1311,6 @@ fn an_item_with_a_default_is_snoozed_until_fifteen_minutes_before_it() {
     )
     .expect("time");
     let limit = default_at.add_seconds(-agendar_core::reduce::snooze::BEFORE_DEFAULT_S);
-    // The row says how long a snooze may hide it; a row with no default does not.
     assert_eq!(need_in(&snapshot, &item)["snooze_limit"], json!(limit));
     assert!(need_in(&snapshot, &plain).get("snooze_limit").is_none());
 
@@ -1197,8 +1341,6 @@ fn a_snooze_from_another_host_hides_the_item_and_silences_its_notice() {
         card("easy", "med", false, "Wake is blocked."),
         true,
     )]);
-    // The owner snoozes at another device before this one looks: the event
-    // arrives through the Vault, and nothing here is local.
     let item = {
         let mobile_data = fixture.data.with_file_name("mobile-data");
         let now = UtcTime::parse("2026-01-01T00:00:00.000Z").expect("now");
@@ -1231,7 +1373,6 @@ fn a_snooze_from_another_host_hides_the_item_and_silences_its_notice() {
     fixture.snapshot(&host);
     assert!(sink.shown().is_empty(), "a snoozed item is not announced");
 
-    // When its time has passed it counts and is announced again.
     clock.advance(3_600);
     let later = fixture.snapshot(&host);
     assert!(need_in(&later, &item).get("snoozed_until").is_none());
@@ -1277,14 +1418,12 @@ fn a_snooze_an_earlier_build_stored_locally_is_ignored_and_the_file_still_loads(
     let item = {
         let (host, _ui, _sink) = fixture.host(ManualClock::new());
         let snapshot = fixture.snapshot(&host);
-        // Any preferences write puts the file on disk.
         fixture.enable_notifications(&host, &snapshot);
         snapshot["needs"][0]["id"]
             .as_str()
             .expect("need")
             .to_owned()
     };
-    // The file as an earlier build left it: one local snooze still running.
     let path = fixture.data.join("preferences.json");
     let mut file: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("preferences file"))
@@ -1302,8 +1441,6 @@ fn a_snooze_an_earlier_build_stored_locally_is_ignored_and_the_file_still_loads(
         Some(&snapshot["needs"].as_array().expect("needs").len()),
         "the item counts: the local snooze lapsed"
     );
-    // `set_preferences` no longer takes a snooze, and the next write drops
-    // the old entry from the file.
     let written = host
         .set_preferences(&json!({
             "request_id": ulid::Ulid::generate().to_string(),
@@ -1360,6 +1497,232 @@ fn preferences_and_vault_configuration_are_local_and_revisioned() {
         .expect("config")
         .expect("config exists");
     assert!(config.vault.is_some());
+}
+
+#[test]
+fn set_preferences_takes_a_skin_and_studio_mode_and_keeps_legacy_revisions() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let snapshot = fixture.snapshot(&host);
+    assert_eq!(snapshot["preferences"]["skin"], "calm");
+    assert_eq!(snapshot["preferences"]["studio_mode"], "off");
+    let legacy = snapshot["preferences"]["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    assert_eq!(
+        legacy,
+        Preferences::default().wire_revision().as_str().to_owned()
+    );
+
+    for (field, value) in [
+        ("skin", json!("neon")),
+        ("skin", json!("pack:../escape")),
+        ("skin", json!("pack:Upper")),
+        ("skin", json!(7)),
+        ("studio_mode", json!("on")),
+        ("studio_mode", json!(true)),
+    ] {
+        let mut request = json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "expected_revision": legacy,
+        });
+        request[field] = value.clone();
+        let error = host
+            .set_preferences(&request)
+            .expect_err("invalid skin or studio mode");
+        assert_eq!(error.code, "E_VALIDATION", "{field} {value}");
+    }
+
+    let updated = host
+        .set_preferences(&json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "expected_revision": legacy,
+            "skin": "pack:night-owl",
+            "studio_mode": "room",
+        }))
+        .expect("preferences");
+    assert_eq!(updated["preferences"]["skin"], "pack:night-owl");
+    assert_eq!(updated["preferences"]["studio_mode"], "room");
+    let changed = updated["preferences"]["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    assert_ne!(changed, legacy);
+    let persisted = Preferences::load(&fixture.data).expect("load preferences");
+    assert_eq!(persisted.skin, "pack:night-owl");
+    assert_eq!(persisted.studio_mode, "room");
+
+    let back = host
+        .set_preferences(&json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "expected_revision": changed,
+            "skin": "calm",
+            "studio_mode": "off",
+        }))
+        .expect("back to defaults");
+    assert_eq!(back["preferences"]["skin"], "calm");
+    let file: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.data.join("preferences.json")).expect("file"),
+    )
+    .expect("json");
+    assert!(file.get("skin").is_none());
+    assert!(file.get("studio_mode").is_none());
+}
+
+#[test]
+fn list_theme_packs_returns_only_safe_packs_from_the_data_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let ui = Arc::new(FakeUi::default());
+    let sink = FakeSink::available();
+    let host = Host::new(root.path(), ManualClock::new(), ui, sink).expect("host");
+    let empty = host.list_theme_packs().expect("no themes folder");
+    assert_eq!(empty, json!({"packs": [], "warnings": []}));
+
+    let themes = root.path().join("themes");
+    let write = |slug: &str, theme: Value| {
+        let dir = themes.join(slug);
+        std::fs::create_dir_all(&dir).expect("pack dir");
+        std::fs::write(dir.join("theme.json"), theme.to_string()).expect("theme.json");
+        dir
+    };
+    let good = write(
+        "paper",
+        json!({
+            "name": "Paper",
+            "tokens": {"--page": "#f4efe6", "--fg": "hsl(30, 20%, 15%)"},
+            "sprites": {"cat": "cat.webp"}
+        }),
+    );
+    std::fs::write(good.join("cat.webp"), b"RIFF\x04\0\0\0WEBPVP8 ").expect("webp");
+    write(
+        "css-inject",
+        json!({"name": "x", "tokens": {"--fg": "#fff;} body{background:url(x)"}}),
+    );
+    write(
+        "not-a-token",
+        json!({"name": "x", "tokens": {"background-image": "#fff"}}),
+    );
+    write(
+        "traversal",
+        json!({"name": "x", "sprites": {"a": "../paper/cat.webp"}}),
+    );
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("x.png"), b"\x89PNG\r\n\x1a\n").expect("png");
+    #[cfg(unix)]
+    {
+        let linked = write("symlink", json!({"name": "x", "sprites": {"a": "x.png"}}));
+        std::os::unix::fs::symlink(outside.path().join("x.png"), linked.join("x.png"))
+            .expect("sprite link");
+        std::os::unix::fs::symlink(outside.path(), themes.join("dir-link")).expect("dir link");
+    }
+
+    let listed = host.list_theme_packs().expect("themes");
+    let packs = listed["packs"].as_array().expect("packs");
+    assert_eq!(packs.len(), 1, "{listed}");
+    assert_eq!(packs[0]["id"], "pack:paper");
+    assert_eq!(packs[0]["tokens"]["--page"], "#f4efe6");
+    assert!(
+        packs[0]["sprites"]["cat"]
+            .as_str()
+            .expect("sprite")
+            .starts_with("data:image/webp;base64,")
+    );
+    let warnings = listed["warnings"].as_array().expect("warnings");
+    let expected = if cfg!(unix) { 5 } else { 3 };
+    assert_eq!(warnings.len(), expected, "{listed}");
+    let root_text = root.path().to_string_lossy().into_owned();
+    assert!(!listed.to_string().contains(&root_text), "no paths leak");
+}
+
+#[test]
+fn list_theme_packs_returns_verified_plugins_and_change_notices() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().expect("root");
+    let host = Host::new(
+        root.path(),
+        ManualClock::new(),
+        Arc::new(FakeUi::default()),
+        FakeSink::available(),
+    )
+    .expect("host");
+    let pack = root.path().join("themes/plugin-demo");
+    std::fs::create_dir_all(pack.join("plugin")).expect("plugin dir");
+    let write_pack = |bytes: &[u8]| {
+        std::fs::write(pack.join("plugin/main.mjs"), bytes).expect("entry");
+        let hash = hex::encode(Sha256::digest(bytes));
+        std::fs::write(
+            pack.join("theme.json"),
+            json!({
+                "name": "Plugin demo",
+                "plugins": [{
+                    "id": "example.engine",
+                    "version": "1.0.0",
+                    "api": 1,
+                    "slots": {"studio.actors": 1},
+                    "entry": "plugin/main.mjs",
+                    "files": {"plugin/main.mjs": hash},
+                    "capabilities": ["wasm"]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("theme.json");
+    };
+    write_pack(b"export function activate() {}\n");
+
+    let first = host.list_theme_packs().expect("first scan");
+    let plugin = &first["packs"][0]["plugins"][0];
+    assert_eq!(plugin["id"], "example.engine");
+    assert_eq!(plugin["version"], "1.0.0");
+    assert_eq!(plugin["slots"], json!({"studio.actors": 1}));
+    assert_eq!(plugin["digest"].as_str().map(str::len), Some(64));
+    assert_eq!(plugin["runnable"], true);
+    assert_eq!(plugin["changed"], false);
+    assert_eq!(first["packs"][0]["plugin_errors"], json!([]));
+    assert!(root.path().join("plugin-installs.json").is_file());
+
+    let unchanged = host.list_theme_packs().expect("unchanged scan");
+    assert_eq!(unchanged["packs"][0]["plugins"][0]["changed"], false);
+    assert_eq!(
+        unchanged["packs"][0]["plugins"][0]["digest"],
+        plugin["digest"]
+    );
+
+    write_pack(b"export function activate() { return; }\n");
+    let changed = host.list_theme_packs().expect("changed scan");
+    let changed_plugin = &changed["packs"][0]["plugins"][0];
+    assert_eq!(changed_plugin["runnable"], true);
+    assert_eq!(changed_plugin["changed"], true);
+    assert_ne!(changed_plugin["digest"], plugin["digest"]);
+    assert_eq!(changed["packs"][0]["plugin_errors"], json!([]));
+    let record =
+        std::fs::read_to_string(root.path().join("plugin-installs.json")).expect("install record");
+    assert!(record.contains(changed_plugin["digest"].as_str().expect("digest")));
+
+    std::fs::write(pack.join("plugin/main.mjs"), b"tampered").expect("tampered entry");
+    let broken = host.list_theme_packs().expect("broken scan");
+    let broken_plugin = &broken["packs"][0]["plugins"][0];
+    assert_eq!(broken_plugin["runnable"], false);
+    assert_eq!(broken_plugin["changed"], false);
+    assert_eq!(
+        broken["packs"][0]["plugin_errors"][0]["code"],
+        "hash_mismatch"
+    );
+    assert_eq!(
+        broken["packs"][0]["plugin_errors"][0]["plugin_id"],
+        "example.engine"
+    );
+    assert!(
+        !broken
+            .to_string()
+            .contains(&root.path().to_string_lossy().into_owned())
+    );
 }
 
 #[test]
@@ -1467,7 +1830,6 @@ fn unlink_repo_works_after_agents_rewrite_the_config_behind_settings() {
     let demo = ProjectSlug::parse("demo").expect("slug");
     let first = scratch._root.path().join("cli-repo");
     std::fs::create_dir_all(&first).expect("cli repo");
-    // `agendar project link` writes the same local config behind the app's back.
     Config::map_repo(&scratch.data, &first, &demo).expect("cli link");
     let local = host.get_local_config().expect("local config");
     let key = first
@@ -1479,8 +1841,6 @@ fn unlink_repo_works_after_agents_rewrite_the_config_behind_settings() {
         local["repos"].get(&key).is_some(),
         "Settings lists the CLI link"
     );
-    // While Settings is open, another agent starts in another project: it
-    // selects that project, which rewrites the config.
     Config::select(
         &scratch.data,
         None,
@@ -1580,6 +1940,7 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
             pid: dead_pid,
             process_start: dead_start,
             repo_root: repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register first session");
@@ -1616,6 +1977,7 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
                 priority: None,
                 paused: None,
                 handoff: None,
+                ..Default::default()
             },
             None,
         )
@@ -1652,8 +2014,6 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
         })
         .expect("lost rescue")
         .clone();
-    // The user may first dismiss the item (Cancel): it closes on this computer
-    // only, and the step can still be handed off from its project page.
     let decide = snapshot["needs"]
         .as_array()
         .expect("needs")
@@ -1697,8 +2057,6 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
         .expect("idempotent retry");
     assert_eq!(first["event_id"], retry["event_id"]);
 
-    // Without a new session the handoff is only intent; the replacement then
-    // consumes it as an explicit cause.
     let replacement = register_session(
         &service,
         SessionRegistration {
@@ -1709,6 +2067,7 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
             process_start: agendar_core::runtime::sessions::process_identity(std::process::id())
                 .expect("identity"),
             repo_root: repo,
+            terminal_id: None,
         },
     )
     .expect("register replacement");
@@ -1727,10 +2086,6 @@ fn resolve_rescue_hands_a_lost_feature_to_a_new_session() {
         .expect("replacement start");
     assert!(started["attempt"].is_string());
 }
-
-// ---------------------------------------------------------------------------
-// Delivery review, Seen checks, reports and media
-// ---------------------------------------------------------------------------
 
 fn publish(fixture: &Scratch, ext: BlobExt, bytes: &[u8]) -> BlobRef {
     let service = fixture.service();
@@ -2115,7 +2470,6 @@ fn review_delivery_checks_anchored_comments_against_the_demos_and_quotes_the_blo
         assert_eq!(error.code, "E_VALIDATION", "{error:?}");
         assert_eq!(error.field.as_deref(), Some(field), "{error:?}");
     };
-    // Wrong kind for the demo, a missing demo, lines not in the excerpt.
     rejected(
         json!([{"anchor": {"kind": "region", "demo": 0, "x": 0, "y": 0, "w": 10, "h": 10}, "text": "x"}]),
         "/comments/0/anchor/kind",
@@ -2137,7 +2491,6 @@ fn review_delivery_checks_anchored_comments_against_the_demos_and_quotes_the_blo
         json!([{"anchor": {"kind": "transcript_line", "demo": 1, "line": 3, "quote": ""}, "text": "x"}]),
         "/comments/0/anchor/line",
     );
-    // An accept never carries comments.
     let accept = host
         .review_delivery(&json!({
             "request_id": ulid::Ulid::generate().to_string(),
@@ -2150,7 +2503,6 @@ fn review_delivery_checks_anchored_comments_against_the_demos_and_quotes_the_blo
     assert_eq!(accept.field.as_deref(), Some("/comments"));
     assert_eq!(host.event_lines().len(), before, "nothing was written");
 
-    // All three kinds, no reason: quotes come from the blobs.
     review(json!([
         diff("new", 839),
         diff("old", 839),
@@ -2174,8 +2526,6 @@ fn review_delivery_checks_anchored_comments_against_the_demos_and_quotes_the_blo
     assert!(event["body"].get("reason").is_none());
 }
 
-/// A delivery made for the fixture's answer, with a diff, a transcript and a
-/// screenshot.
 fn wake_delivery(fixture: &Scratch) -> EventId {
     let board = delivery_board(fixture);
     let excerpt = b"diff --git a/src/wake.rs b/src/wake.rs\n--- a/src/wake.rs\n+++ b/src/wake.rs\n@@ -838,2 +838,2 @@ fn wake()\n     let a = 1;\n-    let b = 2;\n+    let b = 3;\n";
@@ -2236,9 +2586,6 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// One `review.result` line with what names its writer and its moment (id,
-/// writer, sequence number, time) replaced by fixed text. Everything else,
-/// the order of the fields included, stays as the host wrote it.
 fn review_line_without_its_writer(lines: &[String]) -> String {
     let reviews: Vec<&String> = lines
         .iter()
@@ -2260,10 +2607,6 @@ fn review_line_without_its_writer(lines: &[String]) -> String {
     line.replace(&seq, "\"seq\":0")
 }
 
-/// The Vault is shared by hosts on different versions, so a mobile client must
-/// write the event the desktop writes. The same delivery (two copies of one
-/// Vault) is reviewed here through this host's command and through the
-/// UniFFI facade, and the two lines are compared byte for byte.
 #[test]
 fn mobile_facade_writes_the_review_event_the_desktop_writes() {
     use agendar_ffi::{CommentPlace, NewComment, Session, Verdict};
@@ -2343,7 +2686,6 @@ fn mobile_facade_writes_the_review_event_the_desktop_writes() {
             true,
         )]);
         let delivery_id = wake_delivery(&fixture);
-        // The mobile client's Vault: the same bytes, before either host reviews.
         let mobile_vault = fixture._root.path().join("mobile-vault");
         copy_tree(&fixture.vault, &mobile_vault);
 
@@ -2379,22 +2721,15 @@ fn mobile_facade_writes_the_review_event_the_desktop_writes() {
             read.revision, revision,
             "{case}: one revision on both hosts"
         );
-        mobile
+        let receipt = mobile
             .review(delivery_id.as_str().to_owned(), read.revision, verdict)
             .expect("the mobile client reviews");
-        let mobile_host = mobile.health().expect("health").host;
-        let written = std::fs::read_to_string(
-            mobile_vault
-                .join("projects/demo")
-                .join(mobile_host)
-                .join("operator.jsonl"),
-        )
-        .expect("the mobile client's operator file");
+        let written = std::fs::read_to_string(mobile_vault.join(receipt.writer_file))
+            .expect("the mobile client's operator file");
         let lines: Vec<String> = written.lines().map(str::to_owned).collect();
         let mobile = review_line_without_its_writer(&lines);
 
         assert_eq!(mobile, desktop, "{case}");
-        // Not vacuous: the line still holds the review itself.
         let event: Value = serde_json::from_str(&desktop).expect("json");
         assert_eq!(event["refs"]["delivery"], json!(delivery_id), "{case}");
         assert!(
@@ -2473,8 +2808,8 @@ fn reports_are_source_text_and_media_is_referenced_and_expiring() {
     assert_eq!(report["mime"], "text/html");
     assert_eq!(report["text"], "<script>alert(1)</script>");
     assert!(
-        report.get("media_token").is_none(),
-        "HTML stays source text, never an active media token"
+        report["media_token"].is_string(),
+        "HTML also renders in the offline sandbox"
     );
 
     let media = host
@@ -2502,6 +2837,104 @@ fn reports_are_source_text_and_media_is_referenced_and_expiring() {
     assert!(
         host.media_response(&format!("/{token}")).is_err(),
         "media tokens expire after sixty seconds"
+    );
+}
+
+#[test]
+fn an_html_report_renders_in_the_offline_sandbox_and_never_in_the_popover() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let original = "<!DOCTYPE html><html lang=\"zh-CN\" data-theme=\"dark\"><head>\
+        <style>.tab{color:red}</style>\
+        <meta http-equiv=\"refresh\" content=\"0;url=https://evil.example/\">\
+        <script src=\"https://evil.example/x.js\"></script>\
+        <script>function switchTab(){}</script></head>\
+        <body><img src=\"data:image/png;base64,AAAA\"><svg><rect/></svg></body></html>";
+    let html = publish(&fixture, BlobExt::Html, original.as_bytes());
+    let board = delivery_board(&fixture);
+    board
+        .service
+        .deliver(
+            &fixture.project,
+            &board.session,
+            &board.node,
+            &board.attempt,
+            Some(&board.receipt),
+            None,
+            deliver_body("Html report", Some(html.clone()), None),
+            None,
+        )
+        .expect("deliver");
+    drop(board.service);
+
+    let clock = ManualClock::new();
+    let (host, _ui, _sink) = fixture.host(Arc::clone(&clock));
+    let report = host
+        .read_report(&json!({"project": "demo", "blob": html}))
+        .expect("report");
+    assert_eq!(report["mime"], "text/html");
+    assert_eq!(report["text"], original, "the Text view keeps the source");
+    assert_eq!(report["sha256"], html.sha256.as_str());
+    let token = report["media_token"].as_str().expect("token").to_owned();
+
+    let (mime, bytes) = host
+        .media_response(&format!("/{token}"))
+        .expect("the sandboxed copy");
+    assert_eq!(mime, "text/html; charset=utf-8");
+    let served = String::from_utf8(bytes).expect("utf-8");
+    assert!(
+        served.contains("<script>function switchTab(){}</script>"),
+        "{served}"
+    );
+    assert!(served.contains("<style>.tab{color:red}</style>"));
+    assert!(served.contains("<img src=\"data:image/png;base64,AAAA\">"));
+    assert!(!served.contains("evil.example"), "{served}");
+    assert!(!served.contains("http-equiv=\"refresh\""), "{served}");
+    assert!(served.contains("<html lang=\"zh-CN\" data-theme=\"dark\">"));
+    let csp = served.find("Content-Security-Policy").expect("policy");
+    assert!(csp < served.find("<style>").expect("style"));
+    assert!(served.contains("connect-src 'none'"));
+
+    let policy = agendar_app::media::content_security_policy(&mime);
+    assert!(policy.starts_with("sandbox allow-scripts;"), "{policy}");
+    for directive in [
+        "default-src 'none'",
+        "script-src 'unsafe-inline'",
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "form-action 'none'",
+    ] {
+        assert!(policy.contains(directive), "{directive}");
+    }
+    for loose in [
+        "allow-same-origin",
+        "allow-top-navigation",
+        "allow-popups",
+        "allow-forms",
+        "unsafe-eval",
+    ] {
+        assert!(!policy.contains(loose), "{loose}");
+    }
+    for media in ["image/svg+xml", "image/png"] {
+        let policy = agendar_app::media::content_security_policy(media);
+        assert_eq!(
+            policy,
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
+    }
+
+    let error = host
+        .read_report_for(&json!({"project": "demo", "blob": html}), true)
+        .expect_err("the popover never reads a report");
+    assert_eq!(error.code.as_str(), "E_CONSENT");
+
+    clock.advance(61);
+    assert!(
+        host.media_response(&format!("/{token}")).is_err(),
+        "the report token expires like any media token"
     );
 }
 
@@ -2566,9 +2999,6 @@ fn option_images_on_an_open_question_are_served_as_media() {
     assert!(bytes.ends_with(b"option image bytes"));
 }
 
-/// The webview calls the media protocol on the GUI thread, so a request must
-/// return to its caller at once: the Vault read happens on a worker, even
-/// while a command holds the Host.
 #[test]
 fn a_media_request_returns_to_its_caller_before_the_vault_is_read() {
     let fixture = scratch(vec![(
@@ -2614,8 +3044,6 @@ fn a_media_request_returns_to_its_caller_before_the_vault_is_read() {
         .expect("option image");
     let token = media["media_token"].as_str().expect("token").to_owned();
 
-    // A command that keeps the Host until the test lets it go: the hook runs
-    // right after its append, inside the command.
     let (entered, has_entered) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = Mutex::new(released);
@@ -2858,8 +3286,6 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
         .to_string_lossy()
         .into_owned();
     let cwd = repo.to_string_lossy().into_owned();
-    // Exactly the `agendar deliver --json` input shape, parsed by the CLI itself:
-    // the proposed check rides on the demo body it describes (`DemoCheck`).
     let input: agendar_cli::delivery::DeliveryInput = serde_json::from_value(json!({
         "name": "Checkable delivery",
         "demos": [{
@@ -2886,7 +3312,6 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
             "not_proven_yet": ["Independent check"],
             "faked_for_now": []
         },
-        // The second declared carrier: a proposal kept in this host's journal.
         "checks": [{
             "criterion": "continues",
             "argv": [exe.clone(), "--help"],
@@ -2932,14 +3357,10 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
         .get_project(&json!({"project": "demo"}))
         .expect("project");
     let delivery = delivery_value(&project, &delivery_id);
-    // The real snapshot DTO carries the exact profile the view displays, on the
-    // same demo body member the CLI wrote: no second, frontend-only shape.
     let proposal = &delivery["demos"][0]["body"]["check"];
     assert_eq!(proposal["criterion"], "continues");
     assert_eq!(proposal["argv"], json!([exe.clone(), "--list"]));
     assert_eq!(proposal["timeout_s"], 30);
-    // The CLI stores the canonical repository path, so what is displayed is what
-    // the approval rule hashes.
     let projected_cwd = proposal["cwd"].as_str().expect("projected cwd").to_owned();
     assert_eq!(
         projected_cwd,
@@ -2947,7 +3368,6 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
             .expect("canonical repo")
             .to_string_lossy()
     );
-    // The local journal carrier is projected next to the event carrier.
     let journal = delivery["check_proposals"]
         .as_array()
         .expect("projected proposals");
@@ -2980,8 +3400,6 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
         "timeout_s": 30
     });
 
-    // A token that is neither this profile's absence nor its digest is stale,
-    // not an approval: the field is a real SHA-256 precondition.
     let stale = host
         .approve_check(&json!({
             "request_id": ulid::Ulid::generate().to_string(),
@@ -2992,7 +3410,6 @@ fn a_cli_proposed_check_is_projected_and_runs_only_after_approval() {
         .expect_err("stale approval revision");
     assert_eq!(stale.code, "E_STALE_ANSWER");
 
-    // The first real approval sends the absence revision for this exact profile.
     let approved = host
         .approve_check(&json!({
             "request_id": ulid::Ulid::generate().to_string(),
@@ -3074,8 +3491,6 @@ fn agenda_and_policy_commands_guard_their_revisions() {
         .expect("update the goal");
     assert!(created["event_id"].is_string());
 
-    // An identical request id replays the journaled result; a different payload
-    // under the same id is a conflict.
     let retry = host
         .update_project(&json!({
             "request_id": request_id,
@@ -3150,8 +3565,6 @@ fn agenda_and_policy_commands_guard_their_revisions() {
     );
     assert_eq!(project["project"]["features"]["core/wake"]["priority"], 0);
 
-    // Policy revisions come from the projection; the backend rechecks them and
-    // keeps irreversible cells locked.
     let policy = project["project"]["policy"].clone();
     let revision = policy["revision"].as_str().expect("revision").to_owned();
     let mut strict = policy["value"].clone();
@@ -3250,7 +3663,6 @@ fn the_owner_drops_steps_and_the_project_says_who_dropped_them() {
     let dropped = host.drop_steps(&request).expect("drop");
     let ids = dropped["event_ids"].as_array().expect("event ids");
     assert_eq!(ids.len(), 1);
-    // The same request replays its result; it does not write twice.
     assert_eq!(host.drop_steps(&request).expect("replay"), dropped);
     let project = host
         .get_project(&json!({"project": "demo"}))
@@ -3271,11 +3683,67 @@ fn the_owner_drops_steps_and_the_project_says_who_dropped_them() {
     assert_eq!(again.field.as_deref(), Some("/nodes/0"));
 }
 
-// ---------------------------------------------------------------------------
-// Live pulses, change batches and the unblock transition
-// ---------------------------------------------------------------------------
+#[test]
+fn the_owner_closes_and_reopens_steps_with_a_journaled_request() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        false,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
 
-/// Append one foreign-host pulse through the real writer path helpers.
+    let bad_reason = host
+        .close_steps(&json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "project": "demo",
+            "nodes": ["core/wake"],
+            "reason": "verified",
+        }))
+        .expect_err("unknown reason");
+    assert_eq!(bad_reason.code, "E_VALIDATION");
+    assert_eq!(bad_reason.field.as_deref(), Some("/reason"));
+
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "nodes": ["core/wake"],
+        "reason": "completed",
+        "note": "Shipped by hand",
+    });
+    let closed = host.close_steps(&request).expect("close");
+    let ids = closed["event_ids"].as_array().expect("event ids").clone();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(host.close_steps(&request).expect("replay"), closed);
+    let mut changed = request.clone();
+    changed["note"] = json!("Other");
+    assert_eq!(
+        host.close_steps(&changed).expect_err("conflict").code,
+        "E_REQUEST_CONFLICT"
+    );
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    let feature = &project["project"]["features"]["core/wake"];
+    assert_eq!(feature["progress"], "done");
+    assert_eq!(feature["owner_close"]["event"], ids[0]);
+    assert_eq!(feature["owner_close"]["reason"], "completed");
+    assert_eq!(feature["owner_close"]["note"], "Shipped by hand");
+
+    let reopen = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "nodes": ["core/wake"],
+    });
+    let reopened = host.reopen_steps(&reopen).expect("reopen");
+    assert_eq!(host.reopen_steps(&reopen).expect("replay"), reopened);
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    let feature = &project["project"]["features"]["core/wake"];
+    assert_eq!(feature["progress"], "planned");
+    assert!(feature.get("owner_close").is_none());
+}
+
 fn append_foreign_pulse(
     scratch: &Scratch,
     host: &str,
@@ -3343,10 +3811,7 @@ fn a_change_batch_reports_each_new_pulse_once_with_its_own_origin() {
     )
     .expect("attempt id");
 
-    // Hydration never animates history.
     assert_eq!(ui.changed.lock().expect("changed").len(), 0);
-    // Later reads must not consume publication state: a snapshot after this one
-    // still has to let the next tick report what it did not publish.
     fixture.snapshot(&host);
     host.watch_tick("time");
     let quiet = ui.changed.lock().expect("changed").last().cloned();
@@ -3354,7 +3819,6 @@ fn a_change_batch_reports_each_new_pulse_once_with_its_own_origin() {
     assert_eq!(quiet["batch"], "time");
     assert_eq!(quiet["pulses"], json!([]));
 
-    // A pulse from another host arrives as one `sync` batch with its own time.
     append_foreign_pulse(
         &fixture,
         "h-00000000000000000000000002",
@@ -3365,7 +3829,6 @@ fn a_change_batch_reports_each_new_pulse_once_with_its_own_origin() {
         "00000000000000000000000701",
     );
     clock.advance(1);
-    // A read between the write and the tick must not swallow the pulse.
     fixture.snapshot(&host);
     host.watch_tick("sync");
     let synced = ui.changed.lock().expect("changed").last().cloned();
@@ -3379,7 +3842,6 @@ fn a_change_batch_reports_each_new_pulse_once_with_its_own_origin() {
     assert_eq!(pulses[0]["host"], "h-00000000000000000000000002");
     assert_eq!(pulses[0]["event_ts"], "2026-01-01T00:07:30.000Z");
 
-    // The same pulse is never reported twice.
     clock.advance(1);
     host.watch_tick("sync");
     let again = ui.changed.lock().expect("changed").last().cloned();
@@ -3387,7 +3849,6 @@ fn a_change_batch_reports_each_new_pulse_once_with_its_own_origin() {
     assert_eq!(again["pulses"], json!([]));
     assert_eq!(again["batch"], "sync", "an empty scan keeps the scan kind");
 
-    // This host's own agent pulse is a `local` batch.
     let service = fixture.service();
     let session = agendar_core::model::SessionId::parse(
         project["features"]["core/wake"]["session"]
@@ -3457,11 +3918,9 @@ fn an_unblock_is_emitted_once_for_the_answer_and_once_for_the_ack() {
         "the answered feature is released when its own gate opens"
     );
 
-    // A background tick never repeats the answered phase.
     host.watch_tick("sync");
     assert_eq!(ui.unblock.lock().expect("unblock").len(), 1);
 
-    // The agent acks through the CLI: exactly one `acked` phase follows.
     let service = fixture.service();
     let session = agendar_core::model::SessionId::parse(
         fixture.snapshot(&host)["state"]["projects"]["demo"]["features"]["core/wake"]["session"]
@@ -3490,8 +3949,6 @@ fn an_unblock_is_emitted_once_for_the_answer_and_once_for_the_ack() {
         "the ack repeats the set the answer released"
     );
 
-    // A second valid ack of the same answer (another agent, or a re-send) is a
-    // fact about that answer, not a new phase.
     service
         .ack(
             &fixture.project,
@@ -3508,7 +3965,6 @@ fn an_unblock_is_emitted_once_for_the_answer_and_once_for_the_ack() {
         "one acked phase per answered decision"
     );
 
-    // A further tick adds nothing.
     host.watch_tick("sync");
     host.watch_tick("time");
     assert_eq!(ui.unblock.lock().expect("unblock").len(), 2);
@@ -3539,7 +3995,6 @@ fn an_answer_publication_reports_a_foreign_pulse_that_arrived_before_it() {
     let token = prepared["token"].as_str().expect("token").to_owned();
     let label = prepared["label"].as_str().expect("label").to_owned();
 
-    // Another host's pulse lands between prepare and answer.
     append_foreign_pulse(
         &fixture,
         "h-00000000000000000000000002",
@@ -3553,7 +4008,6 @@ fn an_answer_publication_reports_a_foreign_pulse_that_arrived_before_it() {
     fixture.answer(&host, &token, &label).expect("answer");
     assert!(host.publish_pending(), "the publisher converges the write");
 
-    // The answer's own publication carries it, tagged as synced.
     let published = ui.changed.lock().expect("changed").last().cloned();
     let published = published.expect("answer publication");
     assert_eq!(published["batch"], "sync");
@@ -3562,7 +4016,6 @@ fn an_answer_publication_reports_a_foreign_pulse_that_arrived_before_it() {
     assert_eq!(pulses[0]["id"], "00000000000000000000000702");
     assert_eq!(pulses[0]["event_ts"], "2026-01-01T00:07:30.000Z");
 
-    // And the next tick does not report it again.
     clock.advance(1);
     host.watch_tick("sync");
     let again = ui.changed.lock().expect("changed").last().cloned();
@@ -3579,7 +4032,6 @@ fn the_tray_attention_count_follows_needs_you() {
     let clock = ManualClock::new();
     let (host, ui, _sink) = fixture.host(clock);
     let snapshot = fixture.snapshot(&host);
-    // Hydration reports the open ask.
     assert_eq!(ui.attention.lock().expect("attention").last(), Some(&1));
 
     let (ask, _) = fixture.asks[0].clone();
@@ -3589,13 +4041,11 @@ fn the_tray_attention_count_follows_needs_you() {
     let label = prepared["label"].as_str().expect("label").to_owned();
     fixture.answer(&host, &token, &label).expect("answer");
     assert!(host.publish_pending(), "the publisher converges the write");
-    // Answering clears it, so the tray returns to its idle glyph.
     assert_eq!(ui.attention.lock().expect("attention").last(), Some(&0));
 }
 
 #[test]
 fn the_menu_bar_glyph_is_hollow_without_a_project_on_the_board() {
-    // Before setup there is no Vault, so no project.
     let root = tempfile::tempdir().expect("root");
     let ui = Arc::new(FakeUi::default());
     let host = Host::new(
@@ -3613,7 +4063,6 @@ fn the_menu_bar_glyph_is_hollow_without_a_project_on_the_board() {
     fixture.snapshot(&host);
     assert_eq!(ui.projects.lock().expect("projects").last(), Some(&1));
 
-    // An archived project leaves the board, and the glyph empties again.
     let service = fixture.service();
     let (pid, process_start) =
         agendar_core::runtime::sessions::process_identity(std::process::id())
@@ -3628,6 +4077,7 @@ fn the_menu_bar_glyph_is_hollow_without_a_project_on_the_board() {
             pid,
             process_start,
             repo_root: fixture.data.clone(),
+            terminal_id: None,
         },
     )
     .expect("register session");
@@ -3701,10 +4151,6 @@ fn the_project_graph_is_the_reducer_dto() {
     assert_eq!(edges[0]["source_event"], format!("{ask}"));
 }
 
-// ---------------------------------------------------------------------------
-// Activity feed
-// ---------------------------------------------------------------------------
-
 fn activity_texts(project: &Value) -> Vec<String> {
     project["activity"]
         .as_array()
@@ -3712,6 +4158,147 @@ fn activity_texts(project: &Value) -> Vec<String> {
         .iter()
         .map(|item| item["text"].as_str().expect("text").to_owned())
         .collect()
+}
+
+#[test]
+fn another_hosts_usage_reports_reach_the_project_stats() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let clock = ManualClock::new();
+    let (host, _ui, _sink) = fixture.host(clock.clone());
+    let mini = "h-00000000000000000000000009";
+    let line = json!({
+        "v": 1, "id": "01M8F9ZQK47M1GBXE138247599", "seq": 1,
+        "writer": format!("{mini}/steward"), "ts": "2025-12-31T23:30:00.000Z",
+        "project": "demo", "refs": {}, "kind": "usage.reported",
+        "body": {"parser": 1, "through": "2025-12-31T23:30:00.000Z",
+                 "partial": ["agy:source_busy"],
+                 "buckets": [{"start": "2025-12-31T22:00:00.000Z", "rows": [
+                     {"harness": "agy", "model": "gemini-4-neon", "requests": 61,
+                      "input": 512340, "cache_write": 0, "cache_read": 15820113,
+                      "output": 90412, "reasoning": 33870}]}]},
+    });
+    let dir = fixture.vault.join("projects/demo").join(mini);
+    std::fs::create_dir_all(&dir).expect("host dir");
+    std::fs::write(
+        dir.join("steward.jsonl"),
+        format!("{}\n", serde_json::to_string(&line).expect("line")),
+    )
+    .expect("write");
+    let snapshot = fixture.snapshot(&host);
+    let project = &snapshot["state"]["projects"]["demo"];
+    let tokens = &project["stats"]["tokens"];
+    assert_eq!(tokens["input"], 512340);
+    assert_eq!(tokens["cache_write"], 0);
+    assert_eq!(tokens["cache_read"], 15820113);
+    assert_eq!(tokens["output"], 90412);
+    assert_eq!(tokens["reasoning"], 33870);
+    assert_eq!(tokens["coverage"], "partial");
+    assert_eq!(tokens["partial_reasons"], json!(["agy:source_busy"]));
+    assert_eq!(tokens["through"], "2025-12-31T23:30:00.000Z");
+    assert_eq!(tokens["by_harness"][0]["harness"], "agy");
+    assert_eq!(tokens["by_harness"][0]["requests"], 61);
+    assert!(
+        activity_texts(project)
+            .iter()
+            .all(|text| !text.contains("usage"))
+    );
+    clock.advance(25 * 60 * 60);
+    let later = fixture.snapshot(&host);
+    assert!(
+        later["state"]["projects"]["demo"]["stats"]
+            .get("tokens")
+            .is_none()
+    );
+}
+
+#[test]
+fn another_hosts_session_usage_reaches_the_agents_analytics() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let mini = "h-00000000000000000000000009";
+    let session = "01M9100000000000000000001R";
+    let row = |output: u64| {
+        json!({"harness": "claude_code", "model": "claude-opus-5-5", "requests": 2,
+               "input": 100, "cache_write": 10, "cache_read": 1000, "output": output})
+    };
+    let mut named = row(30);
+    named["session"] = json!(session);
+    let line = |id: &str, seq: u64, kind: &str, rows: Value| {
+        json!({
+            "v": 1, "id": id, "seq": seq,
+            "writer": format!("{mini}/steward"), "ts": "2025-12-31T23:30:00.000Z",
+            "project": "demo", "refs": {}, "kind": kind,
+            "body": {"parser": 1, "through": "2025-12-31T23:30:00.000Z",
+                     "buckets": [{"start": "2025-12-31T22:00:00.000Z", "rows": rows}]},
+        })
+    };
+    let mut total = row(35);
+    total["requests"] = json!(4);
+    total["input"] = json!(200);
+    total["cache_write"] = json!(20);
+    total["cache_read"] = json!(2000);
+    let lines = [
+        line(
+            "01M8F9ZQK47M1GBXE138247598",
+            1,
+            "usage.reported",
+            json!([total]),
+        ),
+        line(
+            "01M8F9ZQK47M1GBXE138247599",
+            2,
+            "usage.by_session",
+            json!([named, row(5)]),
+        ),
+    ];
+    let dir = fixture.vault.join("projects/demo").join(mini);
+    std::fs::create_dir_all(&dir).expect("host dir");
+    let text: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).expect("line")))
+        .collect();
+    std::fs::write(dir.join("steward.jsonl"), text).expect("write");
+    let snapshot = fixture.snapshot(&host);
+    let analytics = &snapshot["state"]["projects"]["demo"]["stats"]["analytics"];
+    let week = analytics["token_sessions_7d"].as_array().expect("sessions");
+    assert_eq!(week.len(), 2);
+    assert_eq!(week[0]["session"], session);
+    assert_eq!(week[0]["output"], 30);
+    assert_eq!(week[0]["harnesses"], json!(["claude_code"]));
+    assert!(week[0]["price"]["mix"]["total"].as_f64().expect("price") > 0.0);
+    assert_eq!(week[0]["models"][0]["model"], "claude-opus-5-5");
+    assert!(week[1]["session"].is_null());
+    let sum: u64 = week
+        .iter()
+        .map(|row| {
+            ["input", "cache_write", "cache_read", "output"]
+                .iter()
+                .map(|key| row[*key].as_u64().expect("count"))
+                .sum::<u64>()
+        })
+        .sum();
+    let tokens = &analytics["tokens_7d"];
+    let total: u64 = ["input", "cache_write", "cache_read", "output"]
+        .iter()
+        .map(|key| tokens[*key].as_u64().expect("count"))
+        .sum();
+    assert_eq!(sum, total);
+    assert_eq!(
+        analytics["token_sessions_24h"],
+        analytics["token_sessions_7d"]
+    );
+    assert_eq!(
+        analytics["token_sessions_30d"],
+        analytics["token_sessions_7d"]
+    );
 }
 
 #[test]
@@ -3726,7 +4313,6 @@ fn every_snapshot_project_carries_its_activity_feed() {
     let project = &snapshot["state"]["projects"]["demo"];
     let items = project["activity"].as_array().expect("activity");
     assert!(!items.is_empty() && items.len() <= 40);
-    // Header statistics ride along, non-canonical like the feed.
     let stats = project["stats"].as_object().expect("stats");
     for key in [
         "agents_running",
@@ -3780,7 +4366,6 @@ fn every_snapshot_project_carries_its_activity_feed() {
         "{:?}",
         activity_texts(project)
     );
-    // Activity is a local UI extra: the canonical export never carries it.
     let exported = serde_json::to_value(
         fixture
             .service()
@@ -3790,7 +4375,6 @@ fn every_snapshot_project_carries_its_activity_feed() {
     .expect("export json");
     assert!(exported["projects"]["demo"].get("activity").is_none());
 
-    // A human answer shows up as the human's own line, also on `get_project`.
     let (ask_id, _) = fixture.asks[0].clone();
     let rev = revision(&snapshot, "demo", &ask_id);
     let prepared = fixture.prepare(&host, &ask_id, "adapters", &rev);
@@ -3842,6 +4426,7 @@ fn a_finished_milestone_notifies_once_and_a_restart_does_not_replay_it() {
             pid,
             process_start,
             repo_root: fixture.data.clone(),
+            terminal_id: None,
         },
     )
     .expect("register session");
@@ -3862,6 +4447,7 @@ fn a_finished_milestone_notifies_once_and_a_restart_does_not_replay_it() {
                 priority: None,
                 paused: None,
                 handoff: None,
+                ..Default::default()
             },
             None,
         )
@@ -3888,7 +4474,7 @@ fn a_finished_milestone_notifies_once_and_a_restart_does_not_replay_it() {
             &fixture.project,
             &session,
             &node,
-            &attempt,
+            Some(&attempt),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -3898,14 +4484,17 @@ fn a_finished_milestone_notifies_once_and_a_restart_does_not_replay_it() {
     host.watch_tick("sync");
     let shown = sink.shown();
     assert_eq!(shown.len(), 1, "{shown:?}");
-    assert_eq!(shown[0].title, "Project Demo: M1 finished");
-    assert_eq!(shown[0].body, "1 of 1 steps done · nothing left");
+    assert_eq!(shown[0].title, "Demo · M1 finished");
+    assert_eq!(shown[0].body, "1/1 done · all clear");
     assert_eq!(shown[0].item_id, "project:demo");
     assert!(shown[0].choices.is_empty(), "Open only");
+    assert!(
+        shown[0].sound,
+        "milestone notices play the sound by default"
+    );
     host.watch_tick("time");
     assert_eq!(sink.shown().len(), 1, "once");
 
-    // A fresh host (an app restart) seeds silently.
     let (restarted, _ui, again) = fixture.host(clock);
     let snapshot = fixture.snapshot(&restarted);
     fixture.enable_notifications(&restarted, &snapshot);
@@ -3916,7 +4505,6 @@ fn a_finished_milestone_notifies_once_and_a_restart_does_not_replay_it() {
 
 #[test]
 fn a_connected_agent_with_nothing_in_progress_is_idle_not_working() {
-    // The session is live (this test process) but never starts its step.
     let fixture = scratch(vec![(
         "core/wake",
         card("easy", "med", false, "Wake is blocked."),
@@ -4007,7 +4595,6 @@ fn an_answered_question_takes_its_notice_down_but_a_late_click_still_routes() {
     fixture.snapshot(&host);
     let notice = sink.shown().into_iter().next().expect("notice");
 
-    // Answered in the app: the next tick withdraws the visible notice once.
     let (ask, _) = fixture.asks[0].clone();
     let snapshot = fixture.snapshot(&host);
     let rev = revision(&snapshot, "demo", &ask);
@@ -4022,7 +4609,6 @@ fn an_answered_question_takes_its_notice_down_but_a_late_click_still_routes() {
         vec![notice.id.clone()],
         "withdrawn exactly once"
     );
-    // A click on the old banner still routes instead of being unknown.
     let outcome = host.handle_notice(&notice.id, NoticeAction::Open, Origin::Live);
     assert_ne!(outcome, NoticeOutcome::Unknown);
 }
@@ -4049,6 +4635,82 @@ fn a_test_notice_shows_now_and_a_reported_refusal_reaches_the_snapshot() {
         snapshot["local"]["notification_error"],
         "Notifications are not allowed for this application"
     );
+}
+
+#[test]
+fn the_notification_sound_switch_reaches_every_notice_and_persists() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let (host, _ui, sink) = fixture.host(ManualClock::new());
+    let snapshot = fixture.snapshot(&host);
+    assert_eq!(snapshot["preferences"]["notification_sound"], true);
+    let default_revision = snapshot["preferences"]["revision"].clone();
+
+    fixture.enable_notifications(&host, &snapshot);
+    fixture.snapshot(&host);
+    host.test_notice().expect("test notice");
+    let shown = sink.shown();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown.iter().all(|notice| notice.sound), "{shown:?}");
+    let path = fixture.data.join("preferences.json");
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("preferences file"))
+            .expect("json");
+    assert!(file.get("notification_sound").is_none(), "{file}");
+
+    let before = fixture.snapshot(&host);
+    let off = host
+        .set_preferences(&json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "expected_revision": before["preferences"]["revision"],
+            "notification_sound": false,
+        }))
+        .expect("silence");
+    assert_eq!(off["preferences"]["notification_sound"], false);
+    assert_ne!(
+        off["preferences"]["revision"], before["preferences"]["revision"],
+        "the switch changes the revision"
+    );
+    assert_ne!(off["preferences"]["revision"], default_revision);
+    assert!(
+        !Preferences::load(&fixture.data)
+            .expect("load")
+            .notification_sound
+    );
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("preferences file"))
+            .expect("json");
+    assert_eq!(file["notification_sound"], false);
+
+    host.test_notice().expect("test notice");
+    let silent = sink.shown();
+    assert_eq!(silent.len(), 3);
+    assert!(!silent[2].sound, "the test notice follows the switch");
+    let (restarted, _ui, again) = fixture.host(ManualClock::new());
+    let reloaded = fixture.snapshot(&restarted);
+    assert_eq!(reloaded["preferences"]["notification_sound"], false);
+    let needs = again.shown();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert!(!needs[0].sound, "the need notice follows the switch");
+
+    let on = restarted
+        .set_preferences(&json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "expected_revision": reloaded["preferences"]["revision"],
+            "notification_sound": true,
+        }))
+        .expect("sound back on");
+    assert_eq!(on["preferences"]["notification_sound"], true);
+    assert!(
+        Preferences::load(&fixture.data)
+            .expect("load")
+            .notification_sound
+    );
+    restarted.test_notice().expect("test notice");
+    assert!(again.shown().last().expect("test notice").sound);
 }
 
 #[test]
@@ -4083,31 +4745,19 @@ fn each_option_of_an_easy_question_is_its_own_notification_button() {
         snapshot["state"]["projects"]["demo"]["receipts"][receipt.as_str()]["chose"]["id"],
         "inbox"
     );
-    // The other button is now a duplicate, not a second answer.
     let again = host.handle_notice(&notice.id, NoticeAction::Choose(0), Origin::Live);
     assert_eq!(again, NoticeOutcome::Answered { duplicate: true });
     assert_eq!(fixture.answer_count(&host), 1);
 }
 
 #[test]
-fn agents_seen_without_the_skill_appear_once_and_skill_sessions_are_left_out() {
+fn an_untracked_window_shows_its_linked_project() {
     use agendar_core::runtime::presence::{Observation, PresenceState, record};
     let fixture = scratch(vec![]);
     let (host, _ui, _sink) = fixture.host(ManualClock::new());
     let repo = fixture.data.parent().expect("root").join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src");
     let now = UtcTime::parse("2026-01-01T00:00:00.000Z").expect("time");
-    // The scratch skill session runs in this test process.
-    record(
-        &fixture.data,
-        "claude_code:skill",
-        "claude_code",
-        &repo,
-        Some(std::process::id()),
-        Observation::State(PresenceState::Working),
-        now,
-    )
-    .expect("record skill agent");
     record(
         &fixture.data,
         "claude_code:plain",
@@ -4125,6 +4775,91 @@ fn agents_seen_without_the_skill_appear_once_and_skill_sessions_are_left_out() {
     assert_eq!(rows[0]["state"], "waiting");
     assert_eq!(rows[0]["project"], "demo", "matched by its linked folder");
     assert_eq!(rows[0]["folder"], "src");
+}
+
+#[test]
+fn presence_rows_match_folders_by_text_and_never_open_them() {
+    use agendar_core::runtime::presence::{Presence, PresenceFile, PresenceState};
+    let fixture = scratch(vec![]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let now = UtcTime::parse("2026-01-01T00:00:00.000Z").expect("time");
+    let project = ProjectSlug::parse("demo").expect("slug");
+    Config::update(&fixture.data, |config| {
+        config.repos.insert(
+            "/private/var/agendar-nowhere/umbrella/repo/".to_owned(),
+            project.clone(),
+        );
+        Ok(())
+    })
+    .expect("link");
+    let agent = |harness: &str, cwd: &str, worktree: Option<&str>| Presence {
+        harness: harness.to_owned(),
+        cwd: std::path::PathBuf::from(cwd),
+        state: PresenceState::Working,
+        since: now,
+        updated_at: now,
+        pid: None,
+        session: None,
+        owner_pid: None,
+        reported: None,
+        context: None,
+        worktree: worktree.map(str::to_owned),
+        project: None,
+    };
+    let file = PresenceFile {
+        agents: [
+            (
+                "claude_code:inside".to_owned(),
+                agent(
+                    "claude_code",
+                    "/var/agendar-nowhere/umbrella/repo/src/../lib",
+                    Some("feat/wake"),
+                ),
+            ),
+            (
+                "codex:umbrella".to_owned(),
+                agent("codex", "/var/agendar-nowhere/umbrella/", None),
+            ),
+            (
+                "pi:elsewhere".to_owned(),
+                agent("pi", "/var/agendar-nowhere/other", None),
+            ),
+            ("pi:top".to_owned(), agent("pi", "/var", None)),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    std::fs::write(
+        fixture.data.join("presence.json"),
+        serde_json::to_vec(&file).expect("json"),
+    )
+    .expect("presence");
+    let snapshot = fixture.snapshot(&host);
+    let rows = snapshot["presence"].as_array().expect("presence");
+    let row = |key: &str| {
+        rows.iter()
+            .find(|row| row["key"] == key)
+            .unwrap_or_else(|| panic!("{key} in {rows:?}"))
+    };
+    let inside = row("claude_code:inside");
+    assert_eq!(inside["project"], "demo", "/var is /private/var");
+    assert_eq!(
+        inside["worktree"], "feat/wake",
+        "the label the hook recorded"
+    );
+    assert_eq!(inside["folder"], "lib");
+    let umbrella = row("codex:umbrella");
+    assert_eq!(
+        umbrella["project"], "demo",
+        "the folder above the repository"
+    );
+    assert_eq!(umbrella["worktree"], "umbrella", "else the folder name");
+    assert_eq!(row("pi:elsewhere")["project"], Value::Null);
+    assert_eq!(
+        row("pi:top")["project"],
+        Value::Null,
+        "a shallow folder is never an umbrella"
+    );
 }
 
 #[test]
@@ -4195,6 +4930,101 @@ fn an_svg_project_icon_is_served_as_media_with_its_exact_type() {
             .is_err(),
         "an svg that is not the project icon is never served"
     );
+}
+
+#[test]
+fn the_popover_reads_only_the_active_project_icon() {
+    use agendar_core::model::ProjectDeclared;
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nicon bytes";
+    let png_icon = publish(&fixture, BlobExt::Png, png_bytes);
+    let svg_bytes: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0af"/></svg>"##;
+    let svg_icon = publish(&fixture, BlobExt::Svg, svg_bytes);
+    let report = publish(&fixture, BlobExt::Md, b"# Wake report\n");
+    let screenshot = publish(&fixture, BlobExt::Png, b"\x89PNG\r\n\x1a\nevidence bytes");
+    let board = delivery_board(&fixture);
+    let declare_icon = |icon: &BlobRef| {
+        board
+            .service
+            .declare_project(
+                &fixture.project,
+                &board.session,
+                ProjectDeclared {
+                    agent: None,
+                    title: None,
+                    brief: None,
+                    goal: None,
+                    glyph: None,
+                    archived: None,
+                    icon: Some(icon.clone()),
+                },
+                None,
+            )
+            .expect("declare icon");
+    };
+    declare_icon(&png_icon);
+    let body = Delivery {
+        demos: vec![Demo::Screenshot(ScreenshotDemo {
+            blob: screenshot.clone(),
+            alt: "Wake screenshot".to_owned(),
+            check: None,
+        })],
+        ..deliver_body("Reports", Some(report.clone()), None)
+    };
+    board
+        .service
+        .deliver(
+            &fixture.project,
+            &board.session,
+            &board.node,
+            &board.attempt,
+            Some(&board.receipt),
+            None,
+            body,
+            None,
+        )
+        .expect("deliver");
+
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let serve = |blob: &BlobRef, mime: &str, expected: &[u8]| {
+        let media = host
+            .read_report_for(&json!({"project": "demo", "blob": blob}), true)
+            .expect("the popover reads the active icon");
+        assert_eq!(media["mime"], mime);
+        let token = media["media_token"].as_str().expect("token");
+        let (served, bytes) = host.media_response(&format!("/{token}")).expect("bytes");
+        assert_eq!(served, mime);
+        assert_eq!(bytes, expected);
+    };
+    let forbidden = |blob: &BlobRef, why: &str| {
+        let error = host
+            .read_report_for(&json!({"project": "demo", "blob": blob}), true)
+            .expect_err(why);
+        assert_eq!(error.code.as_str(), "E_CONSENT", "{why}");
+        assert_eq!(
+            error.message, "The popover may only read project icons.",
+            "{why}"
+        );
+    };
+
+    serve(&png_icon, "image/png", png_bytes);
+    forbidden(&report, "a text report never reaches the popover");
+    forbidden(&screenshot, "an evidence image never reaches the popover");
+    forbidden(&svg_icon, "an icon blob that is not active is refused");
+    host.read_report(&json!({"project": "demo", "blob": report}))
+        .expect("the main window still reads the report");
+    host.read_report(&json!({"project": "demo", "blob": screenshot}))
+        .expect("the main window still reads the evidence image");
+
+    declare_icon(&svg_icon);
+    drop(board.service);
+    serve(&svg_icon, "image/svg+xml", svg_bytes);
+    forbidden(&png_icon, "a replaced icon is no longer readable");
 }
 
 #[test]
@@ -4279,9 +5109,67 @@ fn the_language_preference_is_saved_and_validated() {
     assert_eq!(refused.code, "E_VALIDATION");
 }
 
-// ---------------------------------------------------------------------------
-// Update detection
-// ---------------------------------------------------------------------------
+struct PriceListFixture {
+    calls: AtomicUsize,
+}
+
+impl agendar_core::update::Fetcher for PriceListFixture {
+    fn fetch(
+        &self,
+        _url: &str,
+        _etag: Option<&str>,
+    ) -> agendar_core::Result<agendar_core::update::Fetched> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut list = serde_json::Map::new();
+        for index in 0..60 {
+            list.insert(
+                format!("model-{index}"),
+                json!({"mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}),
+            );
+        }
+        Ok(agendar_core::update::Fetched::Body {
+            bytes: serde_json::to_vec(&list).expect("json"),
+            etag: Some("\"p1\"".to_owned()),
+        })
+    }
+}
+
+#[test]
+fn the_price_table_refreshes_once_a_day_and_only_while_checks_are_allowed() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let clock = ManualClock::new();
+    let (host, _ui, _sink) = fixture.host(Arc::clone(&clock));
+    let url = agendar_core::pricing::refresh::LITELLM_URL;
+    assert_eq!(host.pricer().info().origin, "bundled");
+    clock.advance(400 * 86_400);
+    let fetcher = PriceListFixture {
+        calls: AtomicUsize::new(0),
+    };
+    assert!(host.refresh_prices_with(&fetcher, url));
+    assert_eq!(host.pricer().info().origin, "fetched");
+    assert_eq!(host.pricer().table().models.len(), 60);
+    assert!(fixture.data.join("litellm-prices.json").is_file());
+    assert!(
+        !host.refresh_prices_with(&fetcher, url),
+        "not due within a day"
+    );
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+    let snapshot = fixture.snapshot(&host);
+    host.set_preferences(&json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "expected_revision": snapshot["preferences"]["revision"],
+        "update_check": false,
+    }))
+    .expect("turn off");
+    clock.advance(2 * 86_400);
+    assert!(!host.refresh_prices_with(&fetcher, url), "checks are off");
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1, "no request at all");
+}
 
 struct ReleaseFixture {
     calls: AtomicUsize,
@@ -4326,7 +5214,6 @@ fn the_snapshot_carries_the_cached_update_status_and_the_switch_stops_requests()
         .expect("check");
     assert_eq!(checked["update"]["latest"], "0.2.0");
     {
-        // The sidebar learns a check started at once, then its result.
         let events = ui.updates.lock().expect("updates");
         assert_eq!(events.len(), 2, "start and finish");
         assert_eq!(events[0]["v"], 1);
@@ -4343,7 +5230,6 @@ fn the_snapshot_carries_the_cached_update_status_and_the_switch_stops_requests()
     );
     let after = fixture.snapshot(&host);
     assert_eq!(after["update"]["latest"], "0.2.0");
-    // Tests build the dev channel: never an update prompt.
     assert_eq!(after["update"]["channel"], "dev");
     assert_eq!(after["update"]["available"], false);
     assert!(fixture.data.join("update-check.json").is_file());
@@ -4374,12 +5260,6 @@ fn the_snapshot_carries_the_cached_update_status_and_the_switch_stops_requests()
     assert_eq!(fixture.snapshot(&host)["update"]["enabled"], false);
 }
 
-// ---------------------------------------------------------------------------
-// Replies never wait for the post-write refresh
-// ---------------------------------------------------------------------------
-
-/// Takes this Vault's ingest lock right after a command's durable append, the
-/// way an `agendar` CLI process or a build could, and keeps it until released.
 struct IngestHolder {
     path: PathBuf,
     held: Arc<Mutex<Option<std::fs::File>>>,
@@ -4408,7 +5288,6 @@ impl IngestHolder {
         }
     }
 
-    /// Arm the host so the lock is taken right after the next append.
     fn arm(&self, host: &Host) {
         let path = self.path.clone();
         let held = Arc::clone(&self.held);
@@ -4429,8 +5308,6 @@ impl IngestHolder {
     }
 }
 
-/// `core/wake` (started, answered) with `core/after` downstream of it, and one
-/// pending delivery of `core/wake` against its receipt.
 fn downstream_delivery() -> (Scratch, EventId) {
     let fixture = scratch(vec![(
         "core/wake",
@@ -4455,6 +5332,7 @@ fn downstream_delivery() -> (Scratch, EventId) {
                 priority: None,
                 paused: None,
                 handoff: None,
+                ..Default::default()
             },
             None,
         )
@@ -4472,7 +5350,6 @@ fn downstream_delivery() -> (Scratch, EventId) {
             None,
         )
         .expect("deliver");
-    // The work is done; only the human review still holds `core/after`.
     let evidence = publish(&fixture, BlobExt::Txt, b"agent evidence\n");
     board
         .service
@@ -4480,7 +5357,7 @@ fn downstream_delivery() -> (Scratch, EventId) {
             &fixture.project,
             &board.session,
             &board.node,
-            &board.attempt,
+            Some(&board.attempt),
             agendar_core::model::WorkStatus::Done,
             vec![CriterionResult {
                 criterion: agendar_core::model::CriterionId::parse("continues").expect("criterion"),
@@ -4519,7 +5396,6 @@ fn a_publisher_waiting_behind_a_successful_tick_does_not_publish_again() {
         .expect("answer leaves a write due");
     let published_before = ui.changed.lock().expect("changed").len();
 
-    // The watcher owns tick_gate but has not consumed the due flag yet.
     let (tick_entered_tx, tick_entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let tick_entered_tx = Mutex::new(Some(tick_entered_tx));
@@ -4540,7 +5416,6 @@ fn a_publisher_waiting_behind_a_successful_tick_does_not_publish_again() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("watcher owns the gate");
 
-    // The publisher sees the write due, then waits for the watcher's gate.
     let (publisher_entered_tx, publisher_entered_rx) = std::sync::mpsc::channel();
     let publisher_entered_tx = Mutex::new(Some(publisher_entered_tx));
     host.set_before_publish(Some(Arc::new(move || {
@@ -4652,8 +5527,6 @@ fn a_busy_index_never_uses_a_cached_projection_after_the_vault_changes() {
         .to_owned();
     fixture.snapshot(&host);
 
-    // A foreign accept changes the review frontier after the host's cached
-    // read. The old rendered revision must never be admitted from that cache.
     fixture
         .service()
         .review_delivery(
@@ -4731,12 +5604,9 @@ fn an_accept_replies_at_once_while_another_process_holds_the_index_lock() {
     );
     assert_eq!(host.event_lines().len(), before + 1);
 
-    // The post-write refresh cannot run while the lock is held: it fails
-    // quietly and stays due, and nothing was published yet.
     assert!(!host.publish_pending(), "the refresh cannot get the lock");
     assert_eq!(ui.changed.lock().expect("changed").len(), published_before);
 
-    // A retry of the same request returns the same review and writes nothing.
     let started = std::time::Instant::now();
     let retried = host.review_delivery(&request).expect("retry");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
@@ -4744,7 +5614,6 @@ fn an_accept_replies_at_once_while_another_process_holds_the_index_lock() {
     assert_eq!(retried, accepted);
     assert_eq!(host.event_lines().len(), before + 1, "no second review");
 
-    // Once the other process lets go, the publication catches up.
     holder.release();
     assert!(host.publish_pending(), "the refresh converges");
     assert_eq!(
@@ -4814,8 +5683,6 @@ fn an_answer_replies_at_once_while_another_process_holds_the_index_lock() {
     assert_eq!(retried, answered, "the same answer, not a second one");
     assert_eq!(fixture.answer_count(&host), 1);
 
-    // The unblock moment still arrives, with the same released set, once the
-    // publication can run.
     holder.release();
     assert!(host.publish_pending(), "the refresh converges");
     let unblocks = ui.unblock.lock().expect("unblock").clone();
@@ -4891,7 +5758,6 @@ fn storage_usage_is_the_prune_listing_without_the_file_list() {
     let usage = host.get_storage_usage().expect("usage");
     assert_eq!(host.event_lines(), before, "a read writes no event");
 
-    // The CLI prints this same value (`agendar prune`), plus `blobs`.
     let fresh = board
         .service
         .refresh(
@@ -4919,11 +5785,6 @@ fn storage_usage_is_the_prune_listing_without_the_file_list() {
     assert!(project.get("blobs").is_none());
 }
 
-// ---------------------------------------------------------------------------
-// Upload mark
-// ---------------------------------------------------------------------------
-
-/// The sync folder's answer for every file, and which files were asked about.
 struct FakeUploads {
     flag: Mutex<agendar_app::uploads::UploadFlag>,
     asked: Mutex<Vec<PathBuf>>,
@@ -4976,7 +5837,6 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     let start = Instant::now();
     let at = |seconds: u64| start + Duration::from_secs(seconds);
 
-    // Launch: the files written just before it are looked at, and are uploaded.
     host.uploads_tick_at(at(0));
     host.uploads_tick_at(at(2));
     let launch_reads = reader.asked().len();
@@ -4987,7 +5847,6 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     let snapshot = fixture.snapshot(&host);
     assert!(snapshot["local"].get("upload").is_none());
 
-    // The owner answers here; the folder has not uploaded it.
     let (ask, _) = fixture.asks[0].clone();
     let rev = revision(&snapshot, "demo", &ask);
     let prepared = fixture.prepare(&host, &ask, "adapters", &rev);
@@ -5001,10 +5860,7 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     reader.set(UploadFlag::Waiting);
     assert_eq!(files.calls(), (1, 0, 0));
     host.uploads_tick_at(at(70));
-    // The app's own commit lists this host's files itself, with no watcher
-    // and no signal naming the file.
     assert_eq!(files.calls(), (2, 0, 0));
-    // Not uploaded, but for less than 15 s: an answer does not flash the line.
     assert!(ui.uploads.lock().expect("uploads").is_empty());
     assert!(fixture.snapshot(&host)["local"].get("upload").is_none());
     let asked_once = reader.asked().len();
@@ -5020,8 +5876,6 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     let local = fixture.snapshot(&host)["local"].clone();
     assert_eq!(local["upload"]["state"], "waiting");
     assert!(local["upload"]["since"].is_string());
-    // Only the operator's file changed, so only it is asked about, and it is
-    // this host's own.
     let own = host
         .current_vault_root()
         .expect("vault root")
@@ -5032,7 +5886,6 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     assert_eq!(asked.last(), Some(&own.join("operator.jsonl")));
     assert!(asked.iter().all(|path| path.starts_with(&own)));
 
-    // Two minutes on it is still here: the stronger line.
     clock.advance(130);
     host.uploads_tick_at(at(200));
     assert_eq!(
@@ -5041,7 +5894,6 @@ fn an_answer_on_this_computer_is_marked_until_the_folder_says_it_is_uploaded() {
     );
     assert_eq!(fixture.snapshot(&host)["local"]["upload"]["state"], "late");
 
-    // Uploaded: the line goes and the reads stop.
     reader.set(UploadFlag::Uploaded);
     host.uploads_tick_at(at(230));
     assert_eq!(
@@ -5064,7 +5916,6 @@ fn a_vault_outside_icloud_shows_no_upload_line() {
         true,
     )]);
     let (host, ui, _sink) = fixture.host(ManualClock::new());
-    // The folder is not a synced one: every flag is unknown.
     let reader = FakeUploads::new(UploadFlag::Unknown);
     host.set_upload_reader(reader.clone());
     let start = std::time::Instant::now();
@@ -5080,14 +5931,12 @@ fn a_vault_outside_icloud_shows_no_upload_line() {
         "unknown files are not asked again"
     );
 
-    // Windows and Linux: nothing is listed or read at all.
     host.set_upload_reader(Arc::new(NoReader));
     assert!(!host.uploads_supported());
     host.uploads_tick_at(start + std::time::Duration::from_secs(1300));
     assert!(ui.uploads.lock().expect("uploads").is_empty());
 }
 
-/// The real folder, counting what is asked of it.
 #[derive(Default)]
 struct CountedFiles {
     all: Mutex<usize>,
@@ -5096,7 +5945,6 @@ struct CountedFiles {
 }
 
 impl CountedFiles {
-    /// Full listings, one-project listings, single stats.
     fn calls(&self) -> (usize, usize, usize) {
         (
             *self.all.lock().expect("all"),
@@ -5188,7 +6036,6 @@ fn an_attachment_written_here_is_marked_like_a_writer_file_and_another_hosts_nev
             .expect("host"),
     );
 
-    // Another host's attachment arrives: nothing is looked at, nothing read.
     let theirs = write_blob(&project.join(ANOTHER_HOST), "bb.png");
     reader.set(UploadFlag::Waiting);
     host.watch_changed(&named(&[&theirs]));
@@ -5196,13 +6043,11 @@ fn an_attachment_written_here_is_marked_like_a_writer_file_and_another_hosts_nev
     assert_eq!(files.calls(), (1, 0, 0));
     assert_eq!(reader.asked().len(), launch_reads);
 
-    // A delivery on this computer puts an attachment in the Vault.
     let mine = write_blob(&own, "aa.png");
     host.watch_changed(&named(&[&mine]));
     host.uploads_tick_at(at(20));
     assert_eq!(files.calls(), (1, 0, 1), "one stat of the named file");
     assert_eq!(reader.asked().last(), Some(&mine));
-    // Not uploaded, but for less than 15 s: no line.
     assert!(ui.uploads.lock().expect("uploads").is_empty());
     clock.advance(16);
     host.uploads_tick_at(at(21));
@@ -5216,7 +6061,6 @@ fn an_attachment_written_here_is_marked_like_a_writer_file_and_another_hosts_nev
         "waiting"
     );
 
-    // Two minutes on: the late line, by the writer files' rule.
     clock.advance(130);
     host.uploads_tick_at(at(150));
     assert_eq!(
@@ -5230,7 +6074,6 @@ fn an_attachment_written_here_is_marked_like_a_writer_file_and_another_hosts_nev
         ui.uploads.lock().expect("uploads").last().expect("event")["upload"],
         Value::Null
     );
-    // Only this host's files were ever asked about.
     assert!(reader.asked().iter().all(|path| path.starts_with(&own)));
     assert_eq!(files.calls(), (1, 0, 1));
 }
@@ -5269,7 +6112,6 @@ fn a_signal_about_another_host_costs_nothing_and_the_safety_listing_finds_a_miss
     );
     let other = project.join(ANOTHER_HOST);
 
-    // Another host's writer file and attachment changed, again and again.
     for second in 3..8 {
         host.watch_changed(&named(&[
             &other.join("agent.jsonl"),
@@ -5279,25 +6121,21 @@ fn a_signal_about_another_host_costs_nothing_and_the_safety_listing_finds_a_miss
         ]));
         host.uploads_tick_at(at(second));
     }
-    // A signal with no detail (a refresh by the clock) is no reason either.
     host.watch_tick("sync");
     host.watch_tick("time");
     host.uploads_tick_at(at(40));
     assert_eq!(files.calls(), (1, 0, 0), "no listing, no stat");
     assert_eq!(reader.asked().len(), reads);
 
-    // This host's folder itself is named: that one project is listed.
     host.watch_changed(&named(&[&own]));
     host.uploads_tick_at(at(41));
     assert_eq!(files.calls(), (1, 1, 0));
 
-    // A write no signal named.
     let missed = write_blob(&own, "cc.png");
     reader.set(UploadFlag::Waiting);
     host.watch_tick("time");
     host.uploads_tick_at(at(299));
     assert_eq!(files.calls(), (1, 1, 0), "not within five minutes");
-    // Five minutes are over, but no refresh is running: still no listing.
     host.uploads_tick_at(at(301));
     assert_eq!(files.calls(), (1, 1, 0));
     host.watch_tick("time");
@@ -5310,8 +6148,1154 @@ fn a_signal_about_another_host_costs_nothing_and_the_safety_listing_finds_a_miss
         ui.uploads.lock().expect("uploads").last().expect("event")["upload"]["state"],
         "waiting"
     );
-    // And not again before five more minutes.
     host.watch_tick("time");
     host.uploads_tick_at(at(600));
     assert_eq!(files.calls(), (2, 1, 0));
+}
+
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUg==";
+
+#[test]
+fn mail_files_are_message_scoped_and_cannot_launch_programs() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        false,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let post = |name: &str| {
+        host.mail_post(&json!({
+            "project": "demo", "body": "", "files": [{"name": name, "data_base64": "AP8="}]
+        }))
+    };
+    assert!(post("../escape").is_err());
+    let posted = post("example.CMD").expect("store, not execute");
+    let blob = &posted["artifacts"][0]["blob"];
+    assert_eq!(blob["ext"], "bin");
+    let mut request = json!({"project": "demo", "message_id": posted["message_id"], "blob": blob, "name": "example.CMD", "action": "open"});
+    assert!(
+        host.mail_file(&request)
+            .unwrap_err()
+            .message
+            .contains("program")
+    );
+    request["name"] = json!("other.xlsx");
+    assert!(
+        host.mail_file(&request)
+            .unwrap_err()
+            .message
+            .contains("not found")
+    );
+    request["message_id"] = json!("absent");
+    request["action"] = json!("reveal");
+    assert!(host.mail_file(&request).is_err());
+}
+
+#[test]
+fn the_owner_writes_mail_with_images_and_retries_replay() {
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        false,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+
+    let refused = host
+        .mail_post(&json!({
+            "project": "demo",
+            "body": "Bigger",
+            "images": [{"data_base64": PNG_BASE64, "ext": "jpg"}],
+        }))
+        .expect_err("png bytes are not a jpg");
+    assert_eq!(refused.code, "E_VALIDATION");
+    assert_eq!(refused.field.as_deref(), Some("/images/0/data_base64"));
+    let refused = host
+        .mail_post(&json!({"project": "demo", "body": ""}))
+        .expect_err("empty");
+    assert_eq!(refused.code, "E_VALIDATION");
+
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "subject": "Logo",
+        "node": "core/wake",
+        "body": "Make the circled part bigger",
+        "images": [{"data_base64": format!("data:image/png;base64,{PNG_BASE64}"), "ext": "png", "caption": "here"}],
+    });
+    let posted = host.mail_post(&request).expect("post");
+    assert_eq!(host.mail_post(&request).expect("replay"), posted);
+    let mut changed = request.clone();
+    changed["body"] = json!("Other");
+    assert_eq!(
+        host.mail_post(&changed).expect_err("conflict").code,
+        "E_REQUEST_CONFLICT"
+    );
+    let thread = posted["thread_id"].as_str().expect("thread").to_owned();
+    assert_eq!(posted["message_id"], thread.as_str());
+    let blob = posted["attachments"][0]["blob"].clone();
+    assert_eq!(blob["ext"], "png");
+    assert_eq!(posted["attachments"][0]["caption"], "here");
+    let lines = host.event_lines();
+    let event = lines
+        .iter()
+        .find(|line| line.contains("\"kind\":\"mail.posted\""))
+        .expect("written");
+    assert!(
+        event.contains("/operator\""),
+        "the human writes as the operator"
+    );
+
+    let media = host
+        .read_report(&json!({"project": "demo", "blob": blob}))
+        .expect("media");
+    assert_eq!(media["mime"], "image/png");
+
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    assert_eq!(project["project"]["summary"]["mail_open"], 1);
+    assert_eq!(project["project"]["summary"]["mail_unacked"], 1);
+    let shown = &project["project"]["mail"][thread.as_str()];
+    assert_eq!(shown["subject"], "Logo");
+    assert_eq!(shown["needs_agent_ack"], true);
+
+    let edited = host
+        .mail_edit(&json!({
+            "project": "demo",
+            "thread_id": thread,
+            "message_id": thread,
+            "body": "Make it bigger, and blue",
+            "keep_attachments": [blob],
+            "new_images": [{"data_base64": PNG_BASE64, "ext": "png"}],
+        }))
+        .expect("edit");
+    assert_eq!(edited["attachments"].as_array().expect("images").len(), 2);
+    assert_eq!(
+        edited["attachments"][0]["caption"], "here",
+        "kept as it was"
+    );
+    let refused = host
+        .mail_edit(&json!({
+            "project": "demo",
+            "thread_id": thread,
+            "message_id": thread,
+            "body": "x",
+            "keep_attachments": [{"host": blob["host"], "sha256": "ab".repeat(32), "ext": "png", "bytes": 3}],
+        }))
+        .expect_err("not its image");
+    assert_eq!(refused.field.as_deref(), Some("/keep_attachments/0"));
+
+    host.mail_react(&json!({
+        "project": "demo", "thread_id": thread, "message_id": thread, "emoji": "👀",
+    }))
+    .expect("react");
+    let resolved = host
+        .mail_set_status(&json!({"project": "demo", "thread_id": thread, "status": "resolved"}))
+        .expect("resolve");
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(
+        host.mail_set_status(&json!({"project": "demo", "thread_id": thread, "status": "done"}))
+            .expect_err("status")
+            .field
+            .as_deref(),
+        Some("/status")
+    );
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    let shown = &project["project"]["mail"][thread.as_str()];
+    assert_eq!(shown["status"], "resolved");
+    assert_eq!(shown["messages"][0]["body"], "Make it bigger, and blue");
+    assert_eq!(shown["messages"][0]["reactions"][0]["emoji"], "👀");
+    assert!(project["project"]["summary"].get("mail_open").is_none());
+}
+
+#[test]
+fn the_owner_marks_a_thread_read_once_and_a_new_reply_revives_it() {
+    let fixture = scratch(Vec::new());
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let posted = host
+        .mail_post(&json!({"project": "demo", "subject": "CI", "body": "Why is CI red?"}))
+        .expect("post");
+    let thread = posted["thread_id"].as_str().expect("thread").to_owned();
+    let thread_id = EventId::parse(&thread).expect("thread id");
+
+    let service = fixture.service();
+    let (pid, process_start) =
+        agendar_core::runtime::sessions::process_identity(std::process::id())
+            .map(|start| (std::process::id(), start))
+            .expect("test process identity");
+    let session = register_session(
+        &service,
+        SessionRegistration {
+            project: fixture.project.clone(),
+            harness: Harness::Generic,
+            harness_session_id: "mail-reader".to_owned(),
+            pid,
+            process_start,
+            repo_root: fixture._root.path().join("repo"),
+            terminal_id: None,
+        },
+    )
+    .expect("register session");
+    let reply = |text: &str| {
+        service
+            .mail_reply_agent(
+                &fixture.project,
+                &session,
+                &thread_id,
+                text.to_owned(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+            )
+            .expect("agent reply")["message_id"]
+            .as_str()
+            .expect("message id")
+            .to_owned()
+    };
+    let read_lines = || {
+        host.event_lines()
+            .iter()
+            .filter(|line| line.contains("\"kind\":\"mail.read\""))
+            .count()
+    };
+    let shown = || {
+        let project = host
+            .get_project(&json!({"project": "demo"}))
+            .expect("project");
+        (
+            project["project"]["mail"][thread.as_str()].clone(),
+            project["project"]["summary"].clone(),
+        )
+    };
+
+    let answer = reply("A flaky test; rerunning");
+    let (before, summary) = shown();
+    assert_eq!(before["needs_human_read"], true);
+    assert_eq!(before["first_unread_message_id"], answer.as_str());
+    assert_eq!(summary["mail_unread_replies"], 1);
+
+    let marked = host
+        .mail_mark_read(&json!({"project": "demo", "thread_id": thread}))
+        .expect("mark read");
+    assert_eq!(marked["already"], false);
+    assert!(marked["event_id"].is_string());
+    let (after, summary) = shown();
+    assert_eq!(after["needs_human_read"], false);
+    assert!(after.get("first_unread_message_id").is_none());
+    assert_eq!(after["human_read_up_to"], answer.as_str());
+    assert_eq!(after["status"], "open", "read is not resolved");
+    assert_eq!(after["updated_at"], before["updated_at"]);
+    assert_eq!(summary["mail_open"], 1);
+    assert!(summary.get("mail_unread_replies").is_none());
+    let line = host
+        .event_lines()
+        .into_iter()
+        .find(|line| line.contains("\"kind\":\"mail.read\""))
+        .expect("written");
+    assert!(
+        line.contains("/operator\""),
+        "the human writes as the operator"
+    );
+
+    let again = host
+        .mail_mark_read(&json!({"project": "demo", "thread_id": thread, "read_up_to": answer}))
+        .expect("again");
+    assert_eq!(again, json!({"event_id": null, "already": true}));
+    assert_eq!(read_lines(), 1, "an already-read thread writes nothing");
+
+    let next = reply("Rerun is green");
+    let (revived, _) = shown();
+    assert_eq!(revived["needs_human_read"], true);
+    assert_eq!(revived["first_unread_message_id"], next.as_str());
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "thread_id": thread,
+        "read_up_to": next,
+    });
+    let marked = host.mail_mark_read(&request).expect("read the new reply");
+    assert_eq!(marked["already"], false);
+    assert_eq!(host.mail_mark_read(&request).expect("replay"), marked);
+    assert_eq!(read_lines(), 2);
+    assert_eq!(shown().0["needs_human_read"], false);
+
+    let refused = host
+        .mail_mark_read(&json!({"project": "demo", "thread_id": thread, "read_up_to": "nope"}))
+        .expect_err("not an id");
+    assert_eq!(refused.field.as_deref(), Some("/read_up_to"));
+    let missing = host
+        .mail_mark_read(
+            &json!({"project": "demo", "thread_id": ulid::Ulid::generate().to_string()}),
+        )
+        .expect_err("no such thread");
+    assert_eq!(missing.code, "E_NOT_FOUND");
+}
+
+#[test]
+fn the_owner_tags_threads_and_merges_tags_writing_only_real_changes() {
+    let fixture = scratch(Vec::new());
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let post = |body: &str| {
+        host.mail_post(&json!({"project": "demo", "body": body}))
+            .expect("post")["thread_id"]
+            .as_str()
+            .expect("thread")
+            .to_owned()
+    };
+    let first = post("Ship the build");
+    let second = post("Fix the iOS layout");
+    let appends = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&appends);
+    host.set_after_append(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    let lines = |kind: &str| {
+        let needle = format!("\"kind\":\"{kind}\"");
+        host.event_lines()
+            .iter()
+            .filter(|line| line.contains(&needle))
+            .count()
+    };
+
+    let refused = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": first}))
+        .expect_err("no tags");
+    assert_eq!(refused.code, "E_VALIDATION");
+    assert_eq!(refused.field.as_deref(), Some("/tags"));
+    let refused = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": first, "tags": [7]}))
+        .expect_err("not a string");
+    assert_eq!(refused.field.as_deref(), Some("/tags/0"));
+    let refused = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": "nope", "tags": []}))
+        .expect_err("not an id");
+    assert_eq!(refused.field.as_deref(), Some("/thread_id"));
+    let refused = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": first, "tags": ["!!!"]}))
+        .expect_err("not a tag");
+    assert_eq!(refused.code, "E_VALIDATION");
+    assert_eq!(appends.load(Ordering::SeqCst), 0);
+
+    let tagged = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": first, "tags": ["#Build", "iOS"]}))
+        .expect("tag");
+    assert_eq!(tagged["already"], false);
+    assert!(tagged["event_id"].is_string());
+    assert_eq!(appends.load(Ordering::SeqCst), 1);
+    let line = host
+        .event_lines()
+        .into_iter()
+        .find(|line| line.contains("\"kind\":\"mail.tagged\""))
+        .expect("written");
+    assert!(
+        line.contains("/operator\""),
+        "the human writes as the operator"
+    );
+
+    let again = host
+        .mail_set_tags(&json!({"project": "demo", "thread_id": first, "tags": ["build", "ios"]}))
+        .expect("same set");
+    assert_eq!(again, json!({"event_id": null, "already": true}));
+    assert_eq!(appends.load(Ordering::SeqCst), 1, "nothing appended");
+    assert_eq!(lines("mail.tagged"), 1);
+
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "thread_id": second,
+        "tags": ["ios"],
+    });
+    let written = host.mail_set_tags(&request).expect("tag second");
+    assert_eq!(written["already"], false);
+    assert_eq!(host.mail_set_tags(&request).expect("replay"), written);
+    assert_eq!(lines("mail.tagged"), 2);
+
+    let snapshot = host.get_snapshot().expect("snapshot");
+    let project = &snapshot["state"]["projects"]["demo"];
+    assert_eq!(
+        project["mail"][first.as_str()]["tags"],
+        json!(["build", "ios"])
+    );
+    assert_eq!(project["mail"][first.as_str()]["tags_by"], "human");
+    assert_eq!(project["mail_tags"][0]["tag"], "ios");
+    assert_eq!(project["mail_tags"][0]["threads"], 2);
+    assert_eq!(project["mail_tags"][0]["open_threads"], 2);
+    assert_eq!(project["mail_tags"][1]["tag"], "build");
+    assert_eq!(project["mail_tags"][1]["threads"], 1);
+
+    let refused = host
+        .mail_merge_tags(&json!({"project": "demo", "from": "build", "to": "ios"}))
+        .expect_err("from is a list");
+    assert_eq!(refused.field.as_deref(), Some("/from"));
+    let refused = host
+        .mail_merge_tags(&json!({"project": "demo", "from": ["build"]}))
+        .expect_err("no target");
+    assert_eq!(refused.field.as_deref(), Some("/to"));
+    host.mail_merge_tags(&json!({"project": "demo", "from": ["ios"], "to": "build"}))
+        .expect("ios reads as build");
+    let refused = host
+        .mail_merge_tags(&json!({"project": "demo", "from": ["build"], "to": "ios"}))
+        .expect_err("a cycle");
+    assert_eq!(refused.code, "E_USAGE");
+    assert_eq!(refused.field.as_deref(), Some("/to"));
+    let undone = host
+        .mail_merge_tags(&json!({"project": "demo", "from": ["ios"], "to": "ios"}))
+        .expect("undo");
+    assert_eq!(undone["already"], false);
+    let before = appends.load(Ordering::SeqCst);
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "from": ["build"],
+        "to": "ios",
+    });
+    let merged = host.mail_merge_tags(&request).expect("merge");
+    assert_eq!(merged["already"], false);
+    assert_eq!(merged["to"], "ios");
+    assert!(merged["event_id"].is_string());
+    assert_eq!(host.mail_merge_tags(&request).expect("replay"), merged);
+    assert_eq!(appends.load(Ordering::SeqCst), before + 1);
+    let merges = lines("mail.tag_merged");
+
+    let again = host
+        .mail_merge_tags(&json!({"project": "demo", "from": ["build"], "to": "ios"}))
+        .expect("in effect");
+    assert_eq!(again["already"], true);
+    assert_eq!(again["event_id"], Value::Null);
+    assert_eq!(
+        appends.load(Ordering::SeqCst),
+        before + 1,
+        "nothing appended"
+    );
+    assert_eq!(lines("mail.tag_merged"), merges);
+
+    let snapshot = host.get_snapshot().expect("snapshot after merge");
+    let project = &snapshot["state"]["projects"]["demo"];
+    assert_eq!(project["mail"][first.as_str()]["tags"], json!(["ios"]));
+    assert_eq!(project["mail_tag_aliases"]["build"], "ios");
+    assert_eq!(
+        project["mail_tags"],
+        json!([project["mail_tags"][0].clone()])
+    );
+    assert_eq!(project["mail_tags"][0]["tag"], "ios");
+    assert_eq!(project["mail_tags"][0]["threads"], 2);
+    host.set_after_append(None);
+}
+
+#[test]
+fn the_owner_arms_this_computer_and_asks_it_to_wake_an_agent() {
+    let fixture = scratch(Vec::new());
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+
+    let config = host.get_wake_config().expect("wake config");
+    assert_eq!(config["exists"], false);
+    assert_eq!(config["config"]["enabled"], false, "disabled by default");
+    assert!(
+        config["project_modes"]
+            .as_object()
+            .expect("modes")
+            .values()
+            .all(|mode| mode == "disabled"),
+        "{config}"
+    );
+    let refused = host
+        .request_wake(&json!({"project": "demo"}))
+        .expect_err("no computer is armed");
+    assert_eq!(refused.code, "E_CONTEXT");
+
+    let mut wake = json!({
+        "v": 1,
+        "enabled": true,
+        "primary_for_projects": ["demo"],
+        "profiles": {
+            "claude": {
+                "label": "/bin/sh -c",
+                "harness": "claude_code",
+                "driver": "cli_headless",
+                "executable": "/nonexistent/agendar-app-wake-test",
+                "cwd": fixture._root.path().join("repo"),
+                "projects": ["demo"],
+            }
+        }
+    });
+    let refused = host
+        .set_wake_config(&json!({"config": wake}))
+        .expect_err("a label is a name");
+    assert_eq!(refused.code, "E_VALIDATION");
+    assert!(
+        !host.get_wake_config().expect("config")["exists"]
+            .as_bool()
+            .expect("bool")
+    );
+    let refused = host
+        .set_wake_config(&json!({"config": {"v": 1, "enabled": true, "shell": "sh"}}))
+        .expect_err("unknown field");
+    assert_eq!(refused.code, "E_VALIDATION");
+
+    wake["profiles"]["claude"]["label"] = json!("Claude Code");
+    let saved = host
+        .set_wake_config(&json!({"config": wake}))
+        .expect("save wake.json");
+    assert_eq!(saved["exists"], true);
+    assert_eq!(saved["config"]["enabled"], true);
+    assert_eq!(saved["armed_projects"], json!(["demo"]));
+    assert_eq!(saved["project_modes"]["demo"], "manual_only");
+    let mut warm = wake.clone();
+    warm["warm_wake_herdr"] = json!(true);
+    let modes = host
+        .set_wake_config(&json!({"config": warm}))
+        .expect("warm");
+    assert_eq!(modes["project_modes"]["demo"], "warm_only");
+    let mut cold = warm.clone();
+    cold["auto_wake_projects"] = json!(["demo"]);
+    cold["profiles"]["claude"]["auto_wake_threads"] = json!(true);
+    let modes = host
+        .set_wake_config(&json!({"config": cold}))
+        .expect("cold");
+    assert_eq!(modes["project_modes"]["demo"], "cold_and_warm");
+    assert_eq!(modes["armed_projects"], json!(["demo"]));
+    cold["warm_wake_herdr"] = json!(false);
+    let modes = host
+        .set_wake_config(&json!({"config": cold}))
+        .expect("cold only");
+    assert_eq!(modes["project_modes"]["demo"], "cold_only");
+    host.set_wake_config(&json!({"config": wake}))
+        .expect("back to manual");
+
+    host.wake_tick();
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    let hosts = &project["project"]["wake"]["hosts"];
+    assert_eq!(hosts[0]["profiles"][0]["id"], "claude");
+    assert_eq!(hosts[0]["primary"], true);
+    let this_host = hosts[0]["host"].as_str().expect("host").to_owned();
+    let vault_text = vault_text(&fixture.vault);
+    assert!(!vault_text.contains("agendar-app-wake-test"));
+    assert!(!vault_text.contains("cli_headless"));
+
+    let requested = host
+        .request_wake(&json!({"project": "demo", "target_host": this_host, "profile": "claude"}))
+        .expect("request");
+    let request = requested["request_id"].as_str().expect("id").to_owned();
+    host.wake_tick();
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    let entry = &project["project"]["wake"]["requests"][request.as_str()];
+    assert_eq!(entry["status"], "skipped");
+    assert_eq!(entry["detail"], "agent_live");
+
+    let refused = host
+        .request_wake(&json!({"project": "demo", "thread_id": "nope"}))
+        .expect_err("thread id");
+    assert_eq!(refused.field.as_deref(), Some("/thread_id"));
+
+    wake["enabled"] = json!(false);
+    host.set_wake_config(&json!({"config": wake}))
+        .expect("disable");
+    host.wake_tick();
+    let project = host
+        .get_project(&json!({"project": "demo"}))
+        .expect("project");
+    assert!(
+        project["project"]["wake"].get("hosts").is_none(),
+        "a disabled computer withdraws"
+    );
+}
+
+fn vault_text(vault: &std::path::Path) -> String {
+    let mut text = String::new();
+    let mut pending = vec![vault.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path).expect("read dir") {
+                pending.push(entry.expect("entry").path());
+            }
+        } else if let Ok(content) = std::fs::read_to_string(&path) {
+            text.push_str(&content);
+        }
+    }
+    text
+}
+
+#[test]
+fn the_owner_annotates_a_report_and_every_entry_reads_the_same_highlights() {
+    let fixture = scratch(Vec::new());
+    let doc = publish(
+        &fixture,
+        BlobExt::Md,
+        "# 结论\n\n**Siri 新架构**需 `A17 Pro` 及以上芯片。\n".as_bytes(),
+    );
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let annotations = |quote: &str| {
+        json!({
+            "doc": doc,
+            "items": [{
+                "anchor": {"block": "1", "line": 3, "quote": quote, "section": ["结论"]},
+                "text": "Only Pro?",
+            }],
+        })
+    };
+
+    let before = host.event_lines().len();
+    let refused = host
+        .mail_post(&json!({
+            "project": "demo",
+            "subject": "批注 · Siri",
+            "body": "",
+            "annotations": annotations("Siri 新架构需 A16 Bionic"),
+        }))
+        .expect_err("fabricated quote");
+    assert_eq!(refused.code, "E_VALIDATION");
+    assert_eq!(
+        refused.field.as_deref(),
+        Some("/artifacts/0/items/0/anchor/quote")
+    );
+    let refused = host
+        .mail_post(&json!({
+            "project": "demo",
+            "body": "",
+            "annotations": {"doc": doc, "items": []},
+        }))
+        .expect_err("no items");
+    assert_eq!(refused.field.as_deref(), Some("/annotations"));
+    assert_eq!(host.event_lines().len(), before);
+
+    let posted = host
+        .mail_post(&json!({
+            "project": "demo",
+            "subject": "批注 · Siri",
+            "body": "",
+            "annotations": annotations("Siri 新架构需 A17 Pro"),
+        }))
+        .expect("annotations");
+    assert_eq!(posted["artifacts"][0]["kind"], "annotations");
+    assert_eq!(posted["artifacts"][0]["items"][0]["anchor"]["line"], 3);
+
+    let view = host
+        .report_annotations(&json!({"project": "demo", "doc_sha256": doc.sha256}))
+        .expect("report annotations");
+    assert_eq!(view["doc_sha256"], json!(doc.sha256));
+    let batch = &view["batches"][0];
+    assert_eq!(batch["message_id"], posted["message_id"]);
+    assert_eq!(batch["thread_id"], posted["thread_id"]);
+    assert_eq!(batch["author_role"], "human");
+    assert_eq!(batch["items"][0]["n"], 1);
+    assert_eq!(batch["items"][0]["status"], "open");
+    assert_eq!(
+        batch["items"][0]["anchor"]["quote"],
+        "Siri 新架构需 A17 Pro"
+    );
+
+    let other = host
+        .report_annotations(&json!({"project": "demo", "doc_sha256": "0".repeat(64)}))
+        .expect("another doc");
+    assert_eq!(other["batches"], json!([]));
+    assert_eq!(
+        host.report_annotations(&json!({"project": "demo", "doc_sha256": "nope"}))
+            .expect_err("bad sha")
+            .code,
+        "E_VALIDATION"
+    );
+}
+
+#[test]
+fn local_writes_and_watched_changes_signal_the_peer_daemon() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let fixture = scratch(vec![(
+        "core/wake",
+        card("easy", "med", false, "Wake is blocked."),
+        true,
+    )]);
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let snapshot = fixture.snapshot(&host);
+    let (ask, _) = fixture.asks[0].clone();
+    let rev = revision(&snapshot, "demo", &ask);
+    let prepared = fixture.prepare(&host, &ask, "adapters", &rev);
+
+    let dirty = Arc::new(AtomicU64::new(0));
+    host.set_peer_dirty(Some(Arc::clone(&dirty)));
+    host.answer_decision(
+        "main",
+        &json!({
+            "request_id": ulid::Ulid::generate().to_string(),
+            "token": prepared["token"],
+            "echo_label": prepared["label"],
+        }),
+    )
+    .expect("answer");
+    let after_write = dirty.load(Ordering::Acquire);
+    assert!(after_write >= 1, "a durable append signals the daemon");
+
+    let vault = host.current_vault_root().expect("vault root");
+    host.watch_changed(&named(&[&vault.join("projects/demo")]));
+    assert_eq!(
+        dirty.load(Ordering::Acquire),
+        after_write + 1,
+        "a watched change signals the daemon"
+    );
+
+    host.set_peer_dirty(None);
+    host.watch_changed(&named(&[&vault.join("projects/demo")]));
+    assert_eq!(dirty.load(Ordering::Acquire), after_write + 1);
+}
+
+fn icloud_host() -> (TempDir, PathBuf, Arc<Host>) {
+    let root = tempfile::tempdir().expect("root");
+    let vault = root
+        .path()
+        .join("Library")
+        .join("Mobile Documents")
+        .join("com~apple~CloudDocs")
+        .join("AgendarVault");
+    let data = root.path().join("data");
+    let (service, _) = Service::init(&vault, &data).expect("init");
+    service.select_config(None).expect("select config");
+    drop(service);
+    let ui = Arc::new(FakeUi::default());
+    let host =
+        Arc::new(Host::new(&data, ManualClock::new(), ui, FakeSink::available()).expect("host"));
+    (root, vault, host)
+}
+
+fn counting_ticks(host: &Host) -> Arc<AtomicUsize> {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    host.set_before_tick(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    ticks
+}
+
+#[test]
+fn the_icloud_nudge_skips_a_vault_outside_icloud_drive() {
+    let fixture = scratch(Vec::new());
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let called = AtomicBool::new(false);
+    let report = host.icloud_nudge_with(|_, _| {
+        called.store(true, Ordering::SeqCst);
+        agendar_icloud::NudgeReport::default()
+    });
+    assert_eq!(report, None);
+    assert!(!called.load(Ordering::SeqCst), "CloudDocs is never asked");
+}
+
+#[test]
+fn the_icloud_nudge_skips_an_unconfigured_or_quitting_host() {
+    let root = tempfile::tempdir().expect("root");
+    let host = Host::new(
+        root.path(),
+        ManualClock::new(),
+        Arc::new(FakeUi::default()),
+        FakeSink::available(),
+    )
+    .expect("host");
+    assert_eq!(
+        host.icloud_nudge_with(|_, _| panic!("no Vault: nothing to nudge")),
+        None
+    );
+
+    let (_root, _vault, host) = icloud_host();
+    host.cancel();
+    assert_eq!(
+        host.icloud_nudge_with(|_, _| panic!("quitting: nothing to nudge")),
+        None
+    );
+    assert_eq!(host.icloud_nudge_tick(), None);
+}
+
+#[test]
+fn a_quiet_icloud_nudge_neither_refreshes_nor_wakes_peers() {
+    use std::sync::atomic::AtomicU64;
+    let (_root, vault, host) = icloud_host();
+    let ticks = counting_ticks(&host);
+    let dirty = Arc::new(AtomicU64::new(0));
+    host.set_peer_dirty(Some(Arc::clone(&dirty)));
+
+    let expected_host = host
+        .service_snapshot()
+        .expect("service")
+        .host()
+        .as_str()
+        .to_owned();
+    let seen = Mutex::new(None);
+    let report = host
+        .icloud_nudge_with(|root, local_host| {
+            *seen.lock().expect("seen") = Some((root.to_path_buf(), local_host.to_owned()));
+            agendar_icloud::NudgeReport {
+                candidates: 3,
+                nudged: 3,
+                changed: 0,
+                timed_out: false,
+            }
+        })
+        .expect("an iCloud Drive Vault is nudged");
+    assert_eq!(report.nudged, 3);
+    let (root, local_host) = seen.lock().expect("seen").clone().expect("called");
+    assert_eq!(root, host.current_vault_root().expect("root"));
+    assert!(root.ends_with("com~apple~CloudDocs/AgendarVault"));
+    assert_eq!(local_host, expected_host, "the local host is excluded");
+    assert!(vault.exists());
+    assert_eq!(ticks.load(Ordering::SeqCst), 0);
+    assert_eq!(dirty.load(Ordering::Acquire), 0);
+    host.set_before_tick(None);
+    host.set_peer_dirty(None);
+}
+
+#[test]
+fn an_icloud_nudge_that_changed_a_stream_refreshes_and_wakes_peers() {
+    use std::sync::atomic::AtomicU64;
+    let (_root, _vault, host) = icloud_host();
+    let ticks = counting_ticks(&host);
+    let dirty = Arc::new(AtomicU64::new(0));
+    host.set_peer_dirty(Some(Arc::clone(&dirty)));
+
+    let report = host
+        .icloud_nudge_with(|_, _| agendar_icloud::NudgeReport {
+            candidates: 2,
+            nudged: 2,
+            changed: 1,
+            timed_out: false,
+        })
+        .expect("nudged");
+    assert_eq!(report.changed, 1);
+    assert_eq!(ticks.load(Ordering::SeqCst), 1, "one refresh at once");
+    assert_eq!(dirty.load(Ordering::Acquire), 1, "the peer daemon is woken");
+    host.set_before_tick(None);
+    host.set_peer_dirty(None);
+}
+
+#[test]
+fn the_real_icloud_nudge_is_bounded_and_writes_nothing() {
+    let (_root, vault, host) = icloud_host();
+    let remote = vault.join("projects/demo/host-remote");
+    std::fs::create_dir_all(&remote).expect("remote host dir");
+    std::fs::write(remote.join(".operator.jsonl.icloud"), b"stub").expect("stub");
+    std::fs::write(remote.join("agent.jsonl"), "{}\n").expect("stream");
+
+    let started = std::time::Instant::now();
+    let report = host.icloud_nudge_tick().expect("an iCloud Drive Vault");
+    assert!(
+        started.elapsed()
+            < agendar_app::host::icloud::NUDGE_TIMEOUT + std::time::Duration::from_secs(2),
+        "bounded by the nudge timeout"
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(report.candidates, 2);
+    } else {
+        assert_eq!(report, agendar_icloud::NudgeReport::default());
+    }
+    assert_eq!(report.changed, 0);
+    assert_eq!(
+        std::fs::read(remote.join(".operator.jsonl.icloud")).expect("stub"),
+        b"stub"
+    );
+    assert!(!remote.join("operator.jsonl").exists());
+}
+
+#[test]
+fn the_owner_links_threads_and_steers_handoffs_across_projects() {
+    let fixture = scratch(Vec::new());
+    let (host, _ui, _sink) = fixture.host(ManualClock::new());
+    let ops = ProjectSlug::parse("ops").expect("ops");
+    let repo = fixture.data.parent().expect("root").join("ops-repo");
+    std::fs::create_dir_all(&repo).expect("ops repo");
+    let service = fixture.service();
+    let pid = std::process::id();
+    let agent = register_session(
+        &service,
+        SessionRegistration {
+            project: ops.clone(),
+            harness: Harness::Generic,
+            harness_session_id: "ops-agent".to_owned(),
+            pid,
+            process_start: agendar_core::runtime::sessions::process_identity(pid)
+                .expect("process identity"),
+            repo_root: repo,
+            terminal_id: None,
+        },
+    )
+    .expect("register ops");
+    service
+        .declare_project(
+            &ops,
+            &agent,
+            serde_json::from_value(json!({"title": "Ops", "brief": "b", "goal": "g"}))
+                .expect("patch"),
+            None,
+        )
+        .expect("declare ops");
+    let ops_thread = host
+        .mail_post(&json!({"project": "ops", "subject": "Deploy", "body": "Deploy is red"}))
+        .expect("ops thread")["thread_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let missing = host
+        .mail_post(&json!({
+            "project": "demo", "body": "See",
+            "thread_refs": [{"project": "ops", "thread_id": "00000000000000000000000042"}],
+        }))
+        .expect_err("missing thread");
+    assert_eq!(missing.code, "E_NOT_FOUND");
+    let malformed = host
+        .mail_post(&json!({"project": "demo", "body": "x", "handoff": {"to": "ops"}}))
+        .expect_err("malformed handoff");
+    assert_eq!(malformed.field.as_deref(), Some("/handoff"));
+
+    let request = json!({
+        "request_id": ulid::Ulid::generate().to_string(),
+        "project": "demo",
+        "subject": "Release",
+        "body": "Ops, please fix the deploy",
+        "thread_refs": [{"project": "ops", "thread_id": ops_thread}],
+        "handoff": {"to_project": "ops", "to_thread": ops_thread, "max_hops": 2},
+    });
+    let posted = host.mail_post(&request).expect("post with links");
+    assert_eq!(host.mail_post(&request).expect("replay"), posted);
+    assert_eq!(posted["artifacts"][0]["kind"], "thread_ref");
+    assert_eq!(posted["artifacts"][1]["kind"], "handoff");
+    let handoff = posted["message_id"].as_str().expect("handoff").to_owned();
+    let demo_thread = posted["thread_id"].as_str().expect("thread").to_owned();
+    let state = |project: &str, thread: &str| {
+        let shown = fixture
+            .service()
+            .export_state(UtcTime::parse("2030-01-01T00:00:00.000Z").expect("now"))
+            .expect("state");
+        serde_json::to_value(
+            &shown.projects[&ProjectSlug::parse(project).expect("slug")].mail
+                [&EventId::parse(thread).expect("id")],
+        )
+        .expect("thread json")
+    };
+    let target = state("ops", &ops_thread);
+    assert_eq!(target["incoming_handoffs"][0]["id"], handoff.as_str());
+    assert_eq!(target["incoming_handoffs"][0]["status"], "waiting");
+    assert_eq!(target["needs_peer_handoff"], true);
+    assert_eq!(
+        target["referenced_by"][0]["thread_id"],
+        demo_thread.as_str()
+    );
+
+    let bad = host
+        .mail_handoff_action(&json!({"project": "demo", "handoff_id": handoff, "action": "ack"}))
+        .expect_err("agents ack");
+    assert_eq!(bad.field.as_deref(), Some("/action"));
+    let bad = host
+        .mail_handoff_action(&json!({
+            "project": "demo", "handoff_id": handoff, "action": "approve", "max_hops": 9,
+        }))
+        .expect_err("budget");
+    assert_eq!(bad.code, "E_VALIDATION");
+
+    let declined = host
+        .mail_handoff_action(&json!({
+            "project": "ops", "handoff_id": handoff, "action": "decline", "note": "Not ours",
+        }))
+        .expect("decline");
+    assert_eq!(declined["already"], false);
+    assert!(declined["event_id"].is_string());
+    let again = host
+        .mail_handoff_action(&json!({"project": "ops", "handoff_id": handoff, "action": "decline"}))
+        .expect("decline again");
+    assert_eq!(again["already"], true);
+    let source = state("demo", &demo_thread);
+    assert_eq!(source["outgoing_handoffs"][0]["status"], "declined");
+    assert_eq!(source["outgoing_handoffs"][0]["note"], "Not ours");
+    assert!(
+        state("ops", &ops_thread)
+            .get("needs_peer_handoff")
+            .is_none()
+    );
+    let lines = host.event_lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("\"kind\":\"mail.handoff\""))
+            .count(),
+        1
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.contains("\"kind\":\"mail.handoff\""))
+            .all(|line| line.contains("\"project\":\"ops\"") && line.contains("/operator\"")),
+        "the owner's action lands in the operator stream of the project it came from"
+    );
+}
+
+#[test]
+fn open_url_validates_strict_https_urls_only() {
+    use agendar_app::host::{MAX_EXTERNAL_URL_BYTES, validate_external_url};
+
+    assert_eq!(
+        validate_external_url("https://github.com/steipete/CodexBar").expect("github"),
+        "https://github.com/steipete/CodexBar"
+    );
+    assert_eq!(
+        validate_external_url("https://example.com:8443/path?a=1&b=2#top").expect("query"),
+        "https://example.com:8443/path?a=1&b=2#top"
+    );
+
+    for bad in [
+        "",
+        "http://example.com",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "mailto:test@example.com",
+        "agendar://project/demo",
+        "https://user:pass@example.com/",
+        "https://user@example.com/",
+        "https://",
+        "https://example.com/with space",
+        "https://example.com/with\nnewline",
+        "https://example.com/with\0nul",
+    ] {
+        let error = validate_external_url(bad).expect_err(bad);
+        assert_eq!(error.code, "E_VALIDATION", "rejected {bad:?}");
+    }
+
+    let oversized = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_BYTES));
+    assert_eq!(
+        validate_external_url(&oversized)
+            .expect_err("oversized")
+            .code,
+        "E_VALIDATION"
+    );
+
+    let fixture = scratch(vec![]);
+    let (host, _, _) = fixture.host(ManualClock::new());
+    let refused = host
+        .open_url(&json!({ "url": "file:///etc/passwd" }))
+        .expect_err("file url");
+    assert_eq!(refused.code, "E_VALIDATION");
+}
+
+#[test]
+fn choice_alert_is_open_only_and_commands_require_the_current_revision() {
+    use agendar_core::model::{EtaRange, Seconds};
+    let fixture = scratch(vec![]);
+    let svc = fixture.service();
+    let node = NodePath::parse("search").expect("node");
+    let project = &fixture.project;
+    let session = &fixture.session;
+    let feature = serde_json::from_value(json!({
+        "title":"Search","slice":"desktop","demo_kind":"cli_transcript"
+    }))
+    .expect("feature");
+    svc.declare_feature(project, session, node.clone(), feature, None)
+        .expect("declare");
+    let started = svc
+        .progress_started(
+            project,
+            session,
+            &node,
+            EtaRange {
+                min_s: Seconds::new(60).expect("min"),
+                max_s: Seconds::new(600).expect("max"),
+            },
+            None,
+            None,
+        )
+        .expect("start");
+    let attempt = EventId::parse(started["attempt"].as_str().expect("attempt")).expect("id");
+    let (host, _, sink) = fixture.host(ManualClock::new());
+    fixture.enable_notifications(&host, &fixture.snapshot(&host));
+    let report = |visible: bool| {
+        let input = serde_json::from_value(json!({"kind":"report","report":{
+            "choice":"Hide archives","reason":"Fewer duplicates","next":"Write tests",
+            "consequence":"A filter reveals past work","user_visible":visible,"costly":false
+        }}))
+        .expect("report");
+        svc.report_point(project, session, &node, &attempt, input, None)
+            .expect("report choice")
+    };
+    report(false);
+    fixture.snapshot(&host);
+    let value = report(true);
+    let id = value["point"]["id"].as_str().expect("point");
+    let snapshot = fixture.snapshot(&host);
+    assert_eq!(
+        snapshot["state"]["projects"]["demo"]["points"][id]["held"],
+        false
+    );
+    assert_eq!(snapshot["needs"], json!([]));
+    fixture.snapshot(&host);
+    let alerts: Vec<_> = sink
+        .shown()
+        .into_iter()
+        .filter(|n| n.item_id.starts_with("point:"))
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].item_id, format!("point:{id}"));
+    assert!(alerts[0].choices.is_empty());
+    let request = json!({"project":project,"id":id,"owner":session,"revision":id,
+        "action":"pause","request_id":ulid::Ulid::generate().to_string()});
+    let result = host.request_point(&request).expect("pause");
+    assert_eq!(host.request_point(&request).expect("dedupe"), result);
+    let mut stale = request;
+    stale["request_id"] = json!(ulid::Ulid::generate().to_string());
+    assert!(host.request_point(&stale).is_err());
+    let snapshot = fixture.snapshot(&host);
+    assert_eq!(
+        snapshot["state"]["projects"]["demo"]["points"][id]["pending"],
+        "pause"
+    );
+    assert_eq!(
+        snapshot["state"]["projects"]["demo"]["activity"][0]["point"],
+        id
+    );
+}
+
+#[test]
+fn resources_round_trip_through_main_window_and_new_host() {
+    let fixture = scratch(vec![]);
+    let service = fixture.service();
+    let p = &fixture.project;
+    let s = &fixture.session;
+    let change = |base: Value, action: Value| json!({"meter":"gpu","reason":"train","base":base,"action":action});
+    let declare = change(
+        Value::Null,
+        json!({"kind":"declare","unit":"CU","window":"lifetime","access":"CLI","capability":"training","label":"GPU"}),
+    );
+    let declared = service
+        .report_resource(p, s, serde_json::from_value(declare).unwrap(), None)
+        .unwrap();
+    let (host, _, _) = fixture.host(ManualClock::new());
+    let read = |snapshot: Value| snapshot["state"]["projects"]["demo"]["resources"]["gpu"].clone();
+    assert_eq!(
+        read(fixture.snapshot(&host))["revision"],
+        declared["revision"]
+    );
+    let edit = |change: Value| json!({"request_id":ulid::Ulid::generate().to_string(),"project":p,"change":change});
+    let grant = edit(change(
+        declared["revision"].clone(),
+        json!({"kind":"grant","limit":40000,"mode":"adaptive","session":s}),
+    ));
+    let granted = host.adjust_resource(&grant).unwrap();
+    assert_eq!(host.adjust_resource(&grant).unwrap(), granted);
+    let plan = edit(change(
+        granted["revision"].clone(),
+        json!({"kind":"allocate","planned":25000}),
+    ));
+    let saved = host.adjust_resource(&plan).unwrap();
+    assert!(host.adjust_resource(&edit(plan["change"].clone())).is_err());
+    let receipt = change(
+        saved["revision"].clone(),
+        json!({"kind":"receipt","status":"applied"}),
+    );
+    service
+        .report_resource(p, s, serde_json::from_value(receipt).unwrap(), None)
+        .unwrap();
+    drop(host);
+    let (after, _, _) = fixture.host(ManualClock::new());
+    let row = read(fixture.snapshot(&after));
+    assert_eq!(row["planned"], 25000);
+    assert_eq!(row["adjustment"], "applied");
 }

@@ -1,6 +1,3 @@
-/* Frame: a floating sidebar and one toolbar row; popover. On macOS the traffic
-   lights sit over the page (overlay title bar) inside the sidebar. */
-
 .app {
   height: 100%;
   position: relative;
@@ -27,10 +24,9 @@
   background: var(--win);
 }
 
-/* One toolbar row: sidebar toggle, search. Empty space drags the window. */
 .toolbar {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) 34px;
+  grid-template-columns: minmax(34px, 1fr) minmax(0, 420px) minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   min-height: var(--titlebar);
@@ -38,9 +34,6 @@
   min-width: 0;
 }
 
-/* The traffic lights sit over the toolbar while the sidebar is hidden: the
-   toolbar starts clear of them, and the page lines up with the sidebar button
-   instead of sliding under the lights (the page's own inset is 30px). */
 .win[data-overlay="true"].pane-collapsed {
   --lights-inset: 84px;
 }
@@ -51,7 +44,6 @@
   padding-left: calc(var(--lights-inset) - 30px);
 }
 
-/* Capsules: round toolbar controls (native glass shows through on macOS 26). */
 .icon-btn.cap {
   width: 34px;
   height: 30px;
@@ -110,13 +102,12 @@
   color: var(--fg);
 }
 
-/* Search results: a popup under the field, over the page (not a page). */
 .search-wrap {
   justify-self: center;
   position: relative;
   z-index: 40;
-  width: 420px;
-  max-width: 52vw;
+  width: 100%;
+  max-width: 420px;
 }
 .search-wrap .search {
   width: 100%;
@@ -144,13 +135,6 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
   box-shadow: var(--shadow);
-  animation: ag-pop-in 120ms ease-out;
-}
-@keyframes ag-pop-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -4px);
-  }
 }
 .sr-group + .sr-group {
   margin-top: 4px;
@@ -185,6 +169,9 @@
 .sr-ic {
   margin-top: 2px;
   color: var(--fg3);
+}
+.sr-row > .av {
+  margin-top: 1px;
 }
 .sr-ic.sr-amber {
   color: var(--amber);
@@ -238,14 +225,12 @@ kbd {
   position: relative;
   overflow: hidden;
 }
-/* The left pane hides entirely; the toolbar keeps the toggle. */
 .pane-collapsed .wbody > .side {
   display: none;
 }
 .pane-collapsed .wbody {
   grid-template-columns: minmax(0, 1fr);
 }
-/* Drag handle on the pane's right edge. */
 .pane-grip {
   position: absolute;
   top: 0;
@@ -270,15 +255,13 @@ kbd {
   border-radius: 6px;
   background: none;
   color: var(--fg2);
-  cursor: pointer;
+  cursor: default;
 }
 .icon-btn:hover {
   background: color-mix(in srgb, var(--fg3) 20%, transparent);
   color: var(--fg);
 }
 
-/* The sidebar floats inside the window, its corners concentric with it, and
-   its rows adapt to its width (never a sideways scroll). */
 .side {
   container-type: inline-size;
   container-name: side;
@@ -292,13 +275,41 @@ kbd {
   overflow: hidden;
 }
 
-/* Overlay title bar: the traffic lights take the top of the sidebar. */
+.side-drag,
+.side-top-gutter {
+  display: none;
+}
+.win[data-overlay="true"] .side-drag {
+  display: block;
+  flex: none;
+  height: 36px;
+}
 .win[data-overlay="true"] .side-scroll {
-  padding-top: 40px;
+  padding-top: 4px;
+}
+.win[data-overlay="true"] .side-top-gutter {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc(var(--pane) - 1px);
+  height: 9px;
+  z-index: 2;
 }
 
-/* Native glass: the page leaves the sidebar and capsules clear and paints
-   everything around them, so the glass behind the webview shows through. */
+.overlay-drag {
+  display: none;
+}
+:root[data-overlay="true"] .overlay-drag {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 40px;
+  z-index: 1;
+}
+
 :root:has(.win[data-material="glass"]),
 :root:has(.win[data-material="glass"]) body,
 :root:has(.win[data-material="glass"]) #root,
@@ -310,22 +321,16 @@ kbd {
 .win[data-material="glass"] .side {
   background: transparent;
   border-color: transparent;
-  /* Paint the gutter around the panel; .wbody clips the rest. */
   box-shadow: 0 0 0 48px var(--win);
 }
 .win[data-material="glass"] .side-foot {
   border-top-color: color-mix(in srgb, var(--fg) 14%, transparent);
 }
-/* Text on glass: a layer of the sidebar colour keeps text legible whatever
-   the glass shows (an inactive window's glass turns pale and ignores the
-   tint), and the faintest text tiers step up one. */
 .win[data-material="glass"] .side {
   background: color-mix(in srgb, var(--side) 60%, transparent);
   --fg3: color-mix(in srgb, var(--fg) 70%, var(--side));
   --fg2: color-mix(in srgb, var(--fg) 84%, var(--side));
 }
-/* An inactive window's glass turns pale and drops the tint: lean harder on
-   the sidebar colour then. */
 .win[data-material="glass"][data-inactive] .side {
   background: color-mix(in srgb, var(--side) 88%, transparent);
 }
@@ -333,8 +338,6 @@ kbd {
   background: color-mix(in srgb, var(--win) 92%, transparent);
 }
 
-/* Glass windows: the page scrolls under a fading toolbar, and its capsules are
-   CSS glass over that content (native glass cannot sit above the page). */
 .win[data-material="glass"] .maincol {
   position: relative;
   grid-template-rows: auto minmax(0, 1fr);
@@ -345,7 +348,6 @@ kbd {
   z-index: 3;
   padding-bottom: 14px;
 }
-/* Scroll edge: content under the toolbar blurs and fades out. */
 .win[data-material="glass"] .toolbar::before {
   content: "";
   position: absolute;
@@ -414,7 +416,7 @@ kbd {
   background: none;
   padding: 8px 10px;
   border-radius: var(--radius-row);
-  cursor: pointer;
+  cursor: default;
 }
 
 .row:hover {
@@ -485,34 +487,14 @@ kbd {
   overflow: hidden;
 }
 
-/* The state chip of a project that is not simply working. */
 .pvar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
-/* Stopped steps of a project that is still working: the icon and a number. */
-.prow .tr .pstop {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  color: var(--fg3);
-  font-variant-numeric: tabular-nums;
-}
-.prow .tr .pstop .ic {
-  width: 12px;
-  height: 12px;
-}
-
-/* The finish time never shrinks; the track gives way first. */
 .prow .tr .pe {
   flex: none;
-}
-
-.pe-short {
-  display: none;
 }
 
 .prow .track {
@@ -526,8 +508,6 @@ kbd {
   min-width: 28px;
 }
 
-/* Narrow: the finish time matters more than the track; the footer keeps the
-   agents line and shows the received time on hover. */
 @container side (max-width: 300px) {
   .prow .tr .track {
     display: none;
@@ -536,13 +516,9 @@ kbd {
   .prow .pe .ic {
     display: none;
   }
-  .prow .pe-short {
-    display: inline;
-  }
   .foot-item.foot-received {
     display: none;
   }
-  /* Checking and Update stay, icon only. */
   .foot-tag .foot-text {
     display: none;
   }
@@ -551,14 +527,12 @@ kbd {
   }
 }
 
-/* Rail: icons only (avatars, need types, counts); names stay for screen
-   readers and show on hover. */
 @container side (max-width: 150px) {
-  .side-scroll {
+  .side .side-scroll {
+    scrollbar-gutter: stable both-edges;
     padding-left: 6px;
     padding-right: 6px;
   }
-  /* Group headers become one amber count (needs) and a divider. */
   .gh {
     justify-content: center;
     font-size: 0;
@@ -568,8 +542,8 @@ kbd {
     display: none;
   }
   .gh .n.on {
-    display: inline;
-    font-size: 12px;
+    display: inline-flex;
+    font-size: 11px;
     margin: 0;
   }
   .gh ~ .gh {
@@ -577,11 +551,14 @@ kbd {
     padding: 0;
     border-top: 1px solid var(--line);
   }
-  .row {
+  .side .side-scroll .row {
     grid-template-columns: minmax(0, 1fr);
     justify-items: center;
     gap: 0;
     padding: 8px 0;
+  }
+  .side .prow-l1:has(.pneed, .pwork) {
+    margin-top: 4px;
   }
   .row .t {
     position: absolute;
@@ -593,23 +570,37 @@ kbd {
   }
   .side .row .s,
   .side .row .tr,
-  .side .empty-row,
+  .side .row .prow-l2,
+  .side .wmore,
   .side .more {
     display: none;
   }
-  .side-foot {
+  .side .side-foot {
     justify-content: center;
+    gap: 4px;
     padding: 10px 0;
   }
-  .foot-status {
-    flex: none;
+  .side .side-foot:has(.foot-item.c3) {
+    flex-wrap: wrap;
+  }
+  .side .foot-status {
+    display: contents;
+  }
+  .side .foot-agents:not(:has(.radar)) {
+    display: none;
+  }
+  .side .foot-agents {
+    width: 26px;
     justify-content: center;
+  }
+  .side .settings-btn {
+    margin-left: 0;
   }
   .foot-item.foot-received,
   .foot-item .foot-text {
     display: none;
   }
-  .foot-pill {
+  .side .foot-pill {
     padding: 3px 5px;
   }
 }
@@ -624,11 +615,6 @@ kbd {
   -webkit-box-orient: horizontal;
 }
 
-.empty-row {
-  color: var(--fg3);
-  padding: 6px 10px 6px 40px;
-}
-
 .more {
   display: block;
   width: 100%;
@@ -638,7 +624,7 @@ kbd {
   color: var(--fg2);
   padding: 7px 10px 7px 42px;
   border-radius: var(--radius-row);
-  cursor: pointer;
+  cursor: default;
 }
 
 .more:hover {
@@ -656,11 +642,6 @@ kbd {
   min-width: 0;
 }
 
-/* Status items stay on one line: the footer never grows taller. When space
-   runs out the agents label gives way first, all the way to nothing; only a
-   tag wider than the whole row truncates (it never shrinks otherwise, so the
-   Update pill keeps its full version). Weighted shrink factors cannot do
-   "first": they share any shortfall between both labels. */
 .foot-status {
   flex: 1;
   min-width: 0;
@@ -696,9 +677,6 @@ kbd {
   flex: none;
 }
 
-/* The footer's status tag: sync label, "checking" or the Update pill. The
-   slot crossfades its faces and morphs its width (an explicit width set from
-   the incoming face), so the neighbours never jump. */
 .foot-tag {
   position: relative;
   max-width: 100%;
@@ -754,28 +732,27 @@ kbd {
 .foot-face > .ic {
   flex: none;
 }
-/* This computer's writes have waited two minutes for their upload. */
 .foot-face[data-upload="late"] {
   color: var(--amber-ink);
 }
 .foot-pill {
   margin: 0;
-  padding: 2px 9px 2px 7px;
-  border: 0;
+  padding: 1px 8px 1px 6px;
+  border: 1px solid var(--line);
   border-radius: 999px;
-  background: var(--blue);
-  color: var(--win);
+  background: transparent;
+  color: var(--fg2);
   font: inherit;
-  font-weight: 600;
-  cursor: pointer;
+  font-weight: 500;
+  cursor: default;
 }
 .foot-pill:hover {
-  background: color-mix(in srgb, var(--blue) 86%, var(--fg));
+  border-color: var(--fg3);
+  color: var(--fg);
 }
-/* Inset: the slot clips anything drawn outside the pill. */
 .foot-pill:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 2px var(--win);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--fg) 45%, transparent);
 }
 .foot-spin {
   flex: none;
@@ -791,7 +768,6 @@ kbd {
     transform: rotate(360deg);
   }
 }
-/* Motion off (app preference or system): a static ring instead. */
 .foot-tag.foot-still .foot-spin {
   animation: none;
   border-color: var(--fg2);
@@ -809,8 +785,6 @@ kbd {
 
 .main {
   overflow: auto;
-  /* Keep the width when a page grows a scrollbar, so switching between a short
-     and a long page (Settings tabs) never shifts the layout. */
   scrollbar-gutter: stable;
   min-width: 0;
   position: relative;
@@ -866,7 +840,6 @@ kbd {
   letter-spacing: 0.02em;
 }
 
-/* Menu bar popover (380 x 560): a glanceable status, progress, then what needs you. */
 .pop {
   height: 100%;
   display: grid;
@@ -878,26 +851,40 @@ kbd {
   overflow: hidden;
 }
 
-/* Glass popover (macOS 26+): a rounded native-glass panel, with the same
-   legibility layer and text tiers as the glass sidebar. */
 :root:has(.pop[data-material="glass"]),
 :root:has(.pop[data-material="glass"]) body,
 :root:has(.pop[data-material="glass"]) #root,
 :root:has(.pop[data-material="glass"]) .app {
-  background: transparent;
+  background: transparent !important;
+  border: 0;
+  outline: 0;
+}
+:root:has(.pop[data-material="glass"]) .app {
+  box-sizing: border-box;
+  padding: 8px 12px 16px;
 }
 .pop[data-material="glass"] {
+  box-sizing: border-box;
   border-radius: 16px;
-  border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.22);
   background: color-mix(in srgb, var(--win) 80%, transparent);
   --fg3: color-mix(in srgb, var(--fg) 70%, var(--win));
   --fg2: color-mix(in srgb, var(--fg) 84%, var(--win));
+}
+:root[data-theme="light"] .pop[data-material="glass"] {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .pop[data-material="glass"] {
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.12);
+  }
 }
 .pop-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 14px 16px 10px;
+  padding: 10px 16px 6px;
 }
 .pop-mark {
   display: grid;
@@ -907,10 +894,6 @@ kbd {
   border-radius: 9px;
   background: var(--fill);
   flex: none;
-}
-.pop-title {
-  display: grid;
-  min-width: 0;
 }
 .pop-name {
   font-weight: 650;
@@ -925,109 +908,211 @@ kbd {
 }
 .pop-body {
   overflow: auto;
-  /* A soft edge says the list continues under the footer. */
   mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent);
-  padding: 4px 12px 18px;
+  padding: 2px 12px 14px;
   display: grid;
   align-content: start;
-  gap: 16px;
+  gap: 10px;
 }
 .pop-sec {
   display: grid;
-  gap: 6px;
+  gap: 5px;
 }
 .pop-h {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
   margin: 0;
   padding: 0 4px;
-  color: var(--fg3);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: normal;
+  text-transform: none;
 }
-.pop-badge {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
-  background: var(--amber);
-  color: var(--on-accent);
-  font-size: 11px;
-  letter-spacing: 0;
+.pop-h .n {
+  color: var(--fg2);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.pop-h .n.on {
+  color: var(--amber-ink);
+  font-weight: 650;
 }
 .pop-more {
-  margin: 2px 4px 0;
+  margin: 0 4px;
   color: var(--fg3);
   font-size: 12px;
-}
-.pop-clear {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-strip);
-  background: var(--fill);
-  color: var(--fg2);
-}
-.pop-clear .ic {
-  width: 14px;
-  height: 14px;
-  color: var(--green);
 }
 .pop-ask {
   display: grid;
   gap: 6px;
-  padding: 12px 12px 12px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
   border-radius: var(--radius-card);
   background: var(--fill);
-  box-shadow: inset 3px 0 0 var(--amber);
+}
+.pop[data-material="glass"] .pop-ask {
+  background: color-mix(in srgb, var(--fill) 78%, transparent);
+  border-color: color-mix(in srgb, var(--fg) 14%, transparent);
 }
 .pop-meta {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   color: var(--fg2);
   font-size: 12px;
   min-width: 0;
 }
-.pop-meta .ic {
+.pop-meta-lead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.pop-meta .snooze .ic {
   width: 13px;
   height: 13px;
   flex: none;
 }
+.pop-meta-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pop-meta-age {
+  flex: none;
+  white-space: nowrap;
+}
 .pop-q {
+  width: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  padding: 0;
+  color: var(--fg);
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.3;
+  text-align: left;
+  cursor: default;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pop-q:hover {
+  color: color-mix(in srgb, var(--fg) 80%, var(--fg2));
 }
 .pop-rec {
+  width: 100%;
+  text-align: left;
+  cursor: default;
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
-  gap: 6px;
+  grid-template-columns: 15px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-row);
+  background: var(--win);
   font-size: 12.5px;
 }
-.pop-rec .ic {
-  width: 13px;
-  height: 13px;
+.pop-rec:hover {
+  border-color: var(--fg3);
+}
+.pop[data-material="glass"] .pop-rec {
+  background: color-mix(in srgb, var(--win) 86%, transparent);
+  border-color: color-mix(in srgb, var(--fg) 14%, transparent);
+}
+.pop[data-material="glass"] .pop-rec:hover {
+  border-color: color-mix(in srgb, var(--fg) 28%, transparent);
+}
+.pop-rec > .ic {
+  width: 15px;
+  height: 15px;
   margin-top: 2px;
-  color: var(--amber-ink);
+  color: var(--fg2);
+}
+.pop-rec-body {
+  min-width: 0;
+  display: grid;
+}
+.pop-rec-lab {
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.3;
+  color: var(--fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 .pop-rec-why {
-  display: block;
   color: var(--fg2);
   font-size: 12px;
+  line-height: 1.33;
+  margin-top: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pop-rec-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--fg2);
+}
+.pop-rec-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.pop-rec-foot .ic {
+  width: 11.5px;
+  height: 11.5px;
+  flex: none;
+  color: currentColor;
 }
 .pop-acts {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 2px;
+}
+.pop-opts-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  padding: 4px 2px;
+  color: var(--fg2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pop-opts-link .ic {
+  width: 13px;
+  height: 13px;
+}
+.pop-opts-link:hover {
+  color: var(--fg);
 }
 .pop-note {
   margin: 0;
@@ -1037,12 +1122,14 @@ kbd {
 }
 .pop-meta .snooze {
   margin-left: auto;
+  flex: none;
   display: inline-flex;
   gap: 2px;
 }
-/* Open snooze choices take a line of their own under the meta or the row, so
-   neither the meta text nor a choice wraps in the narrow tray. */
 .pop-ask .pop-meta {
+  flex-wrap: nowrap;
+}
+.pop-ask .pop-meta:has(.snooze[role="group"]) {
   flex-wrap: wrap;
 }
 .pop-meta .snooze[role="group"],
@@ -1054,7 +1141,6 @@ kbd {
 .pop-row-wrap .snooze[role="group"] {
   padding: 0 6px 4px;
 }
-/* A tray row and its "Not now" clock sit side by side: no nested buttons. */
 .pop-row-wrap {
   display: flex;
   flex-wrap: wrap;
@@ -1082,7 +1168,7 @@ kbd {
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
 .pop-row:hover {
   background: var(--sel);
@@ -1124,14 +1210,13 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 16px;
+  padding: 8px 16px;
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
-/* The sidebar's Update pill, in the popover footer's left slot. */
 .pop-update {
   flex: 0 1 auto;
-  padding: 4px 11px 4px 8px;
+  padding: 3px 10px 3px 7px;
 }
 .pop-update .foot-text {
   overflow: hidden;
@@ -1146,7 +1231,6 @@ kbd {
   margin-bottom: 4px;
 }
 
-/* Settings entry in the sidebar footer. */
 .settings-btn {
   margin-left: auto;
   display: inline-flex;
@@ -1159,7 +1243,7 @@ kbd {
   border-radius: 7px;
   background: none;
   color: var(--fg2);
-  cursor: pointer;
+  cursor: default;
 }
 .settings-btn:hover,
 .settings-btn[aria-current="page"] {
@@ -1169,4 +1253,15 @@ kbd {
 .settings-btn .ic {
   width: 15px;
   height: 15px;
+}
+
+.side-scroll,
+.chan-stream,
+.all-feed,
+.td-body,
+.at-scroll,
+.at-drawer,
+.dl-main,
+.dl-rail-body {
+  scrollbar-gutter: stable;
 }

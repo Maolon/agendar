@@ -1,11 +1,3 @@
-//! Shared validated read/mutation service used by the CLI (and later the app).
-//!
-//! The service is the only place that turns command input into events. It
-//! reloads the Vault, applies current-state admission rules, appends through the
-//! existing locked writer, and keeps a local operation journal so a request ID is
-//! idempotent. Read commands ingest first unless the caller explicitly asks for
-//! cached output.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +25,13 @@ use crate::model::{
     Refs, ReviewComment, ReviewResult, ReviewVerdict, RuleSet, SessionId, Sha256, State, UtcTime,
     WorkProgress, WorkStatus, WriterId, WriterRole, canonical_json, validate_card_input,
 };
+use crate::reduce::audience::{Route, answer_route};
 use crate::reduce::{
     ReduceContext, Resolution, attention, budget, policy as policy_rules, reduce_resolved,
 };
 use crate::runtime::Config;
 use crate::runtime::paths::display_path;
+use crate::runtime::runtime_store::{self, Scope};
 use crate::runtime::sessions::{
     DeliveryAttempt, LocalSession, OperationEntry, OperationRecord, OperationStatus,
     ReservedFollower, RuntimeState, WaitLease, new_event_id, update_runtime, update_runtime_until,
@@ -49,10 +43,23 @@ use crate::vault::{
     WriterKey, append_event_reserved, append_events_reserved,
 };
 
+mod handoff;
+mod link;
+mod mail;
+mod points;
+mod resources;
 mod snooze;
+mod wake;
+pub use handoff::{
+    HandoffSpec, MailHandoffInboxItem, MailReferencedThread, find_handoff, project_handoffs,
+    referenced_threads,
+};
+pub use link::LinkRequest;
+pub use mail::{
+    MailArtifactFile, MailImageFile, MailInboxItem, MailListItem, MailRead, MailWrite, preview,
+};
 pub use snooze::Snoozed;
 
-/// Freshness metadata attached to every CLI read/mutation envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Freshness {
@@ -61,22 +68,16 @@ pub struct Freshness {
     pub cached: bool,
 }
 
-/// One converged read of the Vault.
 pub struct Fresh {
     pub index: Index,
     pub state: State,
     pub events: Vec<crate::model::Event>,
     pub resolution: Resolution,
     pub generation: u64,
-    /// Cursor for the Vault source bytes folded into this read. Older cached
-    /// indexes may not have one until their next non-cached refresh.
     pub source_digest: Option<Sha256>,
     pub now: UtcTime,
 }
 
-/// A complete read whose exact Vault cursor can be checked without the index
-/// lock. Resolution is time-independent; the cached events are re-reduced at
-/// every caller's `now` so deadlines, ETAs and timeout defaults stay correct.
 #[derive(Clone)]
 struct CommittedRead {
     events: Vec<crate::model::Event>,
@@ -85,17 +86,6 @@ struct CommittedRead {
     source_digest: Sha256,
 }
 
-/// Result of `init`.
-#[derive(Debug, Clone, Serialize)]
-pub struct InitResult {
-    pub vault_id: crate::model::VaultId,
-    pub host: crate::model::HostId,
-    pub created: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<SessionId>,
-}
-
-/// Result of `ask`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskResult {
     pub ask_id: EventId,
@@ -106,57 +96,49 @@ pub struct AskResult {
     pub runnable_nodes: Vec<NodePath>,
     pub should_wait: bool,
     pub policy: PolicyEvaluation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
-/// One unapplied answer for this session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeStepSummary {
+    pub node: NodePath,
+    pub title: String,
+    pub attempt: EventId,
+    pub abandoned_for: String,
+    pub runnable: bool,
+    pub applies: Vec<EventId>,
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingAnswer {
     pub ask: EventId,
     pub answer: EventId,
-    /// Auto/human receipts require an ack; an assumed receipt is applied without
-    /// one.
     pub needs_ack: bool,
-    /// The step the question is on.
     pub node: NodePath,
-    /// The chosen option's label.
     pub label: String,
-    /// The human's own words, when they did not pick an option.
     pub own_answer: Option<String>,
+    pub route: Route,
 }
 
-/// The session facts the Claude hook shim inspects.
 #[derive(Debug, Clone)]
 pub struct LoopStatus {
     pub pending_asks: Vec<EventId>,
-    pub waiting_answers: Vec<WaitingAnswer>,
-    /// Every answer this session has not applied yet and should: the
-    /// `waiting_answers` (its own asks) and the answers to another session's
-    /// question on a step it is doing. An answer leaves this list when the
-    /// session acks it (`ack`, or `progress started --applies`), never because
-    /// a hook or `inbox` showed it.
-    pub owed_answers: Vec<WaitingAnswer>,
+    pub answers: Vec<WaitingAnswer>,
     pub runnable: Vec<NodePath>,
     pub rules: Vec<RuleRecord>,
     pub packets: Vec<InboxPacket>,
-    /// Deliveries this session made that still wait for a verdict; a rewake
-    /// waits for them like for an open question.
     pub pending_reviews: Vec<EventId>,
+    pub mail: Vec<MailInboxItem>,
 }
 
-/// Options for one blocked `wait`.
 #[derive(Debug, Clone)]
 pub struct WaitOptions {
-    /// Bounds only this invocation; `None` waits without a caller deadline.
     pub timeout: Option<Duration>,
-    /// Absolute end of the caller's whole-operation budget. Every lock wait and
-    /// lease update inside the wait stays inside it; `None` means the timeout
-    /// alone bounds the call.
     pub deadline: Option<Instant>,
-    /// Slow reconciliation interval (60 s by default).
     pub reconcile: Duration,
-    /// Wait-lease renewal interval (30 s by default).
     pub lease_renew: Duration,
-    /// Cooperative cancellation set by the signal handler.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -172,8 +154,6 @@ impl Default for WaitOptions {
     }
 }
 
-/// The bounded pending outcome of a wait, also returned when the whole
-/// operation budget ran out before a lock could be taken.
 fn wait_timeout() -> AgendarError {
     AgendarError::new(
         ErrorCode::Timeout,
@@ -184,12 +164,10 @@ fn wait_timeout() -> AgendarError {
     .with_retryable(true)
 }
 
-/// Instrumentation hook for the no-spin wait oracle. Production passes a no-op.
 pub trait WaitObserver {
     fn observed(&mut self, event: WaitEvent);
 }
 
-/// Observable wait events, including every decision query with its reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitEvent {
     Subscribed,
@@ -204,7 +182,6 @@ pub enum WaitEvent {
     Cancelled,
 }
 
-/// No-op observer used by the CLI.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopWaitObserver;
 
@@ -212,25 +189,25 @@ impl WaitObserver for NoopWaitObserver {
     fn observed(&mut self, _event: WaitEvent) {}
 }
 
-/// The shared service.
 pub struct Service {
     vault: Vault,
     local: LocalPaths,
     host: HostIdentity,
-    /// Last complete read, shared by UI, watcher and steward callers of this
-    /// Service. A matching current source cursor makes a new ingest redundant.
     read_cache: Mutex<Option<CommittedRead>>,
-    /// Absolute path of the running `agendar` binary, used verbatim in every
-    /// printed command instruction. Overridable for tests and the app bundle.
+    steward_memo: Mutex<crate::runtime::steward::StewardMemo>,
     cli_path: std::path::PathBuf,
-    /// Bounded Vault source reads; the process-wide tracker unless a test
-    /// installs its own reader.
     reads: Arc<SourceReads>,
 }
 
-/// A stable key for one derived reminder: an overdue step is reminded again
-/// only after a new estimate passes too.
 fn reminder_key(nudge: &crate::reduce::nudges::Nudge) -> String {
+    if let Some(event) = &nudge.event {
+        return format!(
+            "{:?}:{}:{}",
+            nudge.kind,
+            event,
+            nudge.node.as_ref().map_or("", |n| n.as_str())
+        );
+    }
     format!(
         "{:?}:{}:{}:{}",
         nudge.kind,
@@ -243,26 +220,27 @@ fn reminder_key(nudge: &crate::reduce::nudges::Nudge) -> String {
     )
 }
 
-/// What a `wait` blocks on: an answer to an ask, or the human's verdict on a
-/// delivery. Both ride the same loop, watcher and deadlines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitTarget {
     Answer(EventId),
     Verdict(EventId),
 }
 
-/// What one look for the answer found.
 enum Looked {
     Found(Box<InboxPacket>),
     NotYet,
-    /// The index was busy for a moment; look again shortly.
     Busy,
 }
 
-/// How soon `wait` looks again after a busy lock.
 const BUSY_RETRY: Duration = Duration::from_millis(500);
 
-/// The record behind a request id, unless a newer Agendar wrote it.
+fn replayed(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("replayed".into(), Value::Bool(true));
+    }
+    value
+}
+
 fn known_operation(entry: &OperationEntry) -> Result<&OperationRecord> {
     match entry {
         OperationEntry::Known(record) => Ok(record),
@@ -275,8 +253,6 @@ fn known_operation(entry: &OperationEntry) -> Result<&OperationRecord> {
     }
 }
 
-/// What `report` publishes: the document, its summary and, when the agent
-/// says, its kind and domain.
 #[derive(Debug, Clone)]
 pub struct ReportDraft {
     pub title: String,
@@ -284,10 +260,10 @@ pub struct ReportDraft {
     pub report: crate::model::BlobRef,
     pub kind: Option<crate::model::ReportKind>,
     pub domain: Option<crate::model::Domain>,
+    pub assets: Vec<crate::model::ReportAsset>,
 }
 
 impl Service {
-    /// Initialize a Vault and local state, or open the existing pair.
     pub fn init(vault_root: &Path, data_root: &Path) -> Result<(Self, bool)> {
         let local = LocalPaths::new(data_root)?;
         let clock = SystemClock;
@@ -296,6 +272,11 @@ impl Service {
         let created = vault.created();
         local.validate_against_vault_root(vault.root())?;
         local.ensure_layout(vault.root(), vault.id())?;
+        let vault = if let Some(overlay) = local.resolve_overlay_root(&vault)? {
+            vault.with_overlay_root(overlay)?
+        } else {
+            vault
+        };
         let host = HostIdentity::load_or_create(local.data_root(), clock.now())?;
         Ok((
             Self {
@@ -303,6 +284,7 @@ impl Service {
                 local,
                 host,
                 read_cache: Mutex::new(None),
+                steward_memo: Mutex::default(),
                 cli_path: default_cli_path(),
                 reads: SourceReads::shared(),
             },
@@ -310,8 +292,6 @@ impl Service {
         ))
     }
 
-    /// Open an existing Vault plus local state. A missing identity is `E_CONTEXT`
-    /// and tells the caller to run `init`.
     pub fn open(vault_root: &Path, data_root: &Path) -> Result<Self> {
         let local = LocalPaths::new(data_root)?;
         let vault = Vault::open(vault_root)?;
@@ -321,6 +301,13 @@ impl Service {
     fn open_with_local(vault: Vault, local: LocalPaths) -> Result<Self> {
         local.validate_against_vault_root(vault.root())?;
         local.ensure_layout(vault.root(), vault.id())?;
+        let vault = if vault.overlay_root().is_some() {
+            vault
+        } else if let Some(overlay) = local.resolve_overlay_root(&vault)? {
+            vault.with_overlay_root(overlay)?
+        } else {
+            vault
+        };
         let host = HostIdentity::load(local.data_root())?.ok_or_else(|| {
             AgendarError::new(ErrorCode::Context, "Missing local host identity.")
                 .with_detail("missing_identity")
@@ -334,25 +321,21 @@ impl Service {
             local,
             host,
             read_cache: Mutex::new(None),
+            steward_memo: Mutex::default(),
             cli_path: default_cli_path(),
             reads: SourceReads::shared(),
         })
     }
 
-    /// Override the absolute CLI path printed in instructions (the app bundle
-    /// resolves its staged/bundled binary; tests may set an explicit path).
     pub fn set_cli_path(&mut self, path: impl Into<std::path::PathBuf>) {
         self.cli_path = path.into();
     }
 
-    /// Read Vault sources through `reads` (tests install a reader that
-    /// blocks, standing in for a file a sync app has not downloaded).
     #[doc(hidden)]
     pub fn set_source_reads(&mut self, reads: Arc<SourceReads>) {
         self.reads = reads;
     }
 
-    /// The absolute CLI path printed in every instruction.
     pub fn cli_path(&self) -> &Path {
         &self.cli_path
     }
@@ -361,20 +344,42 @@ impl Service {
         &self.vault
     }
 
+    pub fn overlay_root(&self) -> Option<&Path> {
+        self.vault.overlay_root()
+    }
+
     pub fn local(&self) -> &LocalPaths {
         &self.local
+    }
+
+    pub(crate) fn steward_memo(&self) -> &Mutex<crate::runtime::steward::StewardMemo> {
+        &self.steward_memo
     }
 
     pub fn host(&self) -> &crate::model::HostId {
         &self.host.host
     }
 
-    /// Load the local runtime journal.
     pub fn runtime(&self) -> Result<RuntimeState> {
         RuntimeState::load(&self.local, &self.vault)
     }
 
-    /// Asks a local `agendar wait` is blocked on right now (a fresh lease).
+    pub fn session_runtime(&self, session: &SessionId) -> Result<RuntimeState> {
+        RuntimeState::for_session(&self.local, &self.vault, session)
+    }
+
+    pub fn process_runtime(&self, pid: u32, start: u64) -> Result<RuntimeState> {
+        RuntimeState::for_process(&self.local, &self.vault, pid, start)
+    }
+
+    pub fn registration(&self, session: &SessionId) -> Result<Option<LocalSession>> {
+        Ok(
+            runtime_store::read(&self.local, &self.vault, Scope::Registration(session))?
+                .sessions
+                .remove(session),
+        )
+    }
+
     pub fn waiting_asks(&self, now: UtcTime) -> BTreeSet<EventId> {
         self.runtime()
             .map(|runtime| {
@@ -393,17 +398,14 @@ impl Service {
             .unwrap_or_default()
     }
 
-    /// Record the selected Vault/project in local config.
     pub fn select_config(&self, project: Option<&ProjectSlug>) -> Result<()> {
         Config::select(self.local.data_root(), Some(self.vault.root()), project)
     }
 
-    /// Map a canonical repo root to a project for hook context.
     pub fn map_repo(&self, repo: &Path, project: &ProjectSlug) -> Result<()> {
         Config::map_repo(self.local.data_root(), repo, project)
     }
 
-    /// Freshness for one read.
     pub fn freshness(fresh: &Fresh, cached: bool) -> Result<Freshness> {
         let digest = crate::index::meta(fresh.index.connection(), "event_set_digest")?
             .map(|text| Sha256::parse(&text))
@@ -423,8 +425,6 @@ impl Service {
             .clone()
     }
 
-    /// Whether a pre-write caller can use a non-blocking locked attempt: an
-    /// unchanged Vault will be served by the committed read before any wait.
     pub fn has_committed_read(&self) -> bool {
         self.read_cache
             .lock()
@@ -432,17 +432,12 @@ impl Service {
             .is_some()
     }
 
-    /// Serve an unchanged committed read without either index lock. The
-    /// read-only connection supports local extras and typed queries; its own
-    /// cursor must match too, so an exchanged/stale cache is not mixed in.
     fn unchanged_read(&self, observed: &Sha256, now: UtcTime) -> Option<Fresh> {
         let committed = self.committed_read()?;
         if observed != &committed.source_digest {
             return None;
         }
         let index = open_index_read(&self.local, &self.vault).ok()?;
-        // `current_cursor` is `None` while another decoder's commit waits to
-        // be read again by this one.
         let indexed_cursor = crate::index::decode::current_cursor(index.connection())
             .ok()
             .flatten()?;
@@ -465,10 +460,6 @@ impl Service {
         })
     }
 
-    /// Serve a read from the index without its lock when the cursor it stores
-    /// is the Vault's current one: another process (or an earlier run of this
-    /// one) already ingested exactly these sources. Nothing is written and the
-    /// generation stays put. Any mismatch or error falls back to the locked path.
     fn current_index_read(&self, observed: &Sha256, now: UtcTime) -> Option<Fresh> {
         let index = open_index_read(&self.local, &self.vault).ok()?;
         let fresh = self.read_snapshot(index, now, Some(observed)).ok()??;
@@ -476,17 +467,12 @@ impl Service {
         Some(fresh)
     }
 
-    /// Reduce one consistent SQLite snapshot at `now`. With `required`, the
-    /// snapshot is used only when its stored cursor equals it (`None` otherwise).
     fn read_snapshot(
         &self,
         index: Index,
         now: UtcTime,
         required: Option<&Sha256>,
     ) -> Result<Option<Fresh>> {
-        // Events, resolution, generation and the source cursor must come from
-        // one SQLite snapshot. Otherwise another host's ingest between these
-        // reads could pair a new cursor with older events in the memory cache.
         let snapshot = crate::index::query::read_transaction(index.connection(), || {
             let source_digest = crate::index::meta(index.connection(), "source_digest")?
                 .map(|value| Sha256::parse(&value))
@@ -519,7 +505,16 @@ impl Service {
         }))
     }
 
-    /// Keep a complete read as this process's committed read.
+    pub fn sources_at(&self, cursor: &Sha256) -> bool {
+        let Ok(index) = open_index_read(&self.local, &self.vault) else {
+            return false;
+        };
+        let Ok(stored) = stored_sources(&index) else {
+            return false;
+        };
+        prescan(&self.vault, &self.reads, &stored, &[]).is_ok_and(|scan| &scan.cursor() == cursor)
+    }
+
     fn remember(&self, fresh: &Fresh) {
         let Some(source_digest) = fresh.source_digest.clone() else {
             return;
@@ -535,20 +530,10 @@ impl Service {
         });
     }
 
-    /// Converge the index and reduce the event set at `now`.
     pub fn refresh(&self, now: UtcTime, cached: bool) -> Result<Fresh> {
         self.refresh_until(now, cached, None)
     }
 
-    /// Refresh without waiting past `deadline` for the index locks, so a
-    /// budgeted caller (the Stop hook) never extends its own deadline inside a
-    /// refresh.
-    ///
-    /// The index's stored source cursor is the cache every process shares: when
-    /// it equals the Vault's current cursor, the read needs neither the ingest
-    /// lock nor a write. Otherwise the ingest lock is taken and the cursor is
-    /// compared again under it, so after one append only the first waiting
-    /// process ingests and the rest read what it committed.
     pub fn refresh_until(
         &self,
         now: UtcTime,
@@ -561,18 +546,11 @@ impl Service {
                 .read_snapshot(index, now, None)
                 .map(|fresh| fresh.expect("an unconditional snapshot is always read"));
         }
-        // Every source is read here, before any lock and each read bounded:
-        // a source the sync app has not downloaded yet counts with its stored
-        // cursor. The read-only index supplies those cursors and stays open
-        // until the refresh ends, so the connections below never close the
-        // last one (which would checkpoint and drop the WAL each time).
         let stored_index = open_index_read(&self.local, &self.vault).ok();
         let stored = stored_index
             .as_ref()
             .and_then(|index| stored_sources(index).ok())
             .unwrap_or_default();
-        // A scan that fails falls through to the ingest, which reports the
-        // underlying Vault error.
         let scan = prescan(&self.vault, &self.reads, &stored, &[]).ok();
         let observed = scan.as_ref().map(|scan| scan.cursor());
         if let Some(observed) = &observed {
@@ -599,10 +577,6 @@ impl Service {
                 None
             }
         };
-        // The commit already folded exactly the event set it stored, under the
-        // ingest lock and at `now`: serve that instead of reloading it. A
-        // commit without a stored cursor, or none at all (another process
-        // committed this Vault state first), is read back from the index.
         let fresh = match committed {
             Some(committed) if committed.source_digest.is_some() => Fresh {
                 index,
@@ -621,7 +595,6 @@ impl Service {
         Ok(fresh)
     }
 
-    /// The project state or a typed not-found error.
     pub fn project<'a>(&self, fresh: &'a Fresh, project: &ProjectSlug) -> Result<&'a ProjectState> {
         fresh.state.projects.get(project).ok_or_else(|| {
             AgendarError::new(
@@ -633,18 +606,14 @@ impl Service {
         })
     }
 
-    /// A session that may receive a delivery. A lost/sealed Codex registration
-    /// stays addressable by its durable thread id; every other
-    /// session must still be a live local registration.
     fn delivery_session(&self, session: &SessionId, project: &ProjectSlug) -> Result<LocalSession> {
-        let runtime = self.runtime()?;
-        let registration = runtime.sessions.get(session).filter(|record| {
+        let registration = self.registration(session)?.filter(|record| {
             &record.project == project
                 && ((!record.lost && !record.sealed)
                     || (record.harness == Harness::Codex
                         && !record.harness_session_id.trim().is_empty()))
         });
-        registration.cloned().ok_or_else(|| {
+        registration.ok_or_else(|| {
             AgendarError::new(
                 ErrorCode::Context,
                 format!(
@@ -660,14 +629,12 @@ impl Service {
         })
     }
 
-    /// Ensure one session is locally registered for this project.
     pub fn require_session(
         &self,
         session: &SessionId,
         project: &ProjectSlug,
     ) -> Result<LocalSession> {
-        let runtime = self.runtime()?;
-        let registration = runtime.registered(session).ok_or_else(|| {
+        let registration = self.registration(session)?.filter(|s| !s.lost && !s.sealed).ok_or_else(|| {
             AgendarError::new(
                 ErrorCode::Context,
                 format!(
@@ -688,10 +655,9 @@ impl Service {
             )
             .with_detail("session_project_mismatch"));
         }
-        Ok(registration.clone())
+        Ok(registration)
     }
 
-    /// The harness capabilities for sessions on this host.
     pub fn capabilities_for(&self, harness: Harness) -> AdapterCapabilities {
         let running = self
             .runtime()
@@ -738,8 +704,6 @@ impl Service {
         )
     }
 
-    /// Append the events of one command in one write to the writer file:
-    /// `draft`, then the drafts `following` builds from its event ID.
     fn append_batch(
         &self,
         key: &WriterKey,
@@ -778,12 +742,6 @@ impl Service {
         Ok(Sha256::from_bytes(canonical_json(&value).as_bytes()))
     }
 
-    /// Append one event through the operation journal.
-    ///
-    /// With a request ID, an identical retry returns the stored result without
-    /// appending; a different input under the same request ID is
-    /// `E_REQUEST_CONFLICT`. A crashed reservation reuses its reserved event ID,
-    /// so the writer returns the original event instead of a duplicate.
     #[allow(clippy::too_many_arguments)]
     fn run_operation(
         &self,
@@ -809,10 +767,6 @@ impl Service {
         )
     }
 
-    /// [`Service::run_operation`] for a command that writes more than one
-    /// event: `draft`, then the drafts `following` builds from its event ID,
-    /// all in one write to the writer file. `build` receives one result per
-    /// draft, in order.
     #[allow(clippy::too_many_arguments)]
     fn run_operation_batch(
         &self,
@@ -827,8 +781,6 @@ impl Service {
         build: impl FnOnce(&[AppendResult]) -> Result<Value>,
     ) -> Result<Value> {
         let digest = Self::digest_input(command, project, session, request_id, input)?;
-        // Agents pick readable keys; scope them to the session so two agents
-        // choosing the same key never meet in the journal.
         let key = request_id.map(|id| format!("{session}/{id}"));
         if let Some(key) = &key {
             let existing = update_runtime(&self.local, &self.vault, |runtime| {
@@ -843,13 +795,10 @@ impl Service {
                         .with_hint("Use a fresh --request-id for a different command."));
                     }
                     if record.status == OperationStatus::Committed {
-                        return Ok(Some(record.result.clone().unwrap_or(Value::Null)));
+                        return Ok(Some(replayed(record.result.clone().unwrap_or(Value::Null))));
                     }
                     return Ok(Some(Value::Null));
                 }
-                // Every event of the command is reserved before the write,
-                // each follower with its draft as built now: a retry rebuilds
-                // its followers from a later read, and they may differ.
                 let reserved = new_event_id()?;
                 let followers = following(&reserved)
                     .into_iter()
@@ -887,8 +836,6 @@ impl Service {
             {
                 return Ok(stored);
             }
-            // Read the durable reservation (it may belong to another process,
-            // which may already have committed it while we waited).
             let ((status, reserved, stored_draft, stored_following, stored_result), _) =
                 update_runtime(&self.local, &self.vault, |runtime| {
                     let entry = runtime.operations.get(key).ok_or_else(|| {
@@ -912,12 +859,9 @@ impl Service {
                     ))
                 })?;
             if status == OperationStatus::Committed {
-                return Ok(stored_result.unwrap_or(Value::Null));
+                return Ok(replayed(stored_result.unwrap_or(Value::Null)));
             }
             let draft = stored_draft;
-            // The reserved followers, not the rebuilt ones: each is found by
-            // its ID when it is already written. A record without them (one
-            // event, or a reservation of an older version) follows as built.
             let stored: Vec<(VaultDraft, Option<EventId>)> = stored_following
                 .into_iter()
                 .map(|follower| (follower.draft, Some(follower.reserved_event)))
@@ -942,9 +886,7 @@ impl Service {
                     return Ok(value.clone());
                 };
                 if record.status == OperationStatus::Committed {
-                    // Another process committed first; its result is the one a
-                    // retry must observe.
-                    return Ok(record.result.clone().unwrap_or(Value::Null));
+                    return Ok(replayed(record.result.clone().unwrap_or(Value::Null)));
                 }
                 record.status = OperationStatus::Committed;
                 record.result = Some(value.clone());
@@ -962,7 +904,6 @@ impl Service {
         build(&result)
     }
 
-    /// `project declare`.
     pub fn declare_project(
         &self,
         project: &ProjectSlug,
@@ -983,11 +924,41 @@ impl Service {
         let first = !fresh.resolution.ordered.iter().any(|event| {
             &event.project == project && matches!(event.payload, EventPayload::ProjectDeclared(_))
         });
-        if first && (patch.title.is_none() || patch.brief.is_none() || patch.goal.is_none()) {
-            return Err(AgendarError::validation_at(
-                "/title",
-                "first_declaration",
-                "The first project declaration requires title, brief and goal.",
+        if first {
+            let missing: Vec<&str> = [
+                ("title", patch.title.is_none()),
+                ("brief", patch.brief.is_none()),
+                ("goal", patch.goal.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(field, missing)| missing.then_some(field))
+            .collect();
+            if let Some(first_missing) = missing.first() {
+                return Err(AgendarError::validation_at(
+                    format!("/{first_missing}"),
+                    "first_declaration",
+                    format!(
+                        "The first project declaration requires title, brief and goal; missing: {}.",
+                        missing.join(", ")
+                    ),
+                ));
+            }
+        } else if let Some(summary) = fresh
+            .state
+            .projects
+            .get(project)
+            .map(|state| &state.summary)
+            && let Some(title) = patch.title.as_deref()
+            && title.trim() != summary.title.trim()
+        {
+            return Err(AgendarError::new(
+                ErrorCode::Policy,
+                "The project is already declared; an agent does not change its title.",
+            )
+            .with_field("/title")
+            .with_detail("project_already_declared")
+            .with_hint(
+                "Leave title out and patch only what you mean to (icon, glyph, archived). To rename the project, ask the human with an ask card.",
             ));
         }
         let registration = self.require_session(session, project)?;
@@ -1017,7 +988,6 @@ impl Service {
         )
     }
 
-    /// `feature declare`.
     pub fn declare_feature(
         &self,
         project: &ProjectSlug,
@@ -1045,12 +1015,42 @@ impl Service {
         let fresh = self.refresh(now, false)?;
         let state = self.project(&fresh, project)?;
         let first = !state.features.contains_key(&node);
-        if first && (patch.title.is_none() || patch.slice.is_none() || patch.demo_kind.is_none()) {
-            return Err(AgendarError::validation_at(
-                "/title",
-                "first_declaration",
-                "The first feature declaration requires title, slice and demo_kind.",
-            ));
+        let is_watch = patch.kind.is_some_and(|kind| kind.is_watch());
+        if first && is_watch && patch.title.is_none() && patch.watch_for.is_some() {
+            patch.title = patch.watch_for.clone();
+        }
+        if first {
+            let missing: Vec<&str> = if is_watch {
+                [("title", patch.title.is_none())]
+                    .into_iter()
+                    .filter_map(|(field, missing)| missing.then_some(field))
+                    .collect()
+            } else {
+                [
+                    ("title", patch.title.is_none()),
+                    ("slice", patch.slice.is_none()),
+                    ("demo_kind", patch.demo_kind.is_none()),
+                ]
+                .into_iter()
+                .filter_map(|(field, missing)| missing.then_some(field))
+                .collect()
+            };
+            if let Some(first_missing) = missing.first() {
+                let message = if is_watch {
+                    "The first watch declaration requires title.".to_owned()
+                } else {
+                    format!(
+                        "The first feature declaration requires title, slice and demo_kind; missing: {}.",
+                        missing.join(", ")
+                    )
+                };
+                return Err(AgendarError::validation_at(
+                    format!("/{first_missing}"),
+                    "first_declaration",
+                    message,
+                )
+                .with_hint("See `agendar schema feature` for an example."));
+            }
         }
         if let Some(depends_on) = &patch.depends_on {
             self.reject_local_cycle(state, &node, depends_on)?;
@@ -1085,8 +1085,6 @@ impl Service {
         )
     }
 
-    /// Reject a local dependency submission that would close a cycle before any
-    /// event is appended.
     fn reject_local_cycle(
         &self,
         state: &ProjectState,
@@ -1114,7 +1112,6 @@ impl Service {
         }
         for upstream in depends_on {
             if !state.features.contains_key(upstream) {
-                // A missing upstream is blocked, not a fabricated cycle.
                 continue;
             }
             if reachable(&adjacency, node, upstream).unwrap_or(false) {
@@ -1128,11 +1125,6 @@ impl Service {
         Ok(())
     }
 
-    /// Resolve one attention/rescue row with a human-owned plan patch.
-    ///
-    /// Handoff records intent; it never starts, resumes or stops a process. The
-    /// next session may start the feature only because the handoff event is a
-    /// causal cause of its start.
     pub fn resolve_rescue(
         &self,
         project: &ProjectSlug,
@@ -1200,9 +1192,6 @@ impl Service {
         }))
     }
 
-    /// Validate that a delivery addresses the current attempt and covers exactly
-    /// the receipt's done_when criteria. A delivery without a receipt lists no
-    /// criteria. This runs before any file upload.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_delivery_target(
         &self,
@@ -1217,6 +1206,7 @@ impl Service {
         let now = SystemClock.now();
         let fresh = self.refresh(now, false)?;
         let state = self.project(&fresh, project)?;
+        points::require_open(state, node)?;
         check_replies(state, supersedes, replies)?;
         let receipt = match receipt_id {
             Some(receipt_id) => {
@@ -1296,8 +1286,6 @@ impl Service {
         Ok(())
     }
 
-    /// `deliver`: validate one agent delivery against the current receipt (when
-    /// it answers one) and append it after every referenced blob is published.
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
@@ -1407,9 +1395,141 @@ impl Service {
         )
     }
 
-    /// Append one Seen observation through the shared steward writer. The
-    /// caller supplies the delivery's current observation frontier as causes so
-    /// an explicit rerun can supersede older results without hiding history.
+    pub fn track_window(
+        &self,
+        project: &ProjectSlug,
+        node: &NodePath,
+        title: &str,
+    ) -> Result<EventId> {
+        let title = title.trim();
+        if char_len(title) == 0 || char_len(title) > 80 {
+            return Err(AgendarError::validation_at(
+                "/title",
+                "title_length",
+                "A step title must be 1..=80 characters.",
+            ));
+        }
+        let fresh = self.refresh(SystemClock.now(), false)?;
+        if fresh
+            .state
+            .projects
+            .get(project)
+            .is_some_and(|state| state.features.contains_key(node))
+        {
+            return Err(AgendarError::validation_at(
+                "/node",
+                "feature_exists",
+                format!("Step {} already exists.", node.as_str()),
+            )
+            .with_hint("Pick another name for the new step."));
+        }
+        let draft = VaultDraft {
+            refs: Refs {
+                node: Some(node.clone()),
+                ..Refs::default()
+            },
+            payload: EventPayload::PlanFeature(PlanFeature {
+                title: Some(title.to_owned()),
+                slice: Some(title.to_owned()),
+                demo_kind: Some(crate::model::DemoKind::Diff),
+                ..PlanFeature::default()
+            }),
+        };
+        Ok(self
+            .append(&self.operator_key(project), draft, None)?
+            .event
+            .id)
+    }
+
+    pub fn record_observed(
+        &self,
+        project: &ProjectSlug,
+        sighting: &crate::runtime::presence::Sighting<'_>,
+    ) -> Result<()> {
+        crate::runtime::presence::record_with(
+            self.local.data_root(),
+            sighting,
+            Some(|body| {
+                self.append_session_observed(project, body, sighting.pid)
+                    .map(|_| ())
+            }),
+        )
+    }
+
+    pub fn append_session_observed(
+        &self,
+        project: &ProjectSlug,
+        mut body: crate::model::SessionObserved,
+        harness_pid: Option<u32>,
+    ) -> Result<EventId> {
+        if body.session.is_none()
+            && let Some(pid) = harness_pid
+        {
+            body.session = self.runtime().ok().and_then(|runtime| {
+                runtime
+                    .sessions
+                    .iter()
+                    .filter(|(_, session)| {
+                        session.pid == pid
+                            && &session.project == project
+                            && !session.lost
+                            && !session.sealed
+                    })
+                    .max_by(|left, right| {
+                        (left.1.registered_at.canonical(), left.0.as_str())
+                            .cmp(&(right.1.registered_at.canonical(), right.0.as_str()))
+                    })
+                    .map(|(id, _)| id.clone())
+            });
+        }
+        let draft = VaultDraft {
+            refs: Refs::default(),
+            payload: EventPayload::SessionObserved(body),
+        };
+        Ok(self
+            .append(&self.steward_key(project), draft, None)?
+            .event
+            .id)
+    }
+
+    pub fn append_usage_reported(
+        &self,
+        project: &ProjectSlug,
+        body: crate::model::UsageReported,
+    ) -> Result<EventId> {
+        let draft = VaultDraft {
+            refs: Refs::default(),
+            payload: EventPayload::UsageReported(body),
+        };
+        Ok(self
+            .append(&self.steward_key(project), draft, None)?
+            .event
+            .id)
+    }
+
+    pub fn append_usage_by_session(
+        &self,
+        project: &ProjectSlug,
+        body: crate::model::UsageBySession,
+    ) -> Result<EventId> {
+        let draft = VaultDraft {
+            refs: Refs::default(),
+            payload: EventPayload::UsageBySession(body),
+        };
+        Ok(self
+            .append(&self.steward_key(project), draft, None)?
+            .event
+            .id)
+    }
+
+    pub fn end_mcp_session(&self, key: &str, session: &SessionId) -> Result<bool> {
+        if crate::runtime::presence::session_served_elsewhere(self.local.data_root(), key, session)
+        {
+            return Ok(false);
+        }
+        crate::runtime::steward::end_exited_session(self, session)
+    }
+
     pub fn append_observation(
         &self,
         project: &ProjectSlug,
@@ -1431,8 +1551,6 @@ impl Service {
         Ok(appended.event.id)
     }
 
-    /// Append one human review, optionally followed by the independent house
-    /// rule the human chose to save. Both events use the operator writer.
     #[allow(clippy::too_many_arguments)]
     pub fn review_delivery(
         &self,
@@ -1451,8 +1569,6 @@ impl Service {
         Ok((review.id, rule.map(|rule| rule.id)))
     }
 
-    /// [`Service::review_delivery`], returning the appended events themselves
-    /// so a caller can fold them without re-reading the Vault.
     #[allow(clippy::too_many_arguments)]
     pub fn review_delivery_events(
         &self,
@@ -1479,7 +1595,6 @@ impl Service {
                 comments,
             }),
         };
-        // The saved rule cites the review and is written with it.
         let mut appended = self
             .append_batch(&self.operator_key(project), draft, None, &|review| {
                 save_rule
@@ -1495,7 +1610,6 @@ impl Service {
         Ok((review, appended.next().map(|appended| appended.event)))
     }
 
-    /// Append a human house rule. The reducer keeps the winning rule per id.
     pub fn set_rule(
         &self,
         project: &ProjectSlug,
@@ -1525,11 +1639,6 @@ impl Service {
         }
     }
 
-    /// `set_policy`: operator-only policy write with a revision guard.
-    ///
-    /// The frozen preset table, the irreversible lock and the budget bounds are
-    /// re-validated here, so a frontend cannot lock the human out of a required
-    /// ask.
     pub fn set_policy(
         &self,
         project: &ProjectSlug,
@@ -1554,7 +1663,6 @@ impl Service {
         Ok(appended.event.id)
     }
 
-    /// `update_project`: human agenda fields with per-field revision guards.
     pub fn update_project(
         &self,
         project: &ProjectSlug,
@@ -1582,7 +1690,6 @@ impl Service {
         Ok(appended.event.id)
     }
 
-    /// `update_feature`: human agenda fields with per-field and graph guards.
     pub fn update_feature(
         &self,
         project: &ProjectSlug,
@@ -1646,28 +1753,152 @@ impl Service {
         Ok(appended.event.id)
     }
 
-    /// The owner drops steps: one `plan.dropped` line per step, written by
-    /// the operator. Every node is checked before anything is written: an
-    /// unknown step, a step listed twice or a step already closed (done,
-    /// verified or dropped) refuses the whole call. A step in progress, in
-    /// review or with an open question may be dropped: the owner's word
-    /// outranks the agent's, and the question folds "on a closed step".
     pub fn drop_steps(
         &self,
         project: &ProjectSlug,
         nodes: &[NodePath],
         note: Option<&str>,
     ) -> Result<Vec<EventId>> {
+        let note = owner_note(note)?;
+        self.owner_steps(
+            project,
+            nodes,
+            "drop",
+            &|feature, at| match feature.progress {
+                Progress::Planned | Progress::Doing => Ok(()),
+                Progress::Dropped => Err(AgendarError::validation_at(
+                    at,
+                    "already_dropped",
+                    format!("{} is already dropped.", feature.node),
+                )),
+                Progress::Done | Progress::Verified => Err(already_finished(feature, at)),
+            },
+            &|| {
+                EventPayload::PlanDropped(crate::model::PlanDropped {
+                    note: note.map(str::to_owned),
+                })
+            },
+        )
+    }
+
+    pub fn close_steps(
+        &self,
+        project: &ProjectSlug,
+        nodes: &[NodePath],
+        reason: crate::model::CloseReason,
+        superseded_by: Option<&NodePath>,
+        note: Option<&str>,
+    ) -> Result<Vec<EventId>> {
+        use crate::model::CloseReason;
+        let note = owner_note(note)?;
+        if let Some(by) = superseded_by {
+            if reason != CloseReason::Superseded {
+                return Err(AgendarError::validation_at(
+                    "/superseded_by",
+                    "superseded_by_needs_superseded",
+                    "superseded_by applies only to reason superseded.",
+                ));
+            }
+            if let Some(index) = nodes.iter().position(|node| node == by) {
+                return Err(AgendarError::validation_at(
+                    format!("/nodes/{index}"),
+                    "supersedes_itself",
+                    format!("{by} cannot be superseded by itself."),
+                ));
+            }
+            let fresh = self.refresh(SystemClock.now(), false)?;
+            if !self.project(&fresh, project)?.features.contains_key(by) {
+                return Err(AgendarError::new(
+                    ErrorCode::NotFound,
+                    format!("Feature {} was not found.", by.as_str()),
+                )
+                .with_field("/superseded_by")
+                .with_detail("feature_not_found"));
+            }
+        }
+        self.owner_steps(
+            project,
+            nodes,
+            "close",
+            &|feature, at| match (feature.progress, reason) {
+                (Progress::Planned | Progress::Doing, _) => Ok(()),
+                (Progress::Dropped, CloseReason::Completed) => Ok(()),
+                (Progress::Dropped, CloseReason::Superseded) => Err(AgendarError::validation_at(
+                    at,
+                    "already_dropped",
+                    format!("{} is already dropped.", feature.node),
+                )),
+                (Progress::Done | Progress::Verified, _) => Err(already_finished(feature, at)),
+            },
+            &|| {
+                EventPayload::PlanClosed(crate::model::PlanClosed {
+                    reason,
+                    superseded_by: superseded_by.cloned(),
+                    note: note.map(str::to_owned),
+                })
+            },
+        )
+    }
+
+    pub fn reopen_steps(
+        &self,
+        project: &ProjectSlug,
+        nodes: &[NodePath],
+        note: Option<&str>,
+    ) -> Result<Vec<EventId>> {
+        let note = owner_note(note)?;
+        self.owner_steps(
+            project,
+            nodes,
+            "reopen",
+            &|feature, at| {
+                let abandoned = feature.progress == Progress::Doing
+                    && feature
+                        .claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.state != crate::model::state::Lease::Held);
+                if feature.progress == Progress::Dropped
+                    || feature.owner_close.is_some()
+                    || abandoned
+                {
+                    return Ok(());
+                }
+                Err(match feature.progress {
+                    Progress::Done | Progress::Verified => already_finished(feature, at),
+                    Progress::Doing => AgendarError::validation_at(
+                        at,
+                        "still_held",
+                        format!("{} is still held by its agent.", feature.node),
+                    ),
+                    _ => AgendarError::validation_at(
+                        at,
+                        "not_closed",
+                        format!("{} is already planned.", feature.node),
+                    ),
+                })
+            },
+            &|| {
+                EventPayload::PlanReopened(crate::model::PlanReopened {
+                    note: note.map(str::to_owned),
+                })
+            },
+        )
+    }
+
+    fn owner_steps(
+        &self,
+        project: &ProjectSlug,
+        nodes: &[NodePath],
+        verb: &str,
+        check: &dyn Fn(&crate::model::FeatureState, String) -> Result<()>,
+        payload: &dyn Fn() -> EventPayload,
+    ) -> Result<Vec<EventId>> {
         if nodes.is_empty() {
             return Err(AgendarError::validation_at(
                 "/nodes",
                 "nodes_required",
-                "Name at least one step to drop.",
+                format!("Name at least one step to {verb}."),
             ));
-        }
-        let note = note.map(str::trim).filter(|note| !note.is_empty());
-        if let Some(note) = note {
-            crate::model::validate::validate_note(note)?;
         }
         let fresh = self.refresh(SystemClock.now(), false)?;
         let state = self.project(&fresh, project)?;
@@ -1688,23 +1919,7 @@ impl Service {
                 )
                 .with_detail("feature_not_found")
             })?;
-            match feature.progress {
-                Progress::Planned | Progress::Doing => {}
-                Progress::Dropped => {
-                    return Err(AgendarError::validation_at(
-                        at,
-                        "already_dropped",
-                        format!("{node} is already dropped."),
-                    ));
-                }
-                Progress::Done | Progress::Verified => {
-                    return Err(AgendarError::validation_at(
-                        at,
-                        "already_finished",
-                        format!("{node} is already finished."),
-                    ));
-                }
-            }
+            check(feature, at)?;
         }
         let key = self.operator_key(project);
         let draft = |node: &NodePath| VaultDraft {
@@ -1712,11 +1927,8 @@ impl Service {
                 node: Some(node.clone()),
                 ..Refs::default()
             },
-            payload: EventPayload::PlanDropped(crate::model::PlanDropped {
-                note: note.map(str::to_owned),
-            }),
+            payload: payload(),
         };
-        // One event per step, all in one write.
         let appended = self.append_batch(&key, draft(&nodes[0]), None, &|_| {
             nodes[1..].iter().map(|node| (draft(node), None)).collect()
         })?;
@@ -1726,39 +1938,38 @@ impl Service {
             .collect())
     }
 
-    /// `progress started`.
     pub fn progress_started(
         &self,
         project: &ProjectSlug,
         session: &SessionId,
         node: &NodePath,
-        eta: crate::model::EtaRange,
+        eta: impl Into<Option<crate::model::EtaRange>>,
         note: Option<String>,
         request_id: Option<&str>,
     ) -> Result<Value> {
-        self.progress_started_applying(project, session, node, eta, note, &[], request_id)
+        self.progress_started_applying(project, session, node, eta.into(), note, &[], request_id)
     }
 
-    /// `progress started --applies <answer-id>...`: start work that applies
-    /// answered questions on this step or upstream. The start cites them, which
-    /// is what applying a receipt means, so an answered
-    /// step no longer has to be acked before the work that applies it begins.
     #[allow(clippy::too_many_arguments)]
     pub fn progress_started_applying(
         &self,
         project: &ProjectSlug,
         session: &SessionId,
         node: &NodePath,
-        eta: crate::model::EtaRange,
+        eta: impl Into<Option<crate::model::EtaRange>>,
         note: Option<String>,
         applies: &[EventId],
         request_id: Option<&str>,
     ) -> Result<Value> {
         let registration = self.require_session(session, project)?;
-        eta.validate("/eta")?;
+        let eta = eta.into();
+        if let Some(eta) = &eta {
+            eta.validate("/eta")?;
+        }
         let now = SystemClock.now();
         let fresh = self.refresh(now, false)?;
         let state = self.project(&fresh, project)?;
+        points::require_open(state, node)?;
         let feature = state.features.get(node).ok_or_else(|| {
             AgendarError::new(
                 ErrorCode::NotFound,
@@ -1774,6 +1985,17 @@ impl Service {
                 "The feature is missing its title, slice or demo kind.",
             ));
         }
+        if !feature.kind.is_watch() && eta.is_none() {
+            return Err(AgendarError::validation_at(
+                "/eta",
+                "started_requires_eta",
+                "work.progress started requires eta.",
+            )
+            .with_hint(
+                "Pass --eta <min..max> for bounded tasks, or declare the step with --watch for standing watch tasks.",
+            ));
+        }
+        let stored_eta = if feature.kind.is_watch() { None } else { eta };
         let terminal = matches!(
             feature.progress,
             Progress::Done | Progress::Verified | Progress::Dropped
@@ -1798,8 +2020,6 @@ impl Service {
         let repair = repair_restart(session, feature);
         let admitted = repair
             || if terminal {
-                // A restart of this session's own finished work is allowed
-                //; it is still gated by pause, waits and handoff.
                 feature.session.as_ref() == Some(session)
                     && !feature.paused
                     && !feature.handoff_pending
@@ -1830,21 +2050,17 @@ impl Service {
             return Err(error);
         }
         if !admitted {
-            return Err(AgendarError::new(
-                ErrorCode::Policy,
-                "This feature is not runnable for this session.",
-            )
-            .with_detail("not_runnable")
-            .with_hint("Resolve the open gate or wait for the current owner to finish."));
+            return Err(not_runnable(state, session, feature));
         }
         let previous_attempt = feature.attempt.clone();
         let mut causes: Vec<EventId> = previous_attempt.into_iter().collect();
-        // A start cites every drop of the step by the owner that this host
-        // has seen: only a start that follows them all is open
-        // (`FeatureFold::closed_by`).
         for event in &fresh.resolution.ordered {
-            if matches!(event.payload, EventPayload::PlanDropped(_))
-                && &event.project == project
+            if matches!(
+                event.payload,
+                EventPayload::PlanDropped(_)
+                    | EventPayload::PlanClosed(_)
+                    | EventPayload::PlanReopened(_)
+            ) && &event.project == project
                 && event.refs.node.as_ref() == Some(node)
                 && !causes.contains(&event.id)
             {
@@ -1856,9 +2072,6 @@ impl Service {
         {
             causes.push(handoff.clone());
         }
-        // Taking over a free step: also cite the last thing its session wrote
-        // here, so only a word this host had not seen yet (another agent on
-        // it, a file that arrived late) makes the takeover contested.
         if attention::free_for(session, feature)
             && let Some(owner) = &feature.session
         {
@@ -1868,14 +2081,8 @@ impl Service {
                 }
             }
         }
-        // The service fills the causal basis the reducer derives assumptions
-        // from: unresolved assumptions of this feature and its transitive
-        // upstreams, plus the overriding answers a tainted feature must cite to
-        // be repaired.
         let mut basis = start_basis(state, node);
         basis.extend(applies.iter().cloned());
-        // Continuing another agent's step by the owner's answer: the start
-        // cites that answer, which is what makes it the owner's choice.
         if let Some(grant) = attention::granted_to(session, feature) {
             basis.push(grant.answer.clone());
         }
@@ -1894,12 +2101,12 @@ impl Service {
                     harness: registration.harness,
                 },
                 status: WorkStatus::Started,
-                eta: Some(eta),
+                eta: stored_eta,
                 evidence: Vec::new(),
                 note: note.clone(),
             }),
         };
-        let input = json!({"node": node, "eta": eta, "note": note, "basis": basis});
+        let input = json!({"node": node, "eta": stored_eta, "note": note, "basis": basis});
         self.run_operation(
             "progress started",
             project,
@@ -1918,14 +2125,13 @@ impl Service {
         )
     }
 
-    /// `progress done|dropped|verified`.
     #[allow(clippy::too_many_arguments)]
     pub fn progress_finished(
         &self,
         project: &ProjectSlug,
         session: &SessionId,
         node: &NodePath,
-        attempt: &EventId,
+        attempt: Option<&EventId>,
         status: WorkStatus,
         evidence: Vec<CriterionResult>,
         note: Option<String>,
@@ -1942,6 +2148,7 @@ impl Service {
         let now = SystemClock.now();
         let fresh = self.refresh(now, false)?;
         let state = self.project(&fresh, project)?;
+        points::require_open(state, node)?;
         let feature = state.features.get(node).ok_or_else(|| {
             AgendarError::new(
                 ErrorCode::NotFound,
@@ -1949,19 +2156,68 @@ impl Service {
             )
             .with_detail("feature_not_found")
         })?;
-        if feature.attempt.as_ref() != Some(attempt) {
-            return Err(not_current(feature, attempt));
+        let owns_attempt = feature.session.as_ref() == Some(session);
+        let free_reconcile = !owns_attempt && attention::free_for(session, feature);
+        let current_attempt = match (attempt, &feature.attempt) {
+            (Some(given), Some(current)) if given == current => given.clone(),
+            (Some(given), _) => return Err(not_current(feature, given)),
+            (None, Some(current)) if free_reconcile => current.clone(),
+            (None, Some(current)) => {
+                return Err(AgendarError::validation_at(
+                    "/attempt",
+                    "attempt_required",
+                    "Pass --attempt to finish your active attempt.",
+                )
+                .with_hint(format!("Pass --attempt {current}.")));
+            }
+            (None, None) => {
+                return Err(AgendarError::validation_at(
+                    "/attempt",
+                    "attempt_required",
+                    "This step has no active attempt.",
+                ));
+            }
+        };
+        let mut causes = Vec::new();
+        if !owns_attempt {
+            if !free_reconcile {
+                return Err(AgendarError::validation_at(
+                    "/node",
+                    "attempt_owner",
+                    "Only the session that owns the current attempt may report its progress.",
+                )
+                .with_hint(format!(
+                    "If another agent still holds this step, ask via `agendar ask --node {node} --takeover \"<what you read>\"`."
+                )));
+            }
+            if state.decisions.values().any(|decision| {
+                &decision.node == node
+                    && decision.lifecycle == DecisionLifecycle::Open
+                    && decision.mode == Mode::Ask
+            }) {
+                return Err(AgendarError::new(
+                    ErrorCode::Policy,
+                    "This abandoned step has an open question for the human.",
+                )
+                .with_detail("open_decision")
+                .with_hint("Wait for the human's answer before reconciling this step."));
+            }
+            if note.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(AgendarError::validation_at(
+                    "/note",
+                    "reconcile_requires_note",
+                    "Reconciling an abandoned (free) step requires --note citing commit/verification evidence or the superseding step.",
+                ));
+            }
+            if let Some(owner) = &feature.session {
+                for head in stream_heads(&fresh.resolution.ordered, project, owner) {
+                    if !causes.contains(&head) {
+                        causes.push(head);
+                    }
+                }
+            }
         }
-        if feature.session.as_ref() != Some(session) {
-            return Err(AgendarError::validation_at(
-                "/node",
-                "attempt_owner",
-                "Only the session that owns the current attempt may report its progress.",
-            ));
-        }
-        // The owner's accept outranks the agent's later drop; they reopen it
-        // by sending it back.
-        let accepted = crate::reduce::settle::accepted_by_owner(state, attempt);
+        let accepted = crate::reduce::settle::accepted_by_owner(state, &current_attempt);
         if status == WorkStatus::Dropped && accepted {
             return Err(AgendarError::validation_at(
                 "/status",
@@ -1985,7 +2241,8 @@ impl Service {
         let draft = VaultDraft {
             refs: Refs {
                 node: Some(node.clone()),
-                attempt: Some(attempt.clone()),
+                attempt: Some(current_attempt.clone()),
+                causes,
                 ..Refs::default()
             },
             payload: EventPayload::WorkProgress(WorkProgress {
@@ -2001,10 +2258,11 @@ impl Service {
         };
         let input = json!({
             "node": node,
-            "attempt": attempt,
+            "attempt": current_attempt,
             "status": status,
             "evidence": evidence,
             "note": note,
+            "reconciled": free_reconcile,
         });
         let awaiting_review = state.policy.value.require_human_review;
         self.run_operation(
@@ -2040,6 +2298,10 @@ impl Service {
                     "event_id": appended.event.id,
                     "progress": projected,
                 });
+                if free_reconcile {
+                    data["reconciled"] = json!(true);
+                    data["attempt"] = json!(current_attempt);
+                }
                 if status == WorkStatus::Verified {
                     data["awaiting_review"] = json!(awaiting_review && projected == "done");
                 }
@@ -2051,11 +2313,6 @@ impl Service {
         )
     }
 
-    /// `progress dropped` without an attempt: a planned step nobody started
-    /// leaves the plan. Any session registered in the project may drop it; a
-    /// started step is dropped through its attempt instead, and a step with an
-    /// open question needs that question withdrawn first. A later start brings
-    /// the step back.
     pub fn drop_unstarted(
         &self,
         project: &ProjectSlug,
@@ -2076,6 +2333,18 @@ impl Service {
             .with_detail("feature_not_found")
         })?;
         if let Some(attempt) = &feature.attempt {
+            if attention::free_for(session, feature) {
+                return self.progress_finished(
+                    project,
+                    session,
+                    node,
+                    Some(attempt),
+                    WorkStatus::Dropped,
+                    Vec::new(),
+                    note,
+                    request_id,
+                );
+            }
             return Err(AgendarError::validation_at(
                 "/attempt",
                 "attempt_required",
@@ -2135,7 +2404,6 @@ impl Service {
         )
     }
 
-    /// `pulse` with the non-boundary rate limit.
     #[allow(clippy::too_many_arguments)]
     pub fn pulse(
         &self,
@@ -2148,6 +2416,39 @@ impl Service {
         eta: Option<crate::model::EtaRange>,
         request_id: Option<&str>,
     ) -> Result<Value> {
+        self.pulse_with_evidence(
+            project,
+            session,
+            node,
+            attempt,
+            message,
+            boundary,
+            eta,
+            Vec::new(),
+            request_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pulse_with_evidence(
+        &self,
+        project: &ProjectSlug,
+        session: &SessionId,
+        node: &NodePath,
+        attempt: &EventId,
+        message: String,
+        boundary: bool,
+        eta: Option<crate::model::EtaRange>,
+        evidence: Vec<crate::model::PulseEvidence>,
+        request_id: Option<&str>,
+    ) -> Result<Value> {
+        crate::model::validate::validate_pulse_evidence(&evidence)?;
+        crate::model::validate::check_evidence_input(&evidence)?;
+        for item in &evidence {
+            if let crate::model::PulseEvidence::Image { blob, .. } = item {
+                crate::vault::blobs::read_blob(&self.vault, project, blob)?;
+            }
+        }
         let registration = self.require_session(session, project)?;
         let now = SystemClock.now();
         let fresh = self.refresh(now, false)?;
@@ -2210,15 +2511,19 @@ impl Service {
                 message: message.clone(),
                 boundary,
                 eta,
+                evidence: evidence.clone(),
             }),
         };
-        let input = json!({
+        let mut input = json!({
             "node": node,
             "attempt": attempt,
             "message": message,
             "boundary": boundary,
             "eta": eta,
         });
+        if !evidence.is_empty() {
+            input["evidence"] = json!(evidence);
+        }
         self.run_operation(
             "pulse",
             project,
@@ -2236,8 +2541,6 @@ impl Service {
         )
     }
 
-    /// `ask`: validate everything, evaluate policy, then append one ask event.
-    /// Nothing is written when any check fails.
     pub fn ask(
         &self,
         project: &ProjectSlug,
@@ -2301,10 +2604,6 @@ impl Service {
             &state.policy.value,
             policy_event.clone(),
         );
-        // Report the real derived usage, never the empty shell an agent could
-        // have supplied; the claimed snapshot is advisory evidence only.
-        // The step the demo clock runs for stays in the projection: the
-        // recorded evaluation keeps the fields every reader knows.
         let evaluation = PolicyEvaluation {
             budget: crate::model::event::BudgetUsage {
                 demo_gap_node: None,
@@ -2325,8 +2624,6 @@ impl Service {
             .with_hint("Change on_timeout to {\"kind\":\"hold\"} or edit the card risk facts."));
         }
         if evaluation.effective != Mode::Ask {
-            // A speculative admission is budget-checked before any assumed or
-            // auto choice is written.
             let activity = budget::Activity {
                 speculative_features: state.summary.budget.speculative_features,
                 pending_slices: state.summary.budget.pending_slices,
@@ -2343,9 +2640,6 @@ impl Service {
                 &budget::speculative_nodes(&state.features, &state.decisions, &state.receipts),
             )?;
         }
-        // The author's own unfinished attempt on this node, if any: a choice
-        // binds to it and a choice without one must omit the reference
-        //.
         let choice_attempt = state.features.get(node).and_then(|feature| {
             (feature.session.as_ref() == Some(session) && feature.progress == Progress::Doing)
                 .then(|| feature.attempt.clone())
@@ -2355,9 +2649,6 @@ impl Service {
         if let Some(policy_event) = &policy_event {
             causes.push(policy_event.clone());
         }
-        // A question about another agent's step in progress cites what the
-        // asker has read of it: the attempt and the last thing its session
-        // wrote. A takeover answer covers exactly that attempt.
         let takeover = card
             .options
             .iter()
@@ -2367,8 +2658,6 @@ impl Service {
                 .session
                 .as_ref()
                 .is_some_and(|owner| owner != session);
-        // The owner already holds the step: there is nothing an answer could
-        // let this agent pass.
         if takeover && others {
             let held = if feature.phase == Some(crate::model::state::Phase::InReview) {
                 Some((
@@ -2437,8 +2726,6 @@ impl Service {
             "mode": requested,
             "card": card,
         });
-        // An assumed or auto choice follows its ask causally and is written
-        // with it, in the same write, before the command reports success.
         let choice = |ask: &EventId| {
             if evaluation.effective == Mode::Ask {
                 return Vec::new();
@@ -2482,21 +2769,35 @@ impl Service {
                 let after = self.refresh(now, false)?;
                 let after_state = self.project(&after, project)?;
                 let runnable = attention::runnable_nodes(session, after_state);
+                let own: BTreeSet<&EventId> = after
+                    .resolution
+                    .ordered
+                    .iter()
+                    .filter(|event| &event.project == project)
+                    .filter(|event| {
+                        matches!(&event.payload, EventPayload::DecisionAsk(body)
+                            if &body.agent.session == session)
+                    })
+                    .map(|event| &event.id)
+                    .collect();
                 let mut waiting_on: Vec<EventId> = after_state
                     .decisions
                     .values()
                     .filter(|decision| decision.lifecycle == DecisionLifecycle::Open)
+                    .filter(|decision| own.contains(&decision.id))
                     .map(|decision| decision.id.clone())
                     .collect();
                 waiting_on.sort();
+                let should_wait = evaluation.effective == Mode::Ask && runnable.is_empty();
                 let result = AskResult {
                     ask_id: appended.event.id.clone(),
                     receipt_id,
                     effective_mode: evaluation.effective,
                     waiting_on,
-                    should_wait: runnable.is_empty(),
+                    should_wait,
                     runnable_nodes: runnable,
                     policy: evaluation.clone(),
+                    replayed: false,
                 };
                 serde_json::to_value(result).map_err(|error| {
                     AgendarError::new(
@@ -2516,7 +2817,6 @@ impl Service {
         })
     }
 
-    /// `inbox`: deliver packets and rules. It never acknowledges anything.
     pub fn inbox(
         &self,
         project: &ProjectSlug,
@@ -2527,41 +2827,29 @@ impl Service {
         self.require_session(session, project)?;
         let now = SystemClock.now();
         let fresh = self.refresh(now, cached)?;
-        let packets = match query(
-            &fresh.index,
-            Query::Inbox {
-                project: project.clone(),
-                session: session.clone(),
-                node: node.cloned(),
-            },
+        let state = queried_project(&fresh, project)?;
+        let packets = crate::index::query::inbox_from_state(
+            state,
+            &fresh.events,
+            &fresh.resolution.order_index,
+            project,
+            session,
+            node,
             now,
-        )? {
-            QueryResult::Inbox { packets } => packets,
-            _ => Vec::new(),
-        };
-        let rules = self.rules(project, cached)?;
+        );
+        let rules = enabled_rules(state, &fresh.resolution.ordered, project)?;
         Ok((packets, rules, fresh.generation))
     }
 
-    /// `rules`.
     pub fn rules(&self, project: &ProjectSlug, cached: bool) -> Result<Vec<RuleRecord>> {
-        let now = SystemClock.now();
-        let fresh = self.refresh(now, cached)?;
-        match query(
-            &fresh.index,
-            Query::Rules {
-                project: project.clone(),
-            },
-            now,
-        )? {
-            QueryResult::Rules { rules } => Ok(rules),
-            _ => Ok(Vec::new()),
-        }
+        let fresh = self.refresh(SystemClock.now(), cached)?;
+        enabled_rules(
+            queried_project(&fresh, project)?,
+            &fresh.resolution.ordered,
+            project,
+        )
     }
 
-    /// `board`: everything an agent joining a project needs before it touches
-    /// state. Whether the project is already declared, who works on what, which
-    /// steps this session owns and which it may start. Read-only.
     pub fn board(
         &self,
         project: &ProjectSlug,
@@ -2596,7 +2884,7 @@ impl Service {
         let all = *view == BoardView::All;
         let Some(state) = state else {
             let mut empty = serde_json::json!({
-                "project": {"slug": project, "declared": false},
+                "project": {"slug": project, "declared": false, "has_icon": false},
                 "features": [],
                 "yours": [],
                 "others": [],
@@ -2628,19 +2916,19 @@ impl Service {
                 Some(&other.id) != session && other.liveness == crate::model::state::Liveness::Live
             })
             .map(|other| {
-                serde_json::json!({
-                    "session": other.id,
-                    "harness": other.harness,
-                    "current_node": other.current_node,
-                })
+                with_links(
+                    serde_json::json!({
+                        "session": other.id,
+                        "harness": other.harness,
+                        "current_node": other.current_node,
+                    }),
+                    other,
+                )
             })
             .collect();
         let mut runnable = session
             .map(|id| crate::reduce::attention::runnable_nodes(id, state))
             .unwrap_or_default();
-        // Steps runnable once an answer is applied (a handed-off or free step
-        // whose question was answered for someone else): listed, with the
-        // answers to pass as `progress started --applies`.
         let applying = session
             .map(|id| crate::reduce::attention::runnable_applying(id, state))
             .unwrap_or_default();
@@ -2650,21 +2938,27 @@ impl Service {
             .into_iter()
             .map(|(node, answers)| (node.as_str().to_owned(), json!(answers)))
             .collect();
-        // Abandoned steps open to this agent: who left them, when, and their
-        // last note, so it can pick one up where it stopped.
         let free: Vec<Value> = state
             .features
             .values()
-            .filter(|feature| runnable.contains(&feature.node))
             .filter(|feature| {
                 session.is_some_and(|id| crate::reduce::attention::free_for(id, feature))
             })
-            .map(|feature| free_step(&fresh.resolution.ordered, feature))
+            .map(|feature| {
+                free_step(
+                    &fresh.resolution.ordered,
+                    feature,
+                    now,
+                    runnable.contains(&feature.node),
+                    applies.get(feature.node.as_str()),
+                )
+            })
             .collect();
-        // Open steps this agent can close, update or carry on: its own, the
-        // ones nobody owns, and another agent's step it may take (free, or
-        // handed off by the owner). A step another agent holds, or one the
-        // service would refuse this agent, is not listed.
+        let untouched_planned = state
+            .features
+            .values()
+            .filter(|feature| feature.progress == Progress::Planned && feature.untouched)
+            .count();
         let mut reconcile: Vec<(bool, Value)> = state
             .features
             .values()
@@ -2686,7 +2980,6 @@ impl Service {
                     }
                     Some(_) => return None,
                 };
-                // Compact: title, progress and gate are in `features` already.
                 let step = if all {
                     serde_json::json!({
                         "node": feature.node,
@@ -2708,10 +3001,13 @@ impl Service {
             .unwrap_or_default();
         let mut board = serde_json::json!({
             "project": board_project(state),
-            "you": session.and_then(|id| state.sessions.get(id)).map(|me| serde_json::json!({
-                "session": me.id,
-                "current_node": me.current_node,
-            })),
+            "you": session.and_then(|id| state.sessions.get(id)).map(|me| with_links(
+                serde_json::json!({
+                    "session": me.id,
+                    "current_node": me.current_node,
+                }),
+                me,
+            )),
             "features": features,
             "yours": yours,
             "others": others,
@@ -2722,6 +3018,9 @@ impl Service {
         if let (false, Some(object)) = (free.is_empty(), board.as_object_mut()) {
             object.insert("free".into(), Value::from(free));
         }
+        if let (true, Some(object)) = (untouched_planned > 0, board.as_object_mut()) {
+            object.insert("untouched_planned".into(), Value::from(untouched_planned));
+        }
         if let (false, Some(object)) = (applies.is_empty(), board.as_object_mut()) {
             object.insert("applies".into(), Value::Object(applies));
         }
@@ -2729,12 +3028,79 @@ impl Service {
             object.insert("pages".into(), Value::from(crate::board::pages(state)));
             object.insert("hint".into(), Value::from(crate::board::HINT));
         }
+        if let Some(session) = session
+            && !state.resources.is_empty()
+        {
+            self.require_session(session, project)?;
+            let rows = resources::assigned(state, session);
+            if !rows.is_empty() {
+                board["resources"] = json!(rows);
+            }
+        }
         Ok(board)
     }
 
-    /// Human plan edits `session` has not been shown yet (goal, steps, rules,
-    /// policy), and the newest of them for [`Service::mark_plan_seen`]. A
-    /// session sees only edits made after it registered.
+    pub fn free_steps_summary(
+        &self,
+        project: &ProjectSlug,
+        session: &SessionId,
+        cached: bool,
+    ) -> Result<(Vec<FreeStepSummary>, usize)> {
+        let now = SystemClock.now();
+        let fresh = self.refresh(now, cached)?;
+        Ok(Self::free_steps_from(&fresh, project, session))
+    }
+
+    pub fn free_steps_from(
+        fresh: &Fresh,
+        project: &ProjectSlug,
+        session: &SessionId,
+    ) -> (Vec<FreeStepSummary>, usize) {
+        let now = fresh.now;
+        let Some(state) = fresh.state.projects.get(project) else {
+            return (Vec::new(), 0);
+        };
+        let mut runnable = crate::reduce::attention::runnable_nodes(session, state);
+        let applying: BTreeMap<NodePath, Vec<EventId>> =
+            crate::reduce::attention::runnable_applying(session, state)
+                .into_iter()
+                .collect();
+        runnable.extend(applying.keys().cloned());
+        let mut items = Vec::new();
+        let mut untouched = 0usize;
+        for feature in state.features.values() {
+            if feature.progress == Progress::Planned && feature.untouched {
+                untouched += 1;
+                continue;
+            }
+            if !crate::reduce::attention::free_for(session, feature) {
+                continue;
+            }
+            let Some(attempt) = feature.attempt.clone() else {
+                continue;
+            };
+            let abandoned_for = feature
+                .claim
+                .as_ref()
+                .map(|claim| {
+                    let secs = u64::try_from((now.millis() - claim.since.millis()).max(0) / 1000)
+                        .unwrap_or(0);
+                    crate::reduce::nudges::short_duration(secs)
+                })
+                .unwrap_or_else(|| "0s".to_owned());
+            items.push(FreeStepSummary {
+                node: feature.node.clone(),
+                title: feature.title.clone(),
+                attempt,
+                abandoned_for,
+                runnable: runnable.contains(&feature.node),
+                applies: applying.get(&feature.node).cloned().unwrap_or_default(),
+                note: last_free_note(&fresh.resolution.ordered, feature),
+            });
+        }
+        (items, untouched)
+    }
+
     pub fn plan_nudges(
         &self,
         project: &ProjectSlug,
@@ -2743,9 +3109,22 @@ impl Service {
     ) -> Result<(Vec<crate::reduce::nudges::Nudge>, Option<EventId>)> {
         let now = SystemClock.now();
         let fresh = self.refresh(now, cached)?;
-        let runtime = self.runtime()?;
+        Ok(Self::plan_nudges_from(
+            &fresh,
+            &self.runtime()?,
+            project,
+            session,
+        ))
+    }
+
+    fn plan_nudges_from(
+        fresh: &Fresh,
+        runtime: &RuntimeState,
+        project: &ProjectSlug,
+        session: &SessionId,
+    ) -> (Vec<crate::reduce::nudges::Nudge>, Option<EventId>) {
         let Some(local) = runtime.sessions.get(session) else {
-            return Ok((Vec::new(), None));
+            return (Vec::new(), None);
         };
         let nudges = crate::reduce::nudges::plan_changes(
             &fresh.resolution.ordered,
@@ -2754,24 +3133,25 @@ impl Service {
             local.registered_at,
         );
         let newest = nudges.last().and_then(|nudge| nudge.event.clone());
-        Ok((nudges, newest))
+        (nudges, newest)
     }
 
-    /// Remember that `session` was shown human plan edits up to `event`.
     pub fn mark_plan_seen(&self, session: &SessionId, event: &EventId) -> Result<()> {
-        update_runtime(&self.local, &self.vault, |runtime| {
-            if let Some(local) = runtime.sessions.get_mut(session) {
-                local.agenda_seen = Some(event.clone());
-            }
-            Ok(())
-        })?;
+        runtime_store::update(
+            &self.local,
+            &self.vault,
+            None,
+            Scope::Registration(session),
+            |runtime| {
+                if let Some(local) = runtime.sessions.get_mut(session) {
+                    local.agenda_seen = Some(event.clone());
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
-    /// Reminders a hook has not shown `session` yet: human plan edits after its
-    /// cursor and overdue steps it has not been told about. Returns the
-    /// reminders, the plan cursor to store and the keys to remember once the
-    /// hook output succeeded (see [`Service::mark_reminded`]).
     pub fn fresh_reminders(
         &self,
         project: &ProjectSlug,
@@ -2781,16 +3161,30 @@ impl Service {
         Option<EventId>,
         Vec<String>,
     )> {
-        // Fresh, not cached: an overdue step is judged against the clock now.
-        let (mut reminders, plan_cursor) = self.plan_nudges(project, session, false)?;
-        let runtime = self.runtime()?;
+        let fresh = self.refresh(SystemClock.now(), false)?;
+        self.reminders_from(&fresh, project, session)
+    }
+
+    pub fn reminders_from(
+        &self,
+        fresh: &Fresh,
+        project: &ProjectSlug,
+        session: &SessionId,
+    ) -> Result<(
+        Vec<crate::reduce::nudges::Nudge>,
+        Option<EventId>,
+        Vec<String>,
+    )> {
+        let runtime = runtime_store::read(&self.local, &self.vault, Scope::Registration(session))?;
+        let (mut reminders, plan_cursor) =
+            Self::plan_nudges_from(fresh, &runtime, project, session);
         let seen = runtime
             .sessions
             .get(session)
             .map(|local| local.reminded.clone())
             .unwrap_or_default();
         let mut keys = Vec::new();
-        for nudge in self.nudges(project, session, false)? {
+        for nudge in Self::nudges_from(fresh, project, session) {
             let key = reminder_key(&nudge);
             if !seen.contains(&key) {
                 keys.push(key);
@@ -2800,12 +3194,6 @@ impl Service {
         Ok((reminders, plan_cursor, keys))
     }
 
-    /// Steps `session` holds with no future ETA: the Stop predicate, each with
-    /// why and a key of that state (the Stop hook holds once per key). A step
-    /// it holds (doing or sent back, with a claim) whose ETA bound has passed,
-    /// or whose claim is no longer held, owes the board a word: done,
-    /// dropped, delivered or a new ETA. A step in review, paused, handed off
-    /// or waiting on the owner's answer owes nothing.
     pub fn stale_steps(
         &self,
         project: &ProjectSlug,
@@ -2826,7 +3214,9 @@ impl Service {
             })
             .filter_map(|feature| {
                 let claim = feature.claim.as_ref()?;
-                if claim.waiting_on.is_some() || feature.eta.as_ref().is_some_and(|eta| eta.paused)
+                if claim.waiting_on.is_some()
+                    || claim.waiting_on_handoff.is_some()
+                    || feature.eta.as_ref().is_some_and(|eta| eta.paused)
                 {
                     return None;
                 }
@@ -2839,8 +3229,6 @@ impl Service {
                     .map(|bound| (now.millis() - bound.millis()).max(0) / 1000)
                     .unwrap_or(0);
                 let free = claim.state == crate::model::state::Lease::Free;
-                // One key per state of the step: a new attempt or a new ETA
-                // is a new state, the same overdue step is not.
                 let key = format!(
                     "stop:step:{}:{}:{}:{}",
                     feature.node,
@@ -2864,7 +3252,6 @@ impl Service {
             .collect())
     }
 
-    /// Remember reminders a hook showed `session` (after its output succeeded).
     pub fn mark_reminded(
         &self,
         session: &SessionId,
@@ -2874,29 +3261,33 @@ impl Service {
         if keys.is_empty() && plan_cursor.is_none() {
             return Ok(());
         }
-        update_runtime(&self.local, &self.vault, |runtime| {
-            if let Some(local) = runtime.sessions.get_mut(session) {
-                for key in keys {
-                    if !local.reminded.contains(key) {
-                        local.reminded.push(key.clone());
+        runtime_store::update(
+            &self.local,
+            &self.vault,
+            None,
+            Scope::Registration(session),
+            |runtime| {
+                if let Some(local) = runtime.sessions.get_mut(session) {
+                    for key in keys {
+                        if !local.reminded.contains(key) {
+                            local.reminded.push(key.clone());
+                        }
+                    }
+                    let excess = local
+                        .reminded
+                        .len()
+                        .saturating_sub(crate::runtime::sessions::MAX_REMINDED);
+                    local.reminded.drain(..excess);
+                    if let Some(event) = plan_cursor {
+                        local.agenda_seen = Some(event.clone());
                     }
                 }
-                let excess = local
-                    .reminded
-                    .len()
-                    .saturating_sub(crate::runtime::sessions::MAX_REMINDED);
-                local.reminded.drain(..excess);
-                if let Some(event) = plan_cursor {
-                    local.agenda_seen = Some(event.clone());
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
-    /// Nudges for `session`: derived reminders such as an overdue ETA. Never
-    /// delivered or acked; each one disappears once the agent acts on it.
     pub fn nudges(
         &self,
         project: &ProjectSlug,
@@ -2905,15 +3296,22 @@ impl Service {
     ) -> Result<Vec<crate::reduce::nudges::Nudge>> {
         let now = SystemClock.now();
         let fresh = self.refresh(now, cached)?;
-        Ok(fresh
+        Ok(Self::nudges_from(&fresh, project, session))
+    }
+
+    fn nudges_from(
+        fresh: &Fresh,
+        project: &ProjectSlug,
+        session: &SessionId,
+    ) -> Vec<crate::reduce::nudges::Nudge> {
+        fresh
             .state
             .projects
             .get(project)
             .map(|state| crate::reduce::nudges::for_session(state, session))
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
-    /// What `session` still owes in `project` (`crate::owed`).
     pub fn owed(
         &self,
         project: &ProjectSlug,
@@ -2922,28 +3320,72 @@ impl Service {
     ) -> Result<crate::owed::Owed> {
         let now = SystemClock.now();
         let fresh = self.refresh(now, cached)?;
+        self.owed_from(&fresh, project, session)
+    }
+
+    pub fn owed_from(
+        &self,
+        fresh: &Fresh,
+        project: &ProjectSlug,
+        session: &SessionId,
+    ) -> Result<crate::owed::Owed> {
+        let now = fresh.now;
         let Some(state) = fresh.state.projects.get(project) else {
             return Ok(crate::owed::Owed::default());
         };
         let shown = crate::runtime::shown::shown(&self.local, self.vault.id(), project);
-        Ok(crate::owed::owed(
-            state,
-            &fresh.resolution.ordered,
-            session,
-            now,
-            &shown,
-        ))
+        let mut owed = crate::owed::owed(state, &fresh.resolution.ordered, session, now, &shown);
+        owed.candidates.retain(|candidate| {
+            state
+                .features
+                .get(&candidate.node)
+                .is_none_or(|feature| feature.gate != Gate::AwaitingUpstream)
+        });
+        let listed: BTreeSet<EventId> = owed
+            .questions
+            .iter()
+            .map(|question| question.ask.clone())
+            .collect();
+        for event in &fresh.resolution.ordered {
+            let EventPayload::DecisionAsk(body) = &event.payload else {
+                continue;
+            };
+            if &event.project != project || &body.agent.session != session {
+                continue;
+            }
+            if listed.contains(&event.id) {
+                continue;
+            }
+            let Some(decision) = state.decisions.get(&event.id) else {
+                continue;
+            };
+            if decision.lifecycle != DecisionLifecycle::Open || decision.mode != Mode::Ask {
+                continue;
+            }
+            let Some(feature) = state.features.get(&decision.node) else {
+                continue;
+            };
+            if !feature.progress.is_terminal() {
+                continue;
+            }
+            let ask = &event.id;
+            let node = &decision.node;
+            owed.questions.push(crate::owed::Moot {
+                ask: ask.clone(),
+                node: node.clone(),
+                say: format!(
+                    "your question {ask} on {node} is still open though the step is {}: wait {ask} for the answer, or withdraw {ask} --reason <why>",
+                    feature.progress.as_str()
+                ),
+            });
+        }
+        Ok(owed)
     }
 
-    /// The one debt line for a boundary command, when anything is owed. A
-    /// failure to compute it is no line: it never fails the command.
     pub fn debt_line(&self, project: &ProjectSlug, session: &SessionId) -> Option<String> {
         self.owed(project, session, false).ok()?.line()
     }
 
-    /// `settle`: what this session can act on, one line each, and the planned
-    /// steps it showed (to remember with [`Service::mark_settle_shown`] once
-    /// the output reached the agent). Read-only for the Vault.
     pub fn settle(
         &self,
         project: &ProjectSlug,
@@ -2956,6 +3398,9 @@ impl Service {
         data.insert("open".into(), Value::from(owed.summary()));
         if !owed.yours.is_empty() {
             data.insert("yours".into(), json!(owed.yours));
+        }
+        if !owed.watching.is_empty() {
+            data.insert("watching".into(), json!(owed.watching));
         }
         if owed.in_review > 0 {
             data.insert(
@@ -2995,7 +3440,6 @@ impl Service {
         Ok((Value::Object(data), shown))
     }
 
-    /// Remember that `settle` showed these planned steps in `project`.
     pub fn mark_settle_shown(&self, project: &ProjectSlug, nodes: &[NodePath]) -> Result<()> {
         crate::runtime::shown::mark_shown(
             &self.local,
@@ -3007,7 +3451,6 @@ impl Service {
         )
     }
 
-    /// `status`.
     pub fn status(&self, cached: bool) -> Result<Value> {
         let now = SystemClock.now();
         let fresh = self.refresh(now, cached)?;
@@ -3031,9 +3474,6 @@ impl Service {
         }
     }
 
-    /// `prune` and Settings › Storage: what each project holds and what a
-    /// cleanup could free. Read-only: file names and sizes are listed, no blob
-    /// is opened and nothing is written to the Vault.
     pub fn storage_usage(
         &self,
         fresh: &Fresh,
@@ -3052,7 +3492,6 @@ impl Service {
         ))
     }
 
-    /// `index rebuild`.
     pub fn rebuild_index(&self) -> Result<Value> {
         let now = SystemClock.now();
         let index = rebuild(&self.vault, &self.local, now)?;
@@ -3087,13 +3526,10 @@ impl Service {
         }))
     }
 
-    /// `state export --as-of`: canonical State only, no local extras.
     pub fn export_state(&self, as_of: UtcTime) -> Result<State> {
         Ok(self.refresh(as_of, false)?.state)
     }
 
-    /// Mark packets delivered after a successful output. The caller must have
-    /// written its output first; a failed write must not call this.
     pub fn mark_delivered(
         &self,
         project: &ProjectSlug,
@@ -3104,8 +3540,6 @@ impl Service {
         self.mark_delivered_with(project, session, packets, outcome, None)
     }
 
-    /// [`Service::mark_delivered`], also recording what wrote the packet (a
-    /// hook event or a command name) in the local attempt, for tracing.
     pub fn mark_delivered_via(
         &self,
         project: &ProjectSlug,
@@ -3117,8 +3551,6 @@ impl Service {
         self.record_delivered(project, session, packets, outcome, None, Some(via))
     }
 
-    /// Mark queue-accepted packets delivered, persisting the durable queue
-    /// outcome in the same local attempt record before the Vault event.
     pub fn mark_delivered_with(
         &self,
         project: &ProjectSlug,
@@ -3141,8 +3573,6 @@ impl Service {
     ) -> Result<Vec<EventId>> {
         let registration = self.delivery_session(session, project)?;
         let now = SystemClock.now();
-        // A review packet names its review event; the delivered record also
-        // names the delivery, read from the projection the packet came from.
         let reviewed = if packets
             .iter()
             .any(|packet| packet.kind == PacketKind::Review)
@@ -3156,7 +3586,6 @@ impl Service {
         } else {
             BTreeMap::new()
         };
-        // Reserve every record first, then write them in one append.
         let mut records: Vec<(String, VaultDraft, EventId)> = Vec::new();
         for packet in packets {
             let refs = match packet.kind {
@@ -3186,37 +3615,42 @@ impl Service {
                 PacketKind::TimeoutDue => continue,
             };
             let key = format!("{}:{}", packet.id.as_str(), session.as_str());
-            // A packet listed twice is recorded once, as before.
             if records.iter().any(|(recorded, _, _)| recorded == &key) {
                 continue;
             }
-            let reserved = update_runtime(&self.local, &self.vault, |runtime| {
-                if let Some(attempt) = runtime.delivery_attempts.get(&key)
-                    && attempt.event.is_some()
-                {
-                    return Ok(None);
-                }
-                if let Some(attempt) = runtime.delivery_attempts.get(&key)
-                    && attempt.reserved.is_some()
-                {
-                    return Ok(attempt.reserved.clone());
-                }
-                let reserved = new_event_id()?;
-                runtime.delivery_attempts.insert(
-                    key.clone(),
-                    DeliveryAttempt {
-                        packet: packet.id.clone(),
-                        session: session.clone(),
-                        outcome: outcome_str(outcome).to_owned(),
-                        delivered_at: now,
-                        event: None,
-                        reserved: Some(reserved.clone()),
-                        queued: queued.cloned(),
-                        via: via.map(str::to_owned),
-                    },
-                );
-                Ok(Some(reserved))
-            })?;
+            let reserved = runtime_store::update(
+                &self.local,
+                &self.vault,
+                None,
+                Scope::Attempt(&key),
+                |runtime| {
+                    if let Some(attempt) = runtime.delivery_attempts.get(&key)
+                        && attempt.event.is_some()
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(attempt) = runtime.delivery_attempts.get(&key)
+                        && attempt.reserved.is_some()
+                    {
+                        return Ok(attempt.reserved.clone());
+                    }
+                    let reserved = new_event_id()?;
+                    runtime.delivery_attempts.insert(
+                        key.clone(),
+                        DeliveryAttempt {
+                            packet: packet.id.clone(),
+                            session: session.clone(),
+                            outcome: outcome_str(outcome).to_owned(),
+                            delivered_at: now,
+                            event: None,
+                            reserved: Some(reserved.clone()),
+                            queued: queued.cloned(),
+                            via: via.map(str::to_owned),
+                        },
+                    );
+                    Ok(Some(reserved))
+                },
+            )?;
             let Some(reserved) = reserved.0 else {
                 continue;
             };
@@ -3243,19 +3677,24 @@ impl Service {
         })?;
         let mut events = Vec::new();
         for ((key, _, _), appended) in records.iter().zip(appended) {
-            update_runtime(&self.local, &self.vault, |runtime| {
-                if let Some(attempt) = runtime.delivery_attempts.get_mut(key) {
-                    attempt.event = Some(appended.event.id.clone());
-                    attempt.outcome = outcome_str(outcome).to_owned();
-                }
-                Ok(())
-            })?;
+            runtime_store::update(
+                &self.local,
+                &self.vault,
+                None,
+                Scope::Attempt(key),
+                |runtime| {
+                    if let Some(attempt) = runtime.delivery_attempts.get_mut(key) {
+                        attempt.event = Some(appended.event.id.clone());
+                        attempt.outcome = outcome_str(outcome).to_owned();
+                    }
+                    Ok(())
+                },
+            )?;
             events.push(appended.event.id);
         }
         Ok(events)
     }
 
-    /// Build the current answer packet for one ask, if a current receipt exists.
     pub fn decision_packet(
         &self,
         fresh: &Fresh,
@@ -3285,8 +3724,6 @@ impl Service {
         let Some(receipt) = state.receipts.get(effective) else {
             return Ok(None);
         };
-        // An override carries the sorted redo set so every affected session
-        // knows which features it must restart.
         let redo = crate::reduce::assumptions::pivot_redo(state, &decision.id);
         let kind = if decision.pending_pivot
             || (crate::reduce::assumptions::is_override(state, &decision.id, &state.receipts)
@@ -3312,14 +3749,6 @@ impl Service {
         }))
     }
 
-    /// Block until a current answer/default receipt exists, or fail with the
-    /// caller timeout. The watcher is subscribed before the first query; only a
-    /// changed generation, a reconciliation deadline or the wait deadline causes
-    /// another query. Every other wake-up is lease renewal or cancellation.
-    /// Wait for one decision answer. Setup, lease extension, every query and
-    /// the cleanup all stay inside the caller's absolute deadline when one is
-    /// given, so a held runtime lock consumes the budget instead of extending
-    /// it.
     pub fn wait_for_answer(
         &self,
         project: &ProjectSlug,
@@ -3337,8 +3766,6 @@ impl Service {
         )
     }
 
-    /// Block until the human accepted or sent back one delivery this session
-    /// made, then return its review packet (the one `inbox` carries).
     pub fn wait_for_verdict(
         &self,
         project: &ProjectSlug,
@@ -3356,7 +3783,6 @@ impl Service {
         )
     }
 
-    /// One blocking wait for either target.
     pub fn wait_for(
         &self,
         project: &ProjectSlug,
@@ -3390,10 +3816,7 @@ impl Service {
     ) -> Result<InboxPacket> {
         self.require_session(session, project)?;
         if let WaitTarget::Verdict(delivery) = target {
-            // Fails fast on an unknown delivery or one another session made.
             let mut fresh = self.refresh(SystemClock.now(), true)?;
-            // A delivery made a moment ago may not be in the committed index
-            // yet: read the Vault before calling it unknown.
             let known = self.project(&fresh, project).is_ok_and(|state| {
                 crate::verdict::review_packet(state, &fresh.resolution.ordered, project, delivery)
                     .is_ok()
@@ -3431,9 +3854,6 @@ impl Service {
             (Some(relative), Some(absolute)) => Some(relative.min(absolute)),
             (relative, absolute) => relative.or(absolute),
         };
-        // Another command may hold the runtime lock for a moment: keep trying
-        // until the caller's deadline instead of failing the wait. A verdict
-        // wait holds no lease: leases tell the human which asks are awaited.
         while let Some(ask_id) = ask_id {
             match self.extend_lease_until(session, ask_id, deadline) {
                 Ok(()) => break,
@@ -3441,13 +3861,9 @@ impl Service {
                     if error.code() == ErrorCode::Busy
                         && deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
                 {
-                    // The budget or the timeout was spent waiting for the
-                    // runtime lock; this is a bounded pending outcome for the
-                    // caller, not an I/O failure.
                     observer.observed(WaitEvent::TimedOut);
                     return Err(wait_timeout());
                 }
-                // A budgeted caller (the Stop hook) reports pending instead.
                 Err(error) if error.code() == ErrorCode::Busy && options.deadline.is_none() => {
                     if options
                         .cancel
@@ -3463,8 +3879,6 @@ impl Service {
             }
         }
         let result = self.wait_loop(project, session, target, options, deadline, watch, observer);
-        // Cleanup may also need the runtime lock. Never let it push the caller
-        // past its budget; the lease expires on its own TTL instead.
         if let Some(ask_id) = ask_id
             && options
                 .deadline
@@ -3488,8 +3902,6 @@ impl Service {
     ) -> Result<InboxPacket> {
         let mut reconcile_due = Instant::now() + options.reconcile;
         let mut lease_due = Instant::now() + options.lease_renew;
-        // Only a plain `wait` rides out a busy lock; a budgeted caller (the
-        // Stop hook) gets the error and reports pending within its budget.
         let ride_busy = options.deadline.is_none();
         let initial = self.query_wait(
             project,
@@ -3518,9 +3930,6 @@ impl Service {
             }
             let now = Instant::now();
             if deadline.is_some_and(|deadline| now >= deadline) {
-                // The final look is still bounded by the same deadline: if the
-                // index lock is contended the refresh fails immediately instead
-                // of starting an unbounded query after expiry.
                 let final_check = self.query_wait(
                     project,
                     target,
@@ -3543,8 +3952,6 @@ impl Service {
             if until <= now {
                 until = now + Duration::from_millis(1);
             }
-            // Short bounded OS waits keep cancellation responsive without
-            // querying decision state.
             let bounded = until
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(250));
@@ -3583,8 +3990,6 @@ impl Service {
                 }
                 WaitOutcome::TimedOut => {}
                 WaitOutcome::Closed => {
-                    // A dead watcher must fall back to the bounded wait, never
-                    // spin on a disconnected channel.
                     watch = None;
                 }
             }
@@ -3611,15 +4016,11 @@ impl Service {
             if after >= lease_due
                 && let WaitTarget::Answer(ask_id) = target
             {
-                // Lease renewal holds the same runtime lock as acquisition, so
-                // it must respect the caller's deadline too.
                 match self.extend_lease_until(session, ask_id, deadline) {
                     Ok(()) => {
                         lease_due = after + options.lease_renew;
                         observer.observed(WaitEvent::LeaseRenewed);
                     }
-                    // Busy for a moment: renew again shortly; the lease TTL
-                    // covers the gap.
                     Err(error) if error.code() == ErrorCode::Busy && ride_busy => {
                         lease_due = Instant::now() + Duration::from_secs(1);
                     }
@@ -3642,9 +4043,6 @@ impl Service {
         let now = SystemClock.now();
         let fresh = match self.refresh_until(now, false, deadline) {
             Ok(fresh) => fresh,
-            // Another command holds the index for a moment: nothing read this
-            // time; the loop looks again shortly. At the deadline the loop
-            // reports a timeout ("call wait again"), never a busy lock.
             Err(error) if ride_busy && error.code() == ErrorCode::Busy => {
                 return Ok(Looked::Busy);
             }
@@ -3700,7 +4098,6 @@ impl Service {
         Ok(())
     }
 
-    /// `ack <answer-id>`.
     pub fn ack(
         &self,
         project: &ProjectSlug,
@@ -3795,8 +4192,6 @@ impl Service {
         )
     }
 
-    /// A human answer. This is the shared operator action the app will expose in
-    /// a later version; the agent CLI never calls it. It performs no execution.
     pub fn answer_decision(
         &self,
         project: &ProjectSlug,
@@ -3810,9 +4205,6 @@ impl Service {
             .map(|event| event.id)
     }
 
-    /// [`Service::answer_decision`] (with `own_answer`, [`Service::answer_own`]),
-    /// returning the appended event itself so a caller can fold it without
-    /// re-reading the Vault.
     pub fn answer_decision_event(
         &self,
         project: &ProjectSlug,
@@ -3847,7 +4239,6 @@ impl Service {
         }
     }
 
-    /// A human answer in their own words (option `own`), when no option fits.
     pub fn answer_own(
         &self,
         project: &ProjectSlug,
@@ -3961,7 +4352,6 @@ impl Service {
         Ok(self.append(&self.operator_key(project), draft, None)?.event)
     }
 
-    /// `withdraw <ask-id>`.
     pub fn withdraw(
         &self,
         project: &ProjectSlug,
@@ -4055,8 +4445,31 @@ impl Service {
         )
     }
 
-    /// `report`: publish a report document (already in the Vault as a blob)
-    /// with a short summary the app shows. Optionally about one step.
+    pub fn check_report_target(
+        &self,
+        project: &ProjectSlug,
+        session: &SessionId,
+        node: Option<&NodePath>,
+        title: &str,
+        summary: &str,
+    ) -> Result<LocalSession> {
+        let registration = self.require_session(session, project)?;
+        crate::model::validate::validate_report_text(title, summary)?;
+        if let Some(node) = node {
+            let now = SystemClock.now();
+            let fresh = self.refresh(now, false)?;
+            let state = self.project(&fresh, project)?;
+            if !state.features.contains_key(node) {
+                return Err(AgendarError::new(
+                    ErrorCode::NotFound,
+                    format!("Feature {} was not found.", node.as_str()),
+                )
+                .with_detail("feature_not_found"));
+            }
+        }
+        Ok(registration)
+    }
+
     pub fn publish_report(
         &self,
         project: &ProjectSlug,
@@ -4071,20 +4484,9 @@ impl Service {
             report,
             kind,
             domain,
+            assets,
         } = draft;
-        let registration = self.require_session(session, project)?;
-        if let Some(node) = node {
-            let now = SystemClock.now();
-            let fresh = self.refresh(now, false)?;
-            let state = self.project(&fresh, project)?;
-            if !state.features.contains_key(node) {
-                return Err(AgendarError::new(
-                    ErrorCode::NotFound,
-                    format!("Feature {} was not found.", node.as_str()),
-                )
-                .with_detail("feature_not_found"));
-            }
-        }
+        let registration = self.check_report_target(project, session, node, &title, &summary)?;
         let draft = VaultDraft {
             refs: Refs {
                 node: node.cloned(),
@@ -4100,16 +4502,18 @@ impl Service {
                 report: report.clone(),
                 kind,
                 domain,
+                assets: assets.clone(),
             }),
         };
         let mut input = json!({"node": node, "title": title, "summary": summary, "report": report});
-        // Only present fields join the replay input, so a retry of a report
-        // published without them keeps its digest.
         if let Some(kind) = kind {
             input["kind"] = json!(kind);
         }
         if let Some(domain) = domain {
             input["domain"] = json!(domain);
+        }
+        if !assets.is_empty() {
+            input["assets"] = json!(assets);
         }
         self.run_operation(
             "report",
@@ -4128,20 +4532,6 @@ impl Service {
         )
     }
 
-    /// The locally registered session for a harness session id.
-    pub fn find_session(
-        &self,
-        project: &ProjectSlug,
-        harness: Harness,
-        harness_session_id: &str,
-    ) -> Result<Option<SessionId>> {
-        let runtime = self.runtime()?;
-        Ok(runtime
-            .session_for_harness(project, harness, harness_session_id)
-            .map(|(id, _)| id))
-    }
-
-    /// Packets this local session has not yet been shown.
     pub fn unseen_packets(
         &self,
         project: &ProjectSlug,
@@ -4161,108 +4551,101 @@ impl Service {
             .collect())
     }
 
-    /// The facts the Claude hook shim needs for one session.
     pub fn loop_status(&self, project: &ProjectSlug, session: &SessionId) -> Result<LoopStatus> {
         self.loop_status_until(project, session, None)
     }
 
-    /// The same loop status read, never waiting past `deadline` for the index
-    /// locks used by its refresh (the whole Stop-hook budget).
     pub fn loop_status_until(
         &self,
         project: &ProjectSlug,
         session: &SessionId,
         deadline: Option<Instant>,
     ) -> Result<LoopStatus> {
+        self.loop_snapshot_until(project, session, deadline)
+            .map(|(_, status)| status)
+    }
+
+    pub fn loop_snapshot_until(
+        &self,
+        project: &ProjectSlug,
+        session: &SessionId,
+        deadline: Option<Instant>,
+    ) -> Result<(Fresh, LoopStatus)> {
         self.require_session(session, project)?;
         let now = SystemClock.now();
         let fresh = self.refresh_until(now, false, deadline)?;
         let state = self.project(&fresh, project)?;
-        let by_id: BTreeMap<EventId, &crate::model::Event> = fresh
-            .resolution
-            .ordered
-            .iter()
-            .map(|event| (event.id.clone(), event))
-            .collect();
         let mut pending_asks = Vec::new();
-        let mut waiting_answers = Vec::new();
-        let mut owed_answers = Vec::new();
+        let mut answers = Vec::new();
         for decision in state.decisions.values() {
-            let Some(ask_event) = by_id.get(&decision.id) else {
-                continue;
-            };
-            let EventPayload::DecisionAsk(body) = &ask_event.payload else {
-                continue;
-            };
-            let own_ask = &body.agent.session == session;
-            // A step this session is doing: an answer on it is this session's
-            // to apply too, whoever asked (a pivot is redo work with its own
-            // packet, not an answer to ack).
-            let holds = !own_ask
-                && !decision.pending_pivot
-                && state.features.get(&decision.node).is_some_and(|feature| {
-                    feature.progress == crate::model::Progress::Doing
-                        && feature.session.as_ref() == Some(session)
-                });
-            if !own_ask && !holds {
-                continue;
-            }
-            match &decision.effective_receipt {
-                None if own_ask && decision.lifecycle == DecisionLifecycle::Open => {
+            let own_ask = &decision.asked_by == session;
+            let Some(answer) = &decision.effective_receipt else {
+                if own_ask && decision.lifecycle == DecisionLifecycle::Open {
                     pending_asks.push(decision.id.clone());
                 }
-                Some(answer)
-                    if !decision
-                        .applied_sessions
-                        .iter()
-                        .any(|applied| applied == session) =>
-                {
-                    let receipt = state.receipts.get(answer);
-                    let waiting = WaitingAnswer {
-                        ask: decision.id.clone(),
-                        answer: answer.clone(),
-                        needs_ack: receipt.is_some_and(|receipt| {
-                            receipt.source != crate::model::ReceiptSource::Assumed
-                        }),
-                        node: decision.node.clone(),
-                        label: receipt
-                            .map(|receipt| receipt.chose.label.clone())
-                            .unwrap_or_default(),
-                        own_answer: receipt.and_then(|receipt| receipt.own_answer.clone()),
-                    };
-                    if own_ask {
-                        waiting_answers.push(waiting.clone());
-                        owed_answers.push(waiting);
-                    } else if waiting.needs_ack {
-                        owed_answers.push(waiting);
-                    }
-                }
-                _ => {}
+                continue;
+            };
+            let Some(route) =
+                answer_route(state, decision, session, now).filter(|route| route.tells())
+            else {
+                continue;
+            };
+            let receipt = state.receipts.get(answer);
+            let needs_ack = receipt
+                .is_some_and(|receipt| receipt.source != crate::model::ReceiptSource::Assumed);
+            if !own_ask && (decision.pending_pivot || !needs_ack) {
+                continue;
             }
+            answers.push(WaitingAnswer {
+                ask: decision.id.clone(),
+                answer: answer.clone(),
+                needs_ack,
+                node: decision.node.clone(),
+                label: receipt
+                    .map(|receipt| receipt.chose.label.clone())
+                    .unwrap_or_default(),
+                own_answer: receipt.and_then(|receipt| receipt.own_answer.clone()),
+                route,
+            });
         }
         pending_asks.sort();
-        waiting_answers
-            .sort_by(|left, right| (&left.ask, &left.answer).cmp(&(&right.ask, &right.answer)));
-        owed_answers
-            .sort_by(|left, right| (&left.ask, &left.answer).cmp(&(&right.ask, &right.answer)));
+        answers.sort_by(|left, right| (&left.ask, &left.answer).cmp(&(&right.ask, &right.answer)));
         let runnable = attention::runnable_nodes(session, state);
         let pending_reviews = crate::verdict::pending_reviews(state, session);
-        let rules = self.rules(project, false)?;
-        let (packets, _, _) = self.inbox(project, session, None, false)?;
-        Ok(LoopStatus {
+        let mut rules = Vec::new();
+        for rule in state.rules.iter().filter(|rule| rule.value.enabled) {
+            rules.push(RuleRecord {
+                rule: rule.value.clone(),
+                event_id: crate::index::query::rule_source_in(
+                    &fresh.resolution.ordered,
+                    project,
+                    rule.value.rule_id.as_str(),
+                )?,
+            });
+        }
+        rules.sort_by(|a, b| a.rule.rule_id.cmp(&b.rule.rule_id));
+        let packets = crate::index::query::inbox_from_state(
+            state,
+            &fresh.events,
+            &fresh.resolution.order_index,
+            project,
+            session,
+            None,
+            now,
+        );
+        let mail = self.mail_inbox(project, state, Some(session));
+        let status = LoopStatus {
             pending_asks,
-            waiting_answers,
-            owed_answers,
+            answers,
             runnable,
             rules,
             packets,
             pending_reviews,
-        })
+            mail,
+        };
+        Ok((fresh, status))
     }
 
-    /// Resolve a project for a harness working directory from local repo links.
-    /// The longest linked repo prefix wins; an unmatched directory is a clear
-    /// context error that names the link command, never a guess.
     pub fn project_for_cwd(&self, cwd: &Path) -> Result<ProjectSlug> {
         let config = Config::load_or_default(self.local.data_root())?;
         config.project_for_cwd(cwd).ok_or_else(|| {
@@ -4278,10 +4661,6 @@ impl Service {
         })
     }
 
-    /// A stable platform-quoted command prefix for hook context.
-    ///
-    /// The first token is the absolute path of the running `agendar` binary: a
-    /// harness shell may not have the development tree or a PATH link.
     pub fn command_prefix(&self, project: &ProjectSlug, session: &SessionId) -> String {
         format!(
             "{} --vault {} --data-dir {} --project {} --session {}",
@@ -4293,8 +4672,6 @@ impl Service {
         )
     }
 
-    /// The local Codex executable used for queue delivery. This is a local
-    /// setting/environment override, never shared Vault state.
     pub fn codex_binary(&self) -> Result<std::path::PathBuf> {
         let config = Config::load_or_default(self.local.data_root())?;
         if let Some(path) = config.codex_bin {
@@ -4307,8 +4684,35 @@ impl Service {
     }
 }
 
-/// Replies answer the latest send-back of the delivery being replaced: there
-/// must be one, and each comment number must name one of its comments.
+fn queried_project<'a>(fresh: &'a Fresh, project: &ProjectSlug) -> Result<&'a ProjectState> {
+    fresh.state.projects.get(project).ok_or_else(|| {
+        AgendarError::new(
+            ErrorCode::NotFound,
+            format!("Project {project} was not found."),
+        )
+    })
+}
+
+fn enabled_rules(
+    state: &ProjectState,
+    ordered: &[crate::model::Event],
+    project: &ProjectSlug,
+) -> Result<Vec<RuleRecord>> {
+    let mut rules = Vec::new();
+    for rule in state.rules.iter().filter(|rule| rule.value.enabled) {
+        rules.push(RuleRecord {
+            rule: rule.value.clone(),
+            event_id: crate::index::query::rule_source_in(
+                ordered,
+                project,
+                rule.value.rule_id.as_str(),
+            )?,
+        });
+    }
+    rules.sort_by(|left, right| left.rule.rule_id.cmp(&right.rule.rule_id));
+    Ok(rules)
+}
+
 fn check_replies(
     state: &ProjectState,
     supersedes: Option<&EventId>,
@@ -4361,9 +4765,24 @@ fn check_replies(
     Ok(())
 }
 
-/// Every BlobRef a demo points at, without inventing a payload.
 fn demo_blobs(demo: &crate::model::Demo) -> Vec<crate::model::BlobRef> {
     demo.blobs()
+}
+
+fn owner_note(note: Option<&str>) -> Result<Option<&str>> {
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    if let Some(note) = note {
+        crate::model::validate::validate_note(note)?;
+    }
+    Ok(note)
+}
+
+fn already_finished(feature: &crate::model::FeatureState, at: String) -> AgendarError {
+    AgendarError::validation_at(
+        at,
+        "already_finished",
+        format!("{} is already finished.", feature.node),
+    )
 }
 
 fn outcome_str(outcome: DeliveredOutcome) -> &'static str {
@@ -4373,14 +4792,6 @@ fn outcome_str(outcome: DeliveredOutcome) -> &'static str {
     }
 }
 
-/// Does a start on this feature repair an already incurred taint?
-///
-/// A repair is an explicit restart of the tainted feature itself: every other
-/// blocker (pause, handoff, an independent open ask, an unresolved upstream)
-/// still applies, and only the owner (or an unowned/finished feature) may
-/// restart it. The reducer — not this admission check — decides whether the
-/// new attempt actually clears the taint, by requiring the current overriding
-/// answer in `refs.basis`.
 fn repair_restart(session: &SessionId, feature: &crate::model::FeatureState) -> bool {
     feature.basis == crate::model::Basis::Tainted
         && !feature.paused
@@ -4392,9 +4803,128 @@ fn repair_restart(session: &SessionId, feature: &crate::model::FeatureState) -> 
             || feature.progress.is_terminal())
 }
 
-/// The refusal for a start on a step another agent holds (its claim is held
-/// or stalled, not free): only that agent's own conversation continues it by
-/// itself; this one asks the owner on the step, and the answer lets it start.
+fn upstream_reason(state: &ProjectState, upstream: &NodePath) -> String {
+    let Some(step) = state.features.get(upstream) else {
+        return format!("{upstream} is not declared");
+    };
+    if step.basis == crate::model::Basis::Tainted {
+        return format!("{upstream} rests on an answer that changed and needs rework");
+    }
+    match step.progress {
+        Progress::Planned => format!("{upstream} is planned, not started"),
+        Progress::Doing if step.phase == Some(crate::model::state::Phase::InReview) => {
+            format!("{upstream} is delivered and waits for the owner's review (accept)")
+        }
+        Progress::Doing => format!("{upstream} is still in progress"),
+        Progress::Done => format!(
+            "{upstream} is done and waits for the owner's review (accept its delivery, or verify it)"
+        ),
+        Progress::Verified => format!("{upstream} is verified but not yet accepted"),
+        Progress::Dropped => {
+            format!("{upstream} was dropped: patch depends_on (feature declare) or ask the owner")
+        }
+    }
+}
+
+fn not_runnable(
+    state: &ProjectState,
+    session: &SessionId,
+    feature: &crate::model::FeatureState,
+) -> AgendarError {
+    let node = &feature.node;
+    let error = |message: String, detail: &str, hint: String| {
+        AgendarError::new(ErrorCode::Policy, message)
+            .with_detail(detail)
+            .with_hint(hint)
+    };
+    if feature.paused {
+        return error(
+            format!("{node} is paused by the owner."),
+            "paused",
+            "Nothing starts it until the owner resumes it; start another step from board's runnable list.".to_owned(),
+        );
+    }
+    let upstreams: Vec<NodePath> = feature
+        .waits_on
+        .iter()
+        .filter_map(|id| id.as_str().strip_prefix("feature:"))
+        .filter_map(|path| NodePath::parse(path).ok())
+        .collect();
+    let questions: Vec<&str> = feature
+        .waits_on
+        .iter()
+        .filter_map(|id| id.as_str().strip_prefix("decision:"))
+        .collect();
+    if feature.gate == Gate::AwaitingUpstream || (!upstreams.is_empty() && questions.is_empty()) {
+        let reasons: Vec<String> = upstreams
+            .iter()
+            .map(|upstream| upstream_reason(state, upstream))
+            .collect();
+        let names: Vec<&str> = upstreams.iter().map(NodePath::as_str).collect();
+        return error(
+            format!(
+                "{node} waits on its upstream step{} {} (gate awaiting_upstream): {}.",
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", "),
+                if reasons.is_empty() {
+                    "an upstream step is not finished".to_owned()
+                } else {
+                    reasons.join("; ")
+                }
+            ),
+            "awaiting_upstream",
+            "It starts once every upstream step is accepted by the owner (or verified). \
+             Start another step from board's runnable list meanwhile; nothing for this \
+             step is owed."
+                .to_owned(),
+        );
+    }
+    if !questions.is_empty() {
+        return error(
+            format!(
+                "{node} waits on the owner's answer to {} (gate awaiting_decision).",
+                questions.join(", ")
+            ),
+            "awaiting_decision",
+            format!(
+                "Wait for it ({} wait {}), then start with --applies <answer_id>; or start another step from board's runnable list.",
+                cli_token(),
+                questions[0]
+            ),
+        );
+    }
+    if feature.handoff_pending {
+        return error(
+            format!("{node} is being handed off by the owner."),
+            "handoff_pending",
+            "Only the agent the hand-off names may start it; start another step from board's runnable list.".to_owned(),
+        );
+    }
+    if feature.progress.is_terminal() {
+        return error(
+            format!(
+                "{node} is {}; only the agent whose attempt it was may restart it.",
+                feature.progress.as_str()
+            ),
+            "not_runnable",
+            "Start another step from board's runnable list, or declare a new step for new work."
+                .to_owned(),
+        );
+    }
+    match feature.session.as_ref().filter(|owner| *owner != session) {
+        Some(owner) if feature.progress == Progress::Doing => error(
+            format!("{node} is held by another agent (session {owner})."),
+            "not_runnable",
+            "Wait for that agent to finish, or ask the owner to let you continue it (ask --node <step> --takeover).".to_owned(),
+        ),
+        _ => error(
+            format!("{node} is not runnable for this session (gate {}).", feature.gate.as_str()),
+            "not_runnable",
+            "Read board for the step's gate and waits_on, then start another runnable step.".to_owned(),
+        ),
+    }
+}
+
 fn held_by_another(
     state: &ProjectState,
     session: &SessionId,
@@ -4402,8 +4932,6 @@ fn held_by_another(
     now: UtcTime,
 ) -> Option<AgendarError> {
     let holder = feature.session.as_ref().filter(|owner| *owner != session)?;
-    // Delivered and waiting for the owner: no answer to a takeover question
-    // passes a review.
     if feature.progress == Progress::Doing
         && feature.phase == Some(crate::model::state::Phase::InReview)
     {
@@ -4437,7 +4965,6 @@ fn held_by_another(
         format!("{node} is held by another agent (session {holder}); it is not free yet."),
     )
     .with_detail("held_by_another_agent");
-    // A takeover question on the step is already open: wait for it.
     let open = state.decisions.values().find(|decision| {
         &decision.node == node
             && decision.lifecycle == DecisionLifecycle::Open
@@ -4477,8 +5004,6 @@ fn held_by_another(
     )))
 }
 
-/// `attempt_not_current`, with a pointer to the board when another session
-/// took the attempt over.
 fn not_current(feature: &crate::model::FeatureState, attempt: &EventId) -> AgendarError {
     let error = AgendarError::validation_at(
         "/attempt",
@@ -4491,8 +5016,6 @@ fn not_current(feature: &crate::model::FeatureState, attempt: &EventId) -> Agend
     }
 }
 
-/// The hint for an agent whose attempt another session took over after its
-/// claim ended: stop, and read why on the board.
 fn taken_over_hint(feature: &crate::model::FeatureState, attempt: &EventId) -> Option<String> {
     let from = feature.taken_from.as_ref()?;
     if &from.attempt != attempt {
@@ -4512,9 +5035,6 @@ fn taken_over_hint(feature: &crate::model::FeatureState, attempt: &EventId) -> O
     ))
 }
 
-/// The latest event of each writer stream of `session` in `project`: citing
-/// them puts everything that session wrote here (as this host saw it) in a
-/// start's causal past.
 fn stream_heads(
     ordered: &[crate::model::event::Event],
     project: &ProjectSlug,
@@ -4535,12 +5055,6 @@ fn stream_heads(
     heads.into_values().map(|(_, id)| id).collect()
 }
 
-/// The causal basis a start on `node` must cite.
-///
-/// It is every unresolved assumption receipt of this feature and of its accepted
-/// transitive upstreams, plus the overriding answer that tainted any of them.
-/// Citing the override is what repairs that feature's own taint; citing the
-/// assumptions is what inherits the remaining speculation.
 fn start_basis(state: &ProjectState, node: &NodePath) -> Vec<EventId> {
     let adjacency = attention::adjacency(state);
     let mut relevant: BTreeSet<NodePath> = crate::reduce::graph::ancestors(&adjacency, node)
@@ -4572,11 +5086,6 @@ fn cancelled_error() -> AgendarError {
         .with_hint("The pending decision is unaffected.")
 }
 
-/// The absolute path used in command instructions.
-///
-/// `AGENDAR_CLI_PATH` exists for the app bundle and tests; otherwise the
-/// running executable is the truth. A bare `agendar` is only a last-resort
-/// string when the platform cannot report the current executable.
 fn default_cli_path() -> std::path::PathBuf {
     if let Some(value) = std::env::var_os("AGENDAR_CLI_PATH") {
         return std::path::PathBuf::from(value);
@@ -4584,7 +5093,6 @@ fn default_cli_path() -> std::path::PathBuf {
     std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("agendar"))
 }
 
-/// A stale mutation precondition: the caller must refresh before acting.
 fn stale_token(message: &str, detail: &str) -> AgendarError {
     AgendarError::new(ErrorCode::StaleAnswer, message.to_owned())
         .with_detail(detail)
@@ -4603,18 +5111,23 @@ fn validate_project_patch(patch: &ProjectDeclared) -> Result<()> {
             "The patch must contain at least one editable field.",
         ));
     }
+    let limit = crate::model::validate::grace;
+    use crate::model::validate::limits;
     if let Some(title) = &patch.title
-        && (char_len(title) == 0 || char_len(title) > 80)
+        && (char_len(title) == 0 || char_len(title) > limit(limits::PROJECT_TITLE))
     {
         return Err(AgendarError::validation_at(
             "/patch/title",
             "title_length",
-            "A project title must be 1..=80 characters.",
+            format!(
+                "A project title must be 1..={} characters.",
+                limit(limits::PROJECT_TITLE)
+            ),
         ));
     }
     for (field, value, max) in [
-        ("brief", &patch.brief, 160usize),
-        ("goal", &patch.goal, 160usize),
+        ("brief", &patch.brief, limit(limits::PROJECT_BRIEF)),
+        ("goal", &patch.goal, limit(limits::PROJECT_GOAL)),
     ] {
         if let Some(value) = value
             && (char_len(value) == 0 || char_len(value) > max)
@@ -4646,13 +5159,37 @@ fn validate_feature_patch(patch: &PlanFeature) -> Result<()> {
             "The patch must contain at least one editable field.",
         ));
     }
+    let title_max = crate::model::validate::grace(crate::model::validate::limits::FEATURE_TITLE);
     if let Some(title) = &patch.title
-        && (char_len(title) == 0 || char_len(title) > 80)
+        && (char_len(title) == 0 || char_len(title) > title_max)
     {
         return Err(AgendarError::validation_at(
             "/patch/title",
             "title_length",
-            "A feature title must be 1..=80 characters.",
+            format!("A feature title must be 1..={title_max} characters."),
+        ));
+    }
+    if let Some(watch_for) = &patch.watch_for {
+        let watch_for_max =
+            crate::model::validate::grace(crate::model::validate::limits::FEATURE_WATCH_FOR);
+        if char_len(watch_for) == 0 || char_len(watch_for) > watch_for_max {
+            return Err(AgendarError::validation_at(
+                "/patch/watch_for",
+                "watch_for_length",
+                format!("watch_for must be 1..={watch_for_max} characters."),
+            ));
+        }
+    }
+    if let Some(heartbeat_s) = patch.heartbeat_s
+        && (heartbeat_s == 0 || heartbeat_s > crate::model::ids::MAX_SECONDS)
+    {
+        return Err(AgendarError::validation_at(
+            "/patch/heartbeat_s",
+            "heartbeat_range",
+            format!(
+                "heartbeat_s must be 1..={}.",
+                crate::model::ids::MAX_SECONDS
+            ),
         ));
     }
     if let Some(priority) = patch.priority
@@ -4732,13 +5269,21 @@ fn patched_feature_fields(patch: &PlanFeature) -> Vec<&'static str> {
     if patch.handoff.is_some() {
         fields.push("handoff");
     }
+    if patch.kind.is_some() {
+        fields.push("kind");
+    }
+    if patch.watch_for.is_some() {
+        fields.push("watch_for");
+    }
+    if patch.heartbeat_s.is_some() {
+        fields.push("heartbeat_s");
+    }
     if patch.depends_on.is_some() {
         fields.push("depends_on");
     }
     fields
 }
 
-/// The caller must echo exactly the revisions of the patched fields.
 fn check_expected(
     patched: &[&str],
     expected: &BTreeMap<String, Sha256>,
@@ -4766,26 +5311,23 @@ fn check_expected(
     Ok(())
 }
 
-/// The project header every board page starts with.
 fn board_project(state: &crate::model::state::ProjectState) -> Value {
     json!({
         "slug": state.summary.slug,
         "declared": !state.summary.goal.is_empty(),
         "title": state.summary.title,
         "goal": state.summary.goal,
+        "glyph": state.summary.glyph,
+        "has_icon": state.summary.icon.is_some(),
     })
 }
 
-/// Longest note a free step carries on the board.
 const FREE_NOTE_CHARS: usize = 160;
 
-/// A free step on the board: the node, the session that left it, its last
-/// word and the last note on its attempt (a pulse message, else the start
-/// note), cut short.
-fn free_step(
+fn last_free_note(
     ordered: &[crate::model::event::Event],
     feature: &crate::model::state::FeatureState,
-) -> Value {
+) -> Option<String> {
     let note = feature.attempt.as_ref().and_then(|attempt| {
         ordered.iter().rev().find_map(|event| match &event.payload {
             EventPayload::Pulse(body)
@@ -4800,26 +5342,69 @@ fn free_step(
             _ => None,
         })
     });
-    let note = note.map(|note: String| {
+    note.map(|note: String| {
         if note.chars().count() > FREE_NOTE_CHARS {
             let cut: String = note.chars().take(FREE_NOTE_CHARS - 1).collect();
             format!("{cut}…")
         } else {
             note
         }
+    })
+}
+
+fn free_step(
+    ordered: &[crate::model::event::Event],
+    feature: &crate::model::state::FeatureState,
+    as_of: UtcTime,
+    runnable: bool,
+    applies: Option<&Value>,
+) -> Value {
+    let note = last_free_note(ordered, feature);
+    let abandoned_for = feature.claim.as_ref().map(|claim| {
+        let secs =
+            u64::try_from((as_of.millis() - claim.since.millis()).max(0) / 1000).unwrap_or(0);
+        crate::reduce::nudges::short_duration(secs)
     });
     let mut step = json!({
         "node": feature.node,
+        "title": feature.title,
+        "attempt": feature.attempt,
         "from": feature.session,
         "last_word": feature.claim.as_ref().map(|claim| claim.last_word),
+        "abandoned_for": abandoned_for,
+        "runnable": runnable,
     });
+    if let (Some(applies), Some(object)) = (applies, step.as_object_mut()) {
+        object.insert("applies".into(), applies.clone());
+    }
     if let (Some(note), Some(object)) = (note, step.as_object_mut()) {
         object.insert("note".into(), Value::from(note));
     }
     step
 }
 
-/// One step in full board form, with its owner as `session` sees it.
+fn with_links(mut row: Value, session: &crate::model::state::SessionState) -> Value {
+    let Some(object) = row.as_object_mut() else {
+        return row;
+    };
+    if session.role != crate::model::state::SessionRole::Solo {
+        object.insert("role".into(), json!(session.role));
+    }
+    if let Some(parent) = &session.parent {
+        object.insert("parent".into(), json!(parent));
+    }
+    if !session.children.is_empty() {
+        object.insert("children".into(), json!(session.children));
+    }
+    if let Some(model) = &session.model {
+        object.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = &session.effort {
+        object.insert("effort".into(), json!(effort));
+    }
+    row
+}
+
 fn board_step(
     state: &crate::model::state::ProjectState,
     session: Option<&SessionId>,
@@ -4846,34 +5431,71 @@ fn board_step(
         "depends_on": feature.depends_on,
         "owner": owner,
     });
-    // Only agents wrote it and nobody touched it for 14 days: the owner's app
-    // folds it. Still work left.
-    if let (true, Some(object)) = (feature.untouched, step.as_object_mut()) {
-        object.insert("untouched".into(), Value::Bool(true));
+    if let Some(object) = step.as_object_mut() {
+        if feature.untouched {
+            object.insert("untouched".into(), Value::Bool(true));
+        }
+        if feature.kind.is_watch() {
+            object.insert("kind".into(), Value::from(feature.kind.as_str()));
+            if let Some(watch_for) = &feature.watch_for {
+                object.insert("watch_for".into(), Value::from(watch_for.clone()));
+            }
+            if let Some(heartbeat_s) = feature.heartbeat_s {
+                object.insert("heartbeat_s".into(), Value::from(heartbeat_s));
+            }
+            if let Some(watching_since) = feature.watching_since {
+                object.insert("watching_since".into(), json!(watching_since));
+            }
+        }
     }
     crate::board::dropped_by(feature, &mut step);
     step
 }
 
-/// The shell-quoted absolute CLI token used in printed instructions.
-pub fn cli_token() -> String {
+static CLI_CONTEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_cli_context(vault: Option<&Path>, data_dir: Option<&Path>, project: Option<&str>) {
+    let mut context = String::new();
+    for (flag, value) in [
+        (
+            "--vault",
+            vault.map(|path| path.to_string_lossy().into_owned()),
+        ),
+        (
+            "--data-dir",
+            data_dir.map(|path| path.to_string_lossy().into_owned()),
+        ),
+        ("--project", project.map(str::to_owned)),
+    ] {
+        if let Some(value) = value {
+            context.push_str(&format!(" {flag} {}", shell_quote(&value)));
+        }
+    }
+    let _ = CLI_CONTEXT.set(context);
+}
+
+pub fn cli_base_token() -> String {
     shell_quote(&default_cli_path().to_string_lossy())
 }
 
-/// Quote one value for the platform shell. Values are runtime-local and never
-/// committed; the result is directly pasteable into the harness context.
+pub fn cli_token() -> String {
+    format!(
+        "{}{}",
+        cli_base_token(),
+        CLI_CONTEXT.get().map(String::as_str).unwrap_or_default()
+    )
+}
+
 #[cfg(windows)]
 pub fn shell_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\\\""))
 }
 
-/// Quote one value for the platform shell (POSIX single-quote form).
 #[cfg(not(windows))]
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// A simple BFS over upstream → downstream edges.
 fn reachable(
     adjacency: &BTreeMap<NodePath, BTreeSet<NodePath>>,
     from: &NodePath,

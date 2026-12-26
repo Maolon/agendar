@@ -1,12 +1,3 @@
-//! Reducer scaling benchmark (ignored; run in release):
-//! `cargo test --release -p agendar-core --test reduce_scaling -- --ignored --nocapture`
-//!
-//! One synthetic project (`workload/mod.rs`) with a dependency chain,
-//! re-planned dependencies, a rejected cycle, sessions that turn over, asks
-//! with answers and acks, answer deliveries, deliveries with observations and
-//! reviews. It prints the reduce time at about 1.5k, 6k and 24k events per project, plus a digest of
-//! the canonical state so a refactor can be checked for identical output.
-
 mod support;
 mod workload;
 
@@ -36,7 +27,6 @@ fn reduce_scales_near_linearly_per_project() {
     for features in sizes {
         let (events, as_of) = workload::workload(&workload::Shape::bench(features, deep));
         let ctx = ReduceContext { as_of };
-        // Best of three runs: the shape of the growth is the result, not noise.
         let mut resolve_ms = f64::MAX;
         let mut reduce_ms = f64::MAX;
         let mut state = None;

@@ -25,8 +25,6 @@ function renderProject(client: FakeClient) {
       },
     },
   };
-  // One published feature node: selecting it reveals its editor, exactly as a
-  // human reaches it on the graph.
   client.graph = makeGraph({
     nodes: [
       {

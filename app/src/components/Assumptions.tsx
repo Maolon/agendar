@@ -1,15 +1,6 @@
-/**
- * Assumption strip: what the agent assumed, how long ago, what is
- * built on it, and the two human moves — confirm the assumed option, or
- * override it after seeing which features will be marked for rework.
- *
- * Both moves are the existing answer path (`prepare_answer` → `answer_decision`)
- * on the same decision; nothing here decides anything locally.
- */
-
 import { tx } from "../i18n";
 import { useState } from "react";
-import { cardRisk, guardFor } from "../api/format";
+import { decisionGuard } from "../api/format";
 import type { DecisionState, ProjectState } from "../api/types";
 import { useAnswerState, type AnswerAction } from "../state/answer";
 import {
@@ -26,15 +17,9 @@ interface AssumptionsProps {
   anchor: string;
   canMutate: boolean;
   action: AnswerAction;
-  /** Restrict the strip to one decision (the decision view). */
   only?: string;
 }
 
-/**
- * Every unresolved assumption in the project, or only the one behind `only`.
- * The component renders nothing when there is nothing to confirm, so a card
- * without an assumption is unchanged.
- */
 export function Assumptions({ project, anchor, canMutate, action, only }: AssumptionsProps) {
   const state = useAnswerState(action);
   const assumptions = liveAssumptions(project, anchor).filter(
@@ -50,7 +35,7 @@ export function Assumptions({ project, anchor, canMutate, action, only }: Assump
           project={project}
           canMutate={canMutate}
           action={action}
-          pending={state.pending}
+          pending={state.pending || action.isAnswered(assumption.decision)}
           confirmAsk={state.ask}
           confirmLabel={state.confirm?.label ?? null}
         />
@@ -71,7 +56,6 @@ interface RowProps {
   canMutate: boolean;
   action: AnswerAction;
   pending: boolean;
-  /** Ask whose confirmation is currently armed, if any. */
   confirmAsk: string | null;
   confirmLabel: string | null;
 }
@@ -86,13 +70,12 @@ function AssumptionRow({
   confirmLabel,
 }: RowProps) {
   const [overrideId, setOverrideId] = useState<string | null>(null);
-  /** Option this row submitted last, so the echoed confirm re-sends the same one. */
   const [chosenId, setChosenId] = useState<string | null>(null);
   const decision: DecisionState = assumption.decision;
   const targets = reworkTargets(assumption);
   const titles = featureTitles(project, targets);
   const override = assumption.alternatives.find((option) => option.id === overrideId);
-  const guard = guardFor(cardRisk(decision.card));
+  const guard = decisionGuard(decision);
   const disabled = !canMutate || pending;
   const armed = confirmAsk === decision.id && confirmLabel !== null;
   const armedOption =

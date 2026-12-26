@@ -50,7 +50,6 @@ describe("redelivery comparisons", () => {
     );
     expect(delta.marks).toEqual(["same", "new", "same"]);
     expect(delta.dropped).toBe(1);
-    // One previous copy matches one current copy.
     expect(compareDemos([shot(4), shot(4)], [shot(4)])).toEqual({ marks: ["same", "new"], dropped: 0 });
   });
 
@@ -80,7 +79,6 @@ describe("redelivery comparisons", () => {
       ["comment", 1, "Here", undefined],
       ["comment", 2, "There", "Moved"],
     ]);
-    // Without a reason, an overall reply is its own row.
     const bare = sinceRows({ ...note, reason: undefined }, [{ text: "Note" }]);
     expect(bare.at(-1)).toMatchObject({ kind: "note", reply: "Note" });
   });
@@ -175,17 +173,14 @@ describe("redelivery page", () => {
     expect(within(section).getByText("Transcript 1, line 2")).toBeInTheDocument();
     expect(within(section).getByText("2 The Prince")).toBeInTheDocument();
     expect(within(section).getByText("Sorted by year now")).toBeInTheDocument();
-    // The reason and comment 2 have no reply.
     expect(within(section).getAllByText("No reply")).toHaveLength(2);
 
-    // The transcript is new; the screenshot is the same bytes and folds.
     expect(screen.getAllByText("New").length).toBeGreaterThan(0);
     const same = screen.getByRole("button", { name: /Same as before/ });
     expect(same).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(same);
     expect(same).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("1 earlier demo dropped")).toBeInTheDocument();
-    // Disclosure: "Old claim" was removed, struck through.
     expect(screen.getByText("Old claim").tagName).toBe("DEL");
 
     await userEvent.click(within(section).getByRole("button", { name: "Previous version" }));
@@ -227,15 +222,12 @@ describe("previous version with its send-back comments", () => {
     const section = setup();
     await userEvent.click(section.getByRole("button", { name: "Previous version" }));
     const dialog = within(screen.getByRole("dialog", { name: "Previous version: search-v1" }));
-    // The transcript line carries its comment under it.
     const note = await dialog.findByRole("note", { name: "Comment 1" });
     expect(note).toHaveTextContent("Wrong order");
     expect(note).not.toHaveClass("hot");
     expect(note.closest(".term-line")).toHaveTextContent("2 The Prince");
-    // The screenshot shows its area, and lists the comment under it.
     await waitFor(() => expect(document.querySelector(".rd-prev .cm-area")).not.toBeNull());
     expect(dialog.getByRole("button", { name: /Cut off/ })).toBeInTheDocument();
-    // Nothing can be added, edited or removed.
     expect(dialog.queryByRole("button", { name: /^Comment on/ })).toBeNull();
     expect(dialog.queryByRole("button", { name: /^Remove comment/ })).toBeNull();
     expect(dialog.getByRole("button", { name: "Close the previous version" })).toHaveFocus();
@@ -265,14 +257,11 @@ describe("previous version with its send-back comments", () => {
     const viewer = within(await screen.findByRole("dialog", { name: "Previous version: x" }));
     expect(viewer.getByRole("button", { name: "Comment 2", pressed: true })).toBeInTheDocument();
     expect(viewer.getByRole("group", { name: "Comment 2" })).toHaveTextContent("Cut off");
-    // Read-only: no Mark tool, no Edit or Delete.
     expect(viewer.queryByRole("button", { name: "Mark" })).toBeNull();
     expect(viewer.queryByRole("button", { name: "Delete" })).toBeNull();
-    // Escape deselects, then closes the viewer; the previous version stays.
     await userEvent.keyboard("{Escape}{Escape}");
     expect(screen.queryByRole("dialog", { name: "Previous version: x" })).toBeNull();
     const dialog = within(screen.getByRole("dialog", { name: "Previous version: search-v1" }));
-    // From there the comment under the screenshot opens the viewer again.
     await userEvent.click(dialog.getByRole("button", { name: /Cut off/ }));
     expect(await screen.findByRole("dialog", { name: "Previous version: x" })).toBeInTheDocument();
   });

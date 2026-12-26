@@ -1,12 +1,3 @@
-//! The owner drops a step directly (`plan.dropped`, written by the operator).
-//!
-//! The step ends exactly as after an agent's `work.progress dropped`, plus
-//! who dropped it. The owner's drop outranks whatever an agent reported
-//! without having seen it, wherever the two fall in the causal order and in
-//! whatever order hosts receive them; only a start that follows the drop
-//! reopens the step. The reducer tests build events in memory; the service
-//! tests use a temporary Vault and data root.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -30,12 +21,9 @@ use agendar_core::vault::{Clock as _, SystemClock};
 use serde_json::{Value, json};
 
 const P: &str = "p";
-/// An agent on the owner's computer (host 1).
 const S1: &str = "00000000000000000000000101";
-/// An agent on another computer (host 2).
 const S2: &str = "00000000000000000000000102";
 const OPERATOR: &str = "h-00000000000000000000000001/operator";
-/// The owner at a second computer.
 const OPERATOR_3: &str = "h-00000000000000000000000003/operator";
 const MIN: i64 = 60;
 const HOUR: i64 = 60 * MIN;
@@ -96,8 +84,6 @@ struct World {
 }
 
 impl World {
-    /// A declared project with steps `a` and `b` (`b` depends on `a`) and
-    /// two registered sessions.
     fn new() -> Self {
         let mut world = Self {
             events: Vec::new(),
@@ -147,7 +133,6 @@ impl World {
         event
     }
 
-    /// The owner drops `step`.
     fn owner_drop(&mut self, step: &str, s: i64) -> u64 {
         self.owner_drop_from(OPERATOR, step, s)
     }
@@ -223,7 +208,6 @@ impl World {
     }
 }
 
-/// `step` is shown dropped, by the owner's `drop`.
 fn assert_dropped_by_owner(state: &State, name: &str, drop: u64, label: &str) {
     let feature = step(state, name);
     assert_eq!(feature.progress, Progress::Dropped, "{label}: progress");
@@ -237,7 +221,6 @@ fn assert_dropped_by_owner(state: &State, name: &str, drop: u64, label: &str) {
     assert!(feature.correction.is_none(), "{label}: no correction");
 }
 
-/// Every arrival order of the same events reduces to the same state.
 fn assert_any_arrival_order(events: &[Event], s: i64) -> State {
     let expected = reduce_at(events, s);
     let text = canonical_json(&serde_json::to_value(&expected).expect("state"));
@@ -260,7 +243,6 @@ fn assert_any_arrival_order(events: &[Event], s: i64) -> State {
     expected
 }
 
-/// The owner's state of `name` equals the agent's, but for who dropped it.
 fn assert_same_as_agent_drop(owners: &State, agents: &State, name: &str) {
     let mut expected = step(agents, name).clone();
     assert!(
@@ -270,10 +252,6 @@ fn assert_same_as_agent_drop(owners: &State, agents: &State, name: &str) {
     expected.owner_drop = step(owners, name).owner_drop.clone();
     assert_eq!(step(owners, name), &expected, "{name}");
 }
-
-// ---------------------------------------------------------------------
-// Reduced state
-// ---------------------------------------------------------------------
 
 #[test]
 fn a_planned_step_ends_as_after_an_agents_drop() {
@@ -296,7 +274,6 @@ fn a_planned_step_ends_as_after_an_agents_drop() {
         at(10 * MIN)
     );
     assert_same_as_agent_drop(&owner_state, &agent_state, "a");
-    // Its dependent, the counts (work left) and the agenda are the same.
     assert_eq!(step(&owner_state, "b"), step(&agent_state, "b"));
     assert_eq!(step(&owner_state, "b").gate, Gate::AwaitingUpstream);
     assert_eq!(
@@ -311,7 +288,6 @@ fn a_planned_step_ends_as_after_an_agents_drop() {
         project(&owner_state).needs_you,
         project(&agent_state).needs_you
     );
-    // A dropped step is never folded as untouched.
     assert!(!step(&reduce_at(&owners.events, 60 * DAY), "a").untouched);
 }
 
@@ -340,9 +316,6 @@ fn a_held_step_ends_its_attempt_and_its_agent_is_told() {
         project(&agent_state).needs_you
     );
 
-    // The agent learns it: its question carries the "on a closed step" label
-    // and `settle` says so; the step is no longer its debt; the plan-change
-    // nudge names the drop once.
     let row = project(&owner_state)
         .needs_you
         .iter()
@@ -376,7 +349,6 @@ fn a_held_step_ends_its_attempt_and_its_agent_is_told() {
         told,
         ["The owner dropped a (Not needed any more.). Stop work on it; read board."]
     );
-    // Another agent is told nothing in `settle`, and after a day neither is S1.
     let other = owed(
         project(&owner_state),
         &owners.events,
@@ -397,9 +369,6 @@ fn a_held_step_ends_its_attempt_and_its_agent_is_told() {
     assert!(debt.yours.is_empty());
 }
 
-/// A step in review may be dropped: the delivery waits for the owner, so the
-/// drop is their verdict on it and the review row leaves the agenda, as when
-/// the agent drops the attempt that delivered.
 #[test]
 fn a_step_in_review_is_dropped_and_its_review_leaves_the_agenda() {
     let mut owners = World::new();
@@ -429,13 +398,6 @@ fn a_step_in_review_is_dropped_and_its_review_leaves_the_agenda() {
     );
 }
 
-// ---------------------------------------------------------------------
-// Owner > agent, in both orders
-// ---------------------------------------------------------------------
-
-/// The agent on host 2 reports on its attempt without having seen the drop.
-/// Its clock may be behind or ahead of the owner's: the reports fall before
-/// or after the drop in the causal order, and the owner wins both times.
 #[test]
 fn the_owners_drop_wins_over_a_concurrent_pulse_and_done_in_both_orders() {
     for (label, report_at) in [("reports before", 8 * MIN), ("reports after", 12 * MIN)] {
@@ -459,7 +421,6 @@ fn the_owners_drop_wins_over_a_concurrent_start_in_both_orders() {
     for (label, start_at) in [("starts before", 8 * MIN), ("starts after", 12 * MIN)] {
         let mut world = World::new();
         let drop = world.owner_drop("a", 10 * MIN);
-        // Host 2 had not received the drop: its start does not cite it.
         let attempt = world.start(S2, "a", start_at, &[]);
         world.pulse(S2, "a", attempt, start_at + MIN);
         let state = assert_any_arrival_order(&world.events, HOUR);
@@ -489,7 +450,6 @@ fn the_owners_drop_wins_over_the_agents_own_drop_in_both_orders() {
         let state = assert_any_arrival_order(&world.events, HOUR);
         assert_dropped_by_owner(&state, "a", drop, label);
     }
-    // The same for a step nobody started.
     for (label, agent_at) in [("agent first", 8 * MIN), ("owner first", 12 * MIN)] {
         let mut world = World::new();
         let drop = world.owner_drop("a", 10 * MIN);
@@ -510,16 +470,11 @@ fn two_drops_by_the_owner_show_one_and_agree_on_every_host() {
     assert_eq!(step(&state, "a").attempt, Some(id(attempt)));
 }
 
-// ---------------------------------------------------------------------
-// Starting again
-// ---------------------------------------------------------------------
-
 #[test]
 fn only_a_start_that_follows_the_drop_reopens_the_step() {
     let mut world = World::new();
     let attempt = world.start(S2, "a", MIN, &[]);
     let drop = world.owner_drop("a", 10 * MIN);
-    // The restart cites the attempt it replaces and the owner's drop.
     let again = world.start(S2, "a", 20 * MIN, &[attempt, drop]);
     let state = assert_any_arrival_order(&world.events, 25 * MIN);
     let feature = step(&state, "a");
@@ -528,9 +483,6 @@ fn only_a_start_that_follows_the_drop_reopens_the_step() {
     assert!(feature.owner_drop.is_none(), "open again");
     assert!(feature.claim.is_some());
 
-    // A start from a host that still had not seen the drop arrives late: it
-    // is closed by the drop and does not replace the live attempt, in either
-    // order.
     for late_at in [15 * MIN, 30 * MIN] {
         let mut late = world.clone();
         let stale = late.start(S1, "a", late_at, &[]);
@@ -549,12 +501,10 @@ fn only_a_start_that_follows_the_drop_reopens_the_step() {
         );
     }
 
-    // A second drop closes the restart too.
     let second = world.owner_drop("a", 50 * MIN);
     let state = assert_any_arrival_order(&world.events, HOUR);
     assert_dropped_by_owner(&state, "a", second, "dropped again");
 
-    // A never-started step: a start that follows the drop brings it back.
     let mut world = World::new();
     let drop = world.owner_drop("b", 10 * MIN);
     let start = world.start(S1, "b", 20 * MIN, &[drop]);
@@ -564,11 +514,6 @@ fn only_a_start_that_follows_the_drop_reopens_the_step() {
     assert!(step(&state, "b").owner_drop.is_none());
 }
 
-// ---------------------------------------------------------------------
-// The drop never makes an agent's event invalid or pending, and the state
-// does not depend on where the agent's event falls in time
-// ---------------------------------------------------------------------
-
 const HELD_BACK: [&str; 5] = [
     "semantic_invalid",
     "missing_reference",
@@ -577,7 +522,6 @@ const HELD_BACK: [&str; 5] = [
     "reference_mismatch",
 ];
 
-/// No event is rejected or left pending.
 fn assert_nothing_held(state: &State, label: &str) {
     let held: Vec<&str> = state
         .diagnostics
@@ -618,7 +562,6 @@ fn assume_eval() -> Value {
     policy
 }
 
-/// Review finding 1: a choice that cites an attempt the owner closed.
 #[test]
 fn a_choice_on_an_attempt_the_owner_closed_is_not_rejected() {
     for kind in ["decision.assumed", "decision.auto"] {
@@ -650,7 +593,6 @@ fn a_choice_on_an_attempt_the_owner_closed_is_not_rejected() {
                 json!({"node": "a", "ask": uid(ask), "attempt": uid(attempt)}),
                 json!({"agent": agent(S2), "option": "a", "reason": "policy", "policy": policy}),
             );
-            // The session goes on writing: its stream must not stall.
             world.push(
                 &writer(S2),
                 14 * MIN,
@@ -675,8 +617,6 @@ fn a_choice_on_an_attempt_the_owner_closed_is_not_rejected() {
     }
 }
 
-/// Review finding 5: a restart written where the drop was not readable yet
-/// cites the attempt that was current there.
 #[test]
 fn a_restart_citing_an_attempt_the_owner_closed_is_not_rejected() {
     let mut world = World::new();
@@ -684,27 +624,23 @@ fn a_restart_citing_an_attempt_the_owner_closed_is_not_rejected() {
     let drop = world.owner_drop("a", 2 * MIN);
     let again = world.start(S1, "a", 4 * MIN, &[first, drop]);
     let word = world.pulse(S1, "a", again, 4 * MIN + 30);
-    // Host 2 cannot read the drop yet: S2 starts, drops and restarts there.
     let unaware = world.start(S2, "a", 5 * MIN, &[]);
     world.status(S2, "a", Some(unaware), "dropped", 5 * MIN + 30);
     let restart = world.start(S2, "a", 6 * MIN, &[unaware, word]);
     world.pulse(S2, "a", restart, 7 * MIN);
     let state = assert_any_arrival_order(&world.events, 10 * MIN);
     assert_nothing_held(&state, "restart on the older host");
-    // It follows the drop through the word it cites: the step is open.
     assert_eq!(step(&state, "a").progress, Progress::Doing);
     assert_eq!(step(&state, "a").attempt, Some(id(restart)));
     assert!(conflict_rows(&state).is_empty());
 }
 
-/// Review finding 2: two drops by the owner, then a restart.
 #[test]
 fn a_restart_after_two_owner_drops_reopens_the_step() {
     let mut world = World::new();
     let attempt = world.start(S1, "a", MIN, &[]);
     let first = world.owner_drop("a", 10 * MIN);
     let second = world.owner_drop_from(OPERATOR_3, "a", 11 * MIN);
-    // Which drop is shown does not depend on when an unaware start falls.
     for unaware_at in [8 * MIN, 14 * MIN] {
         let mut late = world.clone();
         late.start(S2, "a", unaware_at, &[]);
@@ -720,8 +656,6 @@ fn a_restart_after_two_owner_drops_reopens_the_step() {
     assert!(step(&state, "a").owner_drop.is_none());
 }
 
-/// Review finding 4: a start that had not seen the drop, beside the attempt
-/// the owner dropped.
 #[test]
 fn an_unaware_start_neither_takes_the_step_over_nor_asks_who_continues() {
     let mut shown = Vec::new();
@@ -752,7 +686,6 @@ fn an_unaware_start_neither_takes_the_step_over_nor_asks_who_continues() {
     }
     assert_eq!(shown[0], shown[1], "same step and agenda in both orders");
 
-    // A restart that its agent then dropped stays what the step shows.
     for unaware_at in [8 * MIN, 25 * MIN] {
         let mut world = World::new();
         let attempt = world.start(S1, "a", MIN, &[]);
@@ -770,8 +703,6 @@ fn an_unaware_start_neither_takes_the_step_over_nor_asks_who_continues() {
     }
 }
 
-/// Review finding 3: what a report on an attempt the owner closed
-/// contributes is the same wherever it falls in time.
 #[test]
 fn a_report_on_an_attempt_the_owner_closed_counts_the_same_in_both_orders() {
     for status in ["done", "dropped"] {
@@ -815,7 +746,6 @@ fn a_report_on_an_attempt_the_owner_closed_counts_the_same_in_both_orders() {
             "{status}: the answer counts as applied"
         );
     }
-    // The agent's drop of a step nobody started, beside the owner's.
     let mut shown = Vec::new();
     for agent_at in [8 * MIN, 12 * MIN] {
         let mut world = World::new();
@@ -826,7 +756,6 @@ fn a_report_on_an_attempt_the_owner_closed_counts_the_same_in_both_orders() {
     assert_eq!(shown[0], shown[1], "same diagnostics in both orders");
 }
 
-/// Review finding 6: the header statistics after the step was restarted.
 #[test]
 fn a_done_on_an_attempt_the_owner_dropped_is_never_a_finished_step() {
     for done_at in [5 * MIN, 8 * MIN] {
@@ -846,8 +775,6 @@ fn a_done_on_an_attempt_the_owner_dropped_is_never_a_finished_step() {
         world.status(S1, "a", Some(again), "done", 20 * MIN);
         assert_eq!(count(&world), 1, "only the restart's own done counts");
     }
-    // Finished and started again before the owner's drop: that work stays
-    // finished history; only the attempt the owner dropped does not count.
     let mut world = World::new();
     let first = world.start(S1, "a", MIN, &[]);
     world.status(S1, "a", Some(first), "done", 5 * MIN);
@@ -859,10 +786,6 @@ fn a_done_on_an_attempt_the_owner_dropped_is_never_a_finished_step() {
     let stats = agendar_core::reduce::stats::build(project(&state), &world.events, at(HOUR));
     assert_eq!(stats.finished_24h, 1);
 }
-
-// ---------------------------------------------------------------------
-// The service call
-// ---------------------------------------------------------------------
 
 struct Host {
     service: Service,
@@ -893,7 +816,6 @@ fn files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Copy every Vault event file from one copy to another in the given order.
 fn sync(from: &Path, to: &Path, reverse: bool) {
     let mut paths = Vec::new();
     files(from, &from.join("projects"), &mut paths);
@@ -919,6 +841,7 @@ fn register(service: &Service, repo: &Path, name: &str) -> SessionId {
             pid,
             process_start: process_identity(pid).expect("process identity"),
             repo_root: repo.to_path_buf(),
+            terminal_id: None,
         },
     )
     .expect("register")
@@ -996,7 +919,7 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
             &slug(),
             &mine,
             &node("plan/done"),
-            &done,
+            Some(&done),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -1007,7 +930,6 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
         .drop_unstarted(&slug(), &mine, &node("plan/gone"), None, None)
         .expect("agent drop");
 
-    // One bad node refuses the whole list, before anything is written.
     let before = events(service).len();
     let refused = |nodes: &[&str]| {
         let nodes: Vec<NodePath> = nodes.iter().map(|name| node(name)).collect();
@@ -1037,7 +959,6 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
     assert_eq!(events(service).len(), before, "nothing was written");
     assert_eq!(feature(service, "plan/idle").progress, Progress::Planned);
 
-    // The list: one operator line per step.
     let ids = service
         .drop_steps(
             &slug(),
@@ -1066,7 +987,6 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
         Some("already_dropped")
     );
 
-    // The board and `settle` say who dropped it; the nudge is shown once.
     let board = service
         .board(&slug(), Some(&mine), false, &BoardView::All)
         .expect("board");
@@ -1122,9 +1042,6 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
     let (nudges, _) = service.plan_nudges(&slug(), &mine, false).expect("nudges");
     assert!(nudges.is_empty(), "told once");
 
-    // Starting again follows the rules after an agent's drop: only the
-    // session whose attempt was dropped may restart it, and a step nobody
-    // started is not startable. Its start cites the owner's drop.
     for (who, name) in [(&other, "plan/held"), (&mine, "plan/idle")] {
         let error = service
             .progress_started(&slug(), who, &node(name), eta(), None, None)
@@ -1144,8 +1061,6 @@ fn one_call_drops_a_list_and_writes_nothing_when_one_node_is_refused() {
     assert_eq!(restart.refs.causes, vec![held, ids[1].clone()]);
 }
 
-/// The owner drops the same step at two computers; the agent's host receives
-/// both. Its restart cites both drops and reopens the step on every host.
 #[test]
 fn a_restart_through_the_service_follows_every_drop_it_has_seen() {
     let temp = tempfile::tempdir().expect("temp");
@@ -1185,7 +1100,6 @@ fn a_restart_through_the_service_follows_every_drop_it_has_seen() {
     for drop in &drops {
         assert!(restart.refs.causes.contains(drop), "cites {drop}");
     }
-    // The agent host holds every file in full: copy from it last.
     for owner in &owners {
         sync(&agent_host.vault, &owner.vault, true);
     }
@@ -1197,9 +1111,6 @@ fn a_restart_through_the_service_follows_every_drop_it_has_seen() {
     }
 }
 
-/// Three copies of one Vault. The owner drops the step at host A while the
-/// agent at host B, which has not received the drop, reports on its attempt.
-/// Whatever order the files arrive in, every host shows the owner's drop.
 #[test]
 fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
     let temp = tempfile::tempdir().expect("temp");
@@ -1219,7 +1130,6 @@ fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
         .expect("drop")
         .remove(0);
 
-    // Host B goes on without the drop: a pulse, then done.
     agent_host
         .service
         .pulse(
@@ -1239,7 +1149,7 @@ fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
             &slug(),
             &mine,
             &node("core/wake"),
-            &attempt,
+            Some(&attempt),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -1252,7 +1162,6 @@ fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
         "host B has not received the drop"
     );
 
-    // A third copy receives B's files first, then A's, in reverse order.
     let third = init(root, "c", Some(&agent_host.vault));
     sync(&agent_host.vault, &third.vault, true);
     assert_eq!(
@@ -1274,7 +1183,6 @@ fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
     assert_eq!(shown.progress, Progress::Dropped);
     assert_eq!(shown.owner_drop.as_ref().expect("owner").event, drop);
     assert_eq!(shown.attempt, Some(attempt));
-    // Host B's agent is told on its own host.
     let (settle, _) = agent_host
         .service
         .settle(&slug(), &mine, false)
@@ -1282,9 +1190,6 @@ fn hosts_converge_on_the_owners_drop_in_any_arrival_order() {
     assert_eq!(settle["dropped_by_owner"][0]["node"], "core/wake");
 }
 
-/// Prints the demo transcript:
-/// `cargo test -p agendar-core --test owner_drop demo_transcript -- --ignored --nocapture`.
-/// With `AGENDAR_OD_DEMO_DIR` set, the Vault is left in that directory.
 #[test]
 #[ignore = "demo transcript"]
 fn demo_transcript() {
@@ -1309,7 +1214,7 @@ fn demo_transcript() {
             &slug(),
             &two,
             &node("plan/done"),
-            &done,
+            Some(&done),
             WorkStatus::Done,
             Vec::new(),
             None,

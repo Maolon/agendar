@@ -1,10 +1,3 @@
-//! Assumptions, taint repair and pivot delivery through the real service.
-//!
-//! Every test uses a temporary Vault and data root and drives the public
-//! service: an `ask` whose policy evaluates to `assume` writes the ask and its
-//! assumed choice, a dependent start inherits the assumption through the basis
-//! the service fills, and a human override taints both features.
-
 mod support;
 
 use std::fs;
@@ -69,6 +62,7 @@ fn registration(scratch: &Scratch, harness: Harness, id: &str) -> SessionRegistr
         pid,
         process_start: process_identity(pid).expect("process identity"),
         repo_root: scratch.repo.clone(),
+        terminal_id: None,
     }
 }
 
@@ -76,7 +70,6 @@ fn register(service: &Service, scratch: &Scratch, harness: Harness, id: &str) ->
     register_session(service, registration(scratch, harness, id)).expect("register")
 }
 
-/// `y` depends on `x`, so a start on `y` must inherit `x`'s assumptions.
 fn declare_board(service: &Service, session: &SessionId) {
     let patch: ProjectDeclared = serde_json::from_value(json!({
         "title": "Assumption board",
@@ -135,8 +128,6 @@ fn project_state(service: &Service) -> agendar_core::model::ProjectState {
         .expect("project")
 }
 
-/// Build the board up to a live assumption: x started, assumed, then finished;
-/// y started afterwards so it inherits the assumption.
 fn assumed_board(service: &Service, a: &SessionId, b: &SessionId) -> EventId {
     declare_board(service, a);
     let attempt = start(service, a, "x");
@@ -149,7 +140,7 @@ fn assumed_board(service: &Service, a: &SessionId, b: &SessionId) -> EventId {
             &project(),
             a,
             &node("x"),
-            &attempt,
+            Some(&attempt),
             WorkStatus::Done,
             Vec::new(),
             None,
@@ -198,7 +189,6 @@ fn an_override_marks_every_consumer_tainted_and_a_repaired_restart_shrinks_the_p
     let c = register(&service, &scratch, Harness::Generic, "pivot-c");
     let ask = assumed_board(&service, &a, &b);
 
-    // The override: every `assumed(d)` becomes `tainted(d)`; progress is kept.
     override_with(&service, &ask, "b");
     let state = project_state(&service);
     for (name, want_progress) in [("x", "done"), ("y", "doing")] {
@@ -210,8 +200,6 @@ fn an_override_marks_every_consumer_tainted_and_a_repaired_restart_shrinks_the_p
     }
     assert_eq!(state.decisions[&ask].built_on, vec![node("x"), node("y")]);
 
-    // Every affected session gets the pivot with the sorted redo set; an
-    // unrelated session gets nothing.
     for session in [&a, &b] {
         let (packets, _, _) = service
             .inbox(&project(), session, None, false)
@@ -226,7 +214,6 @@ fn an_override_marks_every_consumer_tainted_and_a_repaired_restart_shrinks_the_p
     let (unaffected, _, _) = service.inbox(&project(), &c, None, false).expect("inbox");
     assert!(unaffected.is_empty(), "c consumed nothing to redo");
 
-    // Repairing x is an explicit restart of the tainted feature.
     let previous_attempt = state.features[&node("x")]
         .attempt
         .clone()
@@ -243,7 +230,6 @@ fn an_override_marks_every_consumer_tainted_and_a_repaired_restart_shrinks_the_p
         "y repairs on its own"
     );
 
-    // The pivot now goes only to the session that still has redo work.
     let (b_packets, _, _) = service.inbox(&project(), &b, None, false).expect("inbox");
     assert_eq!(b_packets.len(), 1);
     assert_eq!(b_packets[0].redo, vec![node("y")]);
@@ -255,7 +241,6 @@ fn an_override_marks_every_consumer_tainted_and_a_repaired_restart_shrinks_the_p
         "a repaired its own work"
     );
 
-    // The restart cites the overriding answer in its own basis.
     let fresh = service.refresh(SystemClock.now(), false).expect("refresh");
     let restarted = fresh
         .events
@@ -337,7 +322,6 @@ fn the_steward_queues_one_pivot_to_every_affected_session() {
         assert!(message.contains("x, y"), "message={message}");
     }
 
-    // A second tick never re-enqueues the same pivot.
     let again = steward_tick(&service).expect("second steward tick");
     assert_eq!(again.delivered, 0);
     assert_eq!(recorded_messages(&record).len(), 2);

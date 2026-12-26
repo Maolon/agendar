@@ -1,16 +1,10 @@
-//! Cost-of-delay ranking, speculation budgets, calibrated
-//! ETA, agenda edits and the six-section Brief.
-//!
-//! The approved seeds under `tests/oracle/seeds/` stay the oracle for the eta-* and
-//! ranking cases; this file adapts them without rewriting them. The twelve-project
-//! brief and the budget cases are built from explicit events in memory.
-
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agendar_core::model::{
-    Event, EventId, Gate, NodePath, ProjectSlug, ProjectState, Sha256, State, UtcTime, Variance,
+    Event, EventId, Gate, Lease, NodePath, ProjectSlug, ProjectState, Sha256, State, UtcTime,
+    Variance,
 };
 use agendar_core::reduce::brief::{BriefData, BriefTargetKind};
 use agendar_core::reduce::{
@@ -50,10 +44,6 @@ fn reduce_at(events: &[Event], as_of: UtcTime) -> State {
 fn project<'a>(state: &'a State, name: &str) -> &'a ProjectState {
     state.projects.get(&slug(name)).expect("project")
 }
-
-// ---------------------------------------------------------------------------
-// Approved eta-* seeds
-// ---------------------------------------------------------------------------
 
 #[test]
 fn approved_eta_one_feature_five_attempts_stays_ineligible() {
@@ -122,8 +112,6 @@ fn approved_eta_five_features_mixed_calibrates_each_harness() {
             want["ratio_milli"].as_u64().expect("ratio")
         );
     }
-    // Eligible project, but generic (3) and codex (2) are below the five timed
-    // samples a ratio needs, so neither is adjusted and none borrows another.
     assert_eq!(calibration.ratio_for(Harness::Generic), None);
     assert_eq!(calibration.ratio_for(Harness::Codex), None);
     assert_eq!(calibration.ratio_for(Harness::ClaudeCode), None);
@@ -144,7 +132,6 @@ fn approved_eta_overlapping_pauses_union_and_measure_active_time() {
     );
     assert!(!eta.paused);
     assert_eq!(eta.anchor, at(0));
-    // 600 s estimate + 360 s wait from the anchor.
     assert_eq!(eta.agent_finish.latest, at(16));
     let samples = &report.calibration[&slug("example")].samples;
     assert_eq!(samples.len(), 1);
@@ -156,7 +143,6 @@ fn approved_eta_overlapping_pauses_union_and_measure_active_time() {
         samples[0].ratio_milli,
         assertions["sample_ratio_milli"].as_u64().expect("ratio")
     );
-    // The interval arithmetic itself: sorted, merged, no double count.
     assert_eq!(
         eta::union_seconds(
             &[(at(2), Some(at(6))), (at(4), Some(at(8)))],
@@ -167,10 +153,6 @@ fn approved_eta_overlapping_pauses_union_and_measure_active_time() {
         assertions["paused_s"].as_u64().expect("paused")
     );
 }
-
-// ---------------------------------------------------------------------------
-// Calibration arithmetic
-// ---------------------------------------------------------------------------
 
 #[test]
 fn calibration_uses_even_medians_and_clamps_the_displayed_ratio() {
@@ -192,16 +174,10 @@ fn calibration_uses_even_medians_and_clamps_the_displayed_ratio() {
     assert_eq!(calibration::sample_ratio_milli(1, 0), None);
 }
 
-// ---------------------------------------------------------------------------
-// ETA lateness and calibration application
-// ---------------------------------------------------------------------------
-
-/// A world of projects built from explicit events, with deterministic IDs.
 struct World {
     events: Vec<Event>,
     next_id: u64,
     seq: BTreeMap<(String, String), u64>,
-    /// Harness of the progress events that follow (generic by default).
     harness: &'static str,
 }
 
@@ -288,7 +264,6 @@ impl World {
         )
     }
 
-    /// An operator dependency edit that names no other field.
     fn depends(&mut self, project: &str, name: &str, on: &[&str], minute: u64) {
         self.push(
             project,
@@ -339,7 +314,6 @@ impl World {
         );
     }
 
-    /// A restart must cite the attempt it replaces.
     fn restart(
         &mut self,
         project: &str,
@@ -363,7 +337,6 @@ impl World {
         )
     }
 
-    /// A boundary pulse that re-estimates the attempt.
     fn reestimate(
         &mut self,
         project: &str,
@@ -483,7 +456,6 @@ fn eta_is_late_past_the_upper_bound_and_on_hold_while_waiting() {
     assert!(eta.likely_finish.is_none());
     assert_eq!(eta.ratio_milli, None);
 
-    // An open ask pauses the attempt: no active lateness while waiting.
     let _ask = world.ask("eta", "a", "00000000000000000000000101", "ask", 15);
     let state = reduce_at(&world.events, at(30));
     let eta = project(&state, "eta").features[&node("a")]
@@ -535,17 +507,14 @@ fn an_overdue_eta_nudges_only_its_own_session_until_it_re_estimates_or_finishes(
         "another session's step on time is not mine to hear about"
     );
 
-    // A re-estimate anchors a new window: the nudge is gone.
     world.reestimate("eta", "a", me, attempt, 1800, 25);
     let state = reduce_at(&world.events, at(30));
     assert!(nudges::for_session(project(&state, "eta"), &mine).is_empty());
 
-    // Late again, then on hold for a human: no nudge while waiting.
     let _ask = world.ask("eta", "a", me, "ask", 60);
     let state = reduce_at(&world.events, at(70));
     assert!(nudges::for_session(project(&state, "eta"), &mine).is_empty());
 
-    // Finished work is never overdue.
     world.done("eta", "b", other, attempt + 1, 200);
     let state = reduce_at(&world.events, at(240));
     assert!(nudges::for_session(project(&state, "eta"), &theirs).is_empty());
@@ -581,7 +550,6 @@ fn a_never_started_step_drops_without_an_attempt_and_a_start_brings_it_back() {
     );
     assert_eq!(project(&state, "plan").features[&node("a")].attempt, None);
 
-    // A started step cannot leave the plan without naming its attempt.
     world.start("plan", "b", me, 600, 900, 3);
     drop(&mut world, "b", 4);
     let state = reduce_at(&world.events, at(5));
@@ -590,7 +558,6 @@ fn a_never_started_step_drops_without_an_attempt_and_a_start_brings_it_back() {
         Progress::Doing
     );
 
-    // Starting a dropped step brings it back.
     world.start("plan", "a", me, 600, 900, 6);
     let state = reduce_at(&world.events, at(7));
     assert_eq!(
@@ -616,16 +583,16 @@ fn the_project_forecast_counts_open_steps_at_the_recent_pace() {
     let minutes = |m: u64| m * 60_000;
     let durations = [minutes(10), minutes(20), minutes(30)];
 
-    // Nobody working (the session went quiet): work left, no clock time.
     let mut state = reduce_at(&world.events, at(25));
-    state
+    let a = state
         .projects
         .get_mut(&slug("pace"))
         .expect("project")
         .features
         .get_mut(&node("a"))
-        .expect("a")
-        .liveness = Liveness::Quiet;
+        .expect("a");
+    a.liveness = Liveness::Quiet;
+    a.claim.as_mut().expect("claim").state = Lease::Stalled;
     let idle = forecast(project(&state, "pace"), &durations, at(25)).expect("forecast");
     assert_eq!(idle.open_steps, 3, "a in progress, b and c not started");
     assert_eq!(idle.agents, 0);
@@ -633,7 +600,6 @@ fn the_project_forecast_counts_open_steps_at_the_recent_pace() {
     assert_eq!(idle.step_ms, [minutes(10), minutes(30)]);
     assert_eq!(idle.work_ms, [3 * minutes(10), 3 * minutes(30)]);
 
-    // A live agent on `a`: its own window counts, then b and c at the pace.
     let state = reduce_at(&world.events, at(25));
     assert_eq!(
         project(&state, "pace").features[&node("a")].session,
@@ -641,7 +607,6 @@ fn the_project_forecast_counts_open_steps_at_the_recent_pace() {
     );
     let running = forecast(project(&state, "pace"), &durations, at(25)).expect("forecast");
     assert_eq!(running.agents, 1);
-    // a: started at 20 with 10..20 min, now 25 → 5..15 min left.
     assert_eq!(
         running.work_ms,
         [minutes(5) + 2 * minutes(10), minutes(15) + 2 * minutes(30)]
@@ -650,7 +615,6 @@ fn the_project_forecast_counts_open_steps_at_the_recent_pace() {
     assert_eq!(finish.earliest, at(25 + 5 + 20));
     assert_eq!(finish.latest, at(25 + 15 + 60));
 
-    // Too few finished steps: no forecast at all.
     assert!(forecast(project(&state, "pace"), &durations[..2], at(25)).is_none());
 }
 
@@ -696,7 +660,6 @@ fn an_agent_may_archive_but_a_human_archived_value_wins() {
 fn eta_lateness_uses_the_calibrated_bound_once_the_project_is_eligible() {
     let mut world = World::new();
     world.declare("cal", "Cal", 0);
-    // Five distinct features, each taking twice its 600 s estimate.
     for index in 0..5 {
         let name = format!("f{index}");
         world.feature("cal", &name, 0);
@@ -748,8 +711,6 @@ fn eta_lateness_uses_the_calibrated_bound_once_the_project_is_eligible() {
 
 #[test]
 fn a_finally_completed_upstream_keeps_its_historical_wait() {
-    // x starts depending on y; y asks, is answered and finishes.
-    // x kept 60 paused seconds even though y is finally done.
     let mut world = World::new();
     world.declare("s8", "S8", 0);
     world.feature("s8", "y", 0);
@@ -770,9 +731,6 @@ fn a_finally_completed_upstream_keeps_its_historical_wait() {
 
 #[test]
 fn a_restarted_upstream_reopens_the_decision_hold() {
-    // B1: y completed once and restarted while an ask stayed open. The current
-    // attempt has not finished, so x is still waiting on the human; the old
-    // completion must not close the hold.
     let mut world = World::new();
     world.declare("b1a", "B1A", 0);
     world.feature("b1a", "y", 0);
@@ -802,8 +760,6 @@ fn a_restarted_upstream_reopens_the_decision_hold() {
 
 #[test]
 fn removing_a_dependency_keeps_the_wait_that_was_already_spent() {
-    // B1: an operator edit that drops x→y must not erase the human wait x
-    // already paid while the edge was accepted.
     let mut world = World::new();
     world.declare("b1b", "B1B", 0);
     world.feature("b1b", "y", 0);
@@ -837,8 +793,6 @@ fn removing_a_dependency_keeps_the_wait_that_was_already_spent() {
 
 #[test]
 fn adding_a_dependency_does_not_backdate_a_wait() {
-    // B1: x was not waiting on y before the edge existed, so an ask opened
-    // earlier only starts holding x once the edge is accepted.
     let mut world = World::new();
     world.declare("b1d", "B1D", 0);
     world.feature("b1d", "x", 0);
@@ -870,8 +824,6 @@ fn adding_a_dependency_does_not_backdate_a_wait() {
 
 #[test]
 fn an_agenda_edit_cannot_rewrite_completed_attempt_calibration() {
-    // B1: the replay keeps the wait that belongs to x's finished attempt, so
-    // the calibration sample is identical before and after the dependency edit.
     let mut world = World::new();
     world.declare("b1c", "B1C", 0);
     world.feature("b1c", "y", 0);
@@ -915,10 +867,6 @@ fn an_agenda_edit_cannot_rewrite_completed_attempt_calibration() {
     assert_eq!(eta.paused_s, 6 * 60);
 }
 
-// ---------------------------------------------------------------------------
-// Speculation budget
-// ---------------------------------------------------------------------------
-
 #[test]
 fn budget_usage_counts_unconfirmed_assumptions_only() {
     let mut world = World::new();
@@ -937,7 +885,6 @@ fn budget_usage_counts_unconfirmed_assumptions_only() {
     assert_eq!(project_state.summary.budget.speculative_features, 1);
     assert!(!project_state.summary.budget.blocked);
 
-    // A human answer matching the recommendation confirms the assumption.
     world.answer("budget", "a", ask, "a", 4);
     let state = reduce_at(&world.events, at(10));
     let project_state = project(&state, "budget");
@@ -949,8 +896,6 @@ fn budget_usage_counts_unconfirmed_assumptions_only() {
         project_state.features[&node("a")].progress.as_str(),
         "doing"
     );
-    // A confirmed feature is no longer speculative, so at the cap it is a new
-    // admission and must be refused instead of silently reusing an old slot.
     let confirmed = budget::speculative_nodes(
         &project_state.features,
         &project_state.decisions,
@@ -974,7 +919,6 @@ fn budget_usage_counts_unconfirmed_assumptions_only() {
         "a confirmed feature counts as a new speculative admission"
     );
 
-    // A different choice keeps it unconfirmed.
     let mut other = World::new();
     other.declare("other", "Other", 0);
     other.feature("other", "a", 0);
@@ -1035,7 +979,6 @@ fn budget_usage_and_admission_follow_the_defaults() {
     assert_eq!(usage.reasons.len(), 2, "both over-cap counts are reported");
     assert!(usage.reasons.iter().any(|reason| reason.contains("4h 0m")));
 
-    // Exactly the cap is admitted; a further unrelated feature is not.
     let mut world = World::new();
     world.declare("cap", "Cap", 0);
     world.feature("cap", "a", 0);
@@ -1116,16 +1059,14 @@ fn the_budget_records_the_doing_step_started_first_as_the_demo_clock_step() {
     world.feature("gap", "a", 0);
     world.feature("gap", "b", 0);
     world.feature("gap", "c", 0);
-    // Nothing started: no step, and the key is left out of the JSON.
     let idle = reduce_at(&world.events, at(300));
     let usage = &project(&idle, "gap").summary.budget;
     assert_eq!(usage.demo_gap_node, None);
     let wire = serde_json::to_value(usage).expect("json");
     assert!(wire.get("demo_gap_node").is_none());
 
-    // `b` starts before `a`: the earliest start wins, not the node order.
-    world.start("gap", "b", "00000000000000000000000101", 600, 600, 1);
-    let later = world.start("gap", "a", "00000000000000000000000102", 600, 600, 2);
+    world.start("gap", "b", "00000000000000000000000101", 600, 21_600, 1);
+    let later = world.start("gap", "a", "00000000000000000000000102", 600, 21_600, 2);
     let state = reduce_at(&world.events, at(300));
     let usage = &project(&state, "gap").summary.budget;
     assert_eq!(usage.demo_gap_node, Some(node("b")));
@@ -1139,19 +1080,16 @@ fn the_budget_records_the_doing_step_started_first_as_the_demo_clock_step() {
             "No demo for 4h 59m (limit 4h 0m): b (b) is started, not delivered; agendar deliver on it clears the clock."
         ]
     );
-    // Named below the limit too.
     let early = reduce_at(&world.events, at(30));
     let usage = &project(&early, "gap").summary.budget;
     assert!(!usage.blocked);
     assert_eq!(usage.demo_gap_node, Some(node("b")));
 
-    // A state file written before the field existed still reads.
     let mut old = serde_json::to_value(usage).expect("json");
     old.as_object_mut().expect("object").remove("demo_gap_node");
     let old: agendar_core::BudgetUsage = serde_json::from_value(old).expect("old usage reads");
     assert_eq!(old.demo_gap_node, None);
 
-    // The brief's catalog message carries the step's title.
     let brief = agendar_core::reduce::brief::build(&state, &world.events, None);
     let row = brief
         .at_risk
@@ -1171,7 +1109,6 @@ fn the_budget_records_the_doing_step_started_first_as_the_demo_clock_step() {
         })
     );
 
-    // Finished without a delivery, `a` is no longer in flight; `b` stays.
     world.done("gap", "a", "00000000000000000000000102", later, 3);
     let state = reduce_at(&world.events, at(300));
     assert_eq!(
@@ -1217,7 +1154,6 @@ fn the_nudge_and_the_refusal_name_the_step_and_say_to_deliver() {
         )
     );
 
-    // No step in progress: the plain reason and the general hint.
     let unnamed = budget::Activity {
         demo_step: None,
         ..named
@@ -1229,8 +1165,6 @@ fn the_nudge_and_the_refusal_name_the_step_and_say_to_deliver() {
     let refused = budget::refuse_new_speculation(&DEFAULT_BUDGET, unnamed, 1).expect("refused");
     assert_eq!(refused.hint(), Some(general));
 
-    // Refused for another reason while under the demo limit: the deliver hint
-    // would not clear it, so the general hint stays.
     let under = budget::Activity {
         demo_gap_s: 60,
         ..named
@@ -1242,7 +1176,6 @@ fn the_nudge_and_the_refusal_name_the_step_and_say_to_deliver() {
 #[test]
 fn pending_slices_and_demo_gap_project_from_a_delivery_seed() {
     let seed = support::load_seed("delivery-seen-review");
-    // Prefix through the second observation: the delivery is still pending.
     let prefix = seed
         .events
         .iter()
@@ -1263,7 +1196,6 @@ fn pending_slices_and_demo_gap_project_from_a_delivery_seed() {
         "one (slice, receipt), not one per demo"
     );
     assert_eq!(usage.speculative_features, 0);
-    // The attempt is doing and the last delivery was at 00:04.
     assert_eq!(usage.demo_gap_s, 11 * 3600 + 56 * 60);
     assert!(
         usage.blocked,
@@ -1277,16 +1209,11 @@ fn pending_slices_and_demo_gap_project_from_a_delivery_seed() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Agenda precedence
-// ---------------------------------------------------------------------------
-
 #[test]
 fn an_agent_plan_patch_never_overrides_a_human_agenda_field() {
     let mut world = World::new();
     world.declare("agenda", "Agenda", 0);
     world.feature("agenda", "go", 0);
-    // Human edits: title, priority and deadline.
     world.push(
         "agenda",
         support::OPERATOR,
@@ -1295,7 +1222,6 @@ fn an_agent_plan_patch_never_overrides_a_human_agenda_field() {
         json!({"node": "go"}),
         json!({"title": "Human title", "priority": 0, "deadline": {"op": "set", "value": at(600)}}),
     );
-    // Agent tries the same fields and adds one no human ever wrote.
     world.push(
         "agenda",
         "h-00000000000000000000000001/s-00000000000000000000000101",
@@ -1346,24 +1272,17 @@ fn update_feature_guard_tokens_change_with_the_winning_source() {
     assert_eq!(revisions["deadline"], absent);
 }
 
-// ---------------------------------------------------------------------------
-// Project ordering and the Brief
-// ---------------------------------------------------------------------------
-
 #[test]
 fn projects_order_by_variance_then_earliest_need_then_slug() {
     let mut world = World::new();
-    // Quiet project.
     world.declare("quiet", "Quiet", 0);
     world.feature("quiet", "a", 0);
-    // Active project: doing work, recent.
     world.declare("active", "Active", 0);
     world.feature("active", "a", 0);
     world.start("active", "a", "00000000000000000000000101", 3600, 3600, 599);
-    // No-demo project: doing work started five hours ago.
     world.declare("nada", "Nada", 0);
     world.feature("nada", "a", 0);
-    world.start("nada", "a", "00000000000000000000000102", 3600, 3600, 1);
+    world.start("nada", "a", "00000000000000000000000102", 3600, 21_600, 1);
     let state = reduce_at(&world.events, at(600));
 
     let mut summaries: Vec<_> = state
@@ -1414,7 +1333,6 @@ fn brief_projects_rows_for_twelve_projects() {
         active_project(),
         late_project(),
     ];
-    // Six quiet projects fill the board to twelve.
     for index in 6..12 {
         let mut world = World::new();
         let project = format!("q{index}");
@@ -1437,13 +1355,11 @@ fn brief_projects_rows_for_twelve_projects() {
             .any(|row| row.text == "How should answers reach idle agents?")
     );
 
-    // If you wait: the top decision and the one step downstream.
     let wait = &before.if_you_wait[0];
     assert_eq!(wait.text, "1 step wait on your answer");
     assert_eq!(wait.target.kind, BriefTargetKind::Need);
     assert!(!wait.source_ids.is_empty());
 
-    // By default: the pending timeout with the recommended option.
     assert_eq!(before.by_default.len(), 1);
     assert_eq!(
         before.by_default[0].detail.as_deref(),
@@ -1451,17 +1367,13 @@ fn brief_projects_rows_for_twelve_projects() {
     );
     assert_eq!(before.by_default[0].target.kind, BriefTargetKind::Need);
 
-    // At risk: over budget, near budget and a late feature.
     let ids: Vec<&str> = before.at_risk.iter().map(|row| row.id.as_str()).collect();
     assert!(ids.contains(&"at_risk:budget:p06"));
     assert!(ids.contains(&"at_risk:near_budget:p04"));
     assert!(ids.iter().any(|id| id.starts_with("at_risk:late:p06")));
-    // p01's only step was accepted by the owner: settled, so neither late nor
-    // over its demo budget.
     assert!(!ids.iter().any(|id| id.starts_with("at_risk:late:p01")));
     assert!(!ids.contains(&"at_risk:budget:p01"));
 
-    // Every row targets a project or an existing need.
     let need_ids: BTreeSet<&str> = before
         .needs_you
         .iter()
@@ -1476,7 +1388,6 @@ fn brief_projects_rows_for_twelve_projects() {
         }
     }
 
-    // "Since you last looked": the delivery is only new past the watermark.
     let seen = agendar_core::reduce::brief::build(&state, &events, Some(at(3)));
     assert_eq!(seen.delivered.len(), 1);
     let stale = agendar_core::reduce::brief::build(&state, &events, Some(at(4)));
@@ -1496,7 +1407,6 @@ fn all_rows(brief: &BriefData) -> Vec<&agendar_core::reduce::brief::BriefRow> {
         .collect()
 }
 
-/// p01: the approved delivery seed, accepted at 00:11 and still doing.
 fn delivered_project() -> (State, Vec<Event>) {
     let seed = support::load_seed("delivery-seen-review");
     let mut state = reduce_at(&seed.events, seed.as_of);
@@ -1506,7 +1416,6 @@ fn delivered_project() -> (State, Vec<Event>) {
     (state, seed.events)
 }
 
-/// p02: an open ask on a feature with one dependent step.
 fn needs_project() -> (State, Vec<Event>) {
     let mut world = World::new();
     world.declare("p02", "Needs", 0);
@@ -1517,7 +1426,6 @@ fn needs_project() -> (State, Vec<Event>) {
     (reduce_at(&world.events, at(30)), world.events)
 }
 
-/// p03: an open ask with a timeout default and a completing attempt.
 fn default_project() -> (State, Vec<Event>) {
     let mut world = World::new();
     world.declare("p03", "Default", 0);
@@ -1539,7 +1447,6 @@ fn default_project() -> (State, Vec<Event>) {
     (reduce_at(&world.events, at(30)), world.events)
 }
 
-/// p04: eight features built on unconfirmed choices; no demo at all.
 fn budget_project() -> (State, Vec<Event>) {
     let mut world = World::new();
     world.declare("p04", "Budget", 0);
@@ -1554,7 +1461,6 @@ fn budget_project() -> (State, Vec<Event>) {
     (reduce_at(&world.events, at(60)), world.events)
 }
 
-/// p05: active, fresh work with no demo.
 fn active_project() -> (State, Vec<Event>) {
     let mut world = World::new();
     world.declare("p05", "Active", 0);
@@ -1563,12 +1469,11 @@ fn active_project() -> (State, Vec<Event>) {
     (reduce_at(&world.events, at(15)), world.events)
 }
 
-/// p06: one step started long ago, far past its ETA, with no demo since.
 fn late_project() -> (State, Vec<Event>) {
     let mut world = World::new();
     world.declare("p06", "Late", 0);
     world.feature("p06", "slow", 0);
-    world.start("p06", "slow", "00000000000000000000000601", 600, 600, 1);
+    world.start("p06", "slow", "00000000000000000000000601", 600, 21_600, 1);
     (reduce_at(&world.events, at(600)), world.events)
 }
 
@@ -1600,15 +1505,12 @@ fn brief_sections_serialize_to_the_wire_shape() {
     assert!(row.get("id").is_some());
     assert!(row.get("text").is_some());
 
-    // The deferred-decision rows carry no delivery-only fields.
     let empty = agendar_core::reduce::brief::build(&state, &events, None);
     assert!(empty.delivered.is_empty());
 }
 
 #[test]
 fn instant_completions_count_as_finished_but_never_as_calibration_samples() {
-    // An import (or a report of work done elsewhere) starts and finishes in the
-    // same minute: it measures bookkeeping, so it must not drag the ratio.
     let mut world = World::new();
     world.declare("imp", "Imported", 0);
     for index in 0..5 {
@@ -1656,7 +1558,6 @@ fn instant_completions_count_as_finished_but_never_as_calibration_samples() {
 fn header_stats_count_timed_steps_and_leave_out_instant_ones() {
     let mut world = World::new();
     world.declare("pace", "Pace", 0);
-    // Two real steps of 20 and 40 minutes, one instant import.
     world.feature("pace", "a", 0);
     let a = world.start("pace", "a", "00000000000000000000000101", 600, 1800, 10);
     world.done("pace", "a", "00000000000000000000000101", a, 30);
@@ -1691,8 +1592,6 @@ fn header_stats_count_timed_steps_and_leave_out_instant_ones() {
 fn harnesses_with_five_timed_samples_each_calibrate_in_first_sample_order() {
     let mut world = World::new();
     world.declare("two", "Two", 0);
-    // Codex finishes first, five times at twice its estimate; then generic five
-    // times on time. Each harness gets its own ratio; codex is listed first.
     for (round, harness) in [(0_u64, "codex"), (1, "generic")] {
         world.harness = harness;
         for index in 0..5 {

@@ -1,6 +1,3 @@
-//! `board --out <file>`: save a board page where the agent asked, so it can
-//! grep it instead of reading it whole. Nothing is written without `--out`.
-
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,8 +10,6 @@ fn out_error(detail: &str, message: impl Into<String>) -> AgendarError {
     AgendarError::validation_at("/out", detail, message)
 }
 
-/// Where `--out` lands: an absolute path whose folder exists, never inside
-/// the Vault.
 fn target(vault: &Path, out: &Path) -> Result<PathBuf> {
     let name = out
         .file_name()
@@ -49,8 +44,6 @@ fn target(vault: &Path, out: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Write `data` (pretty JSON) to `out` atomically and return the envelope
-/// data `{path, bytes, steps}`.
 pub fn write_out(vault: &Path, out: &Path, data: &Value) -> Result<Value> {
     let path = target(vault, out)?;
     let mut bytes = serde_json::to_vec_pretty(data).map_err(|error| {

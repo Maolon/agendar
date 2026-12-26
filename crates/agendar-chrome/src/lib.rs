@@ -1,43 +1,25 @@
-//! Window chrome. On macOS 26 and later the app's floating sidebar and toolbar
-//! capsules are real Liquid Glass: `NSGlassEffectView`s placed behind the
-//! transparent webview, at rectangles the page reports. Everywhere else (older
-//! macOS, Reduce Transparency, Windows, Linux) the page paints solid surfaces
-//! from its own tokens and this crate does nothing.
-//!
-//! The API is safe; the one `unsafe` block lives in the macOS module (the
-//! second of the two allowed `unsafe` exceptions).
-
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use serde::{Deserialize, Serialize};
 
-/// The most regions a page may ask for (sidebar plus a few toolbar capsules).
 pub const MAX_REGIONS: usize = 8;
 
-/// How the page should paint its chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Material {
-    /// Native glass shows through transparent regions.
     Glass,
-    /// The page paints every surface itself.
     Solid,
 }
 
-/// Which window edges a region follows while the window resizes, before the
-/// page reports fresh rectangles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Anchor {
-    /// Pinned left, top and bottom: grows with the window height (sidebar).
     Fill,
     TopLeft,
     TopCenter,
     TopRight,
 }
 
-/// One glass rectangle in page coordinates (CSS pixels from the top left of
-/// the webview).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Region {
@@ -49,8 +31,6 @@ pub struct Region {
     pub anchor: Anchor,
 }
 
-/// The theme colour the glass leans toward (sRGB, 0..=1), so text on it keeps
-/// its contrast whatever is behind the window.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tint {
@@ -78,7 +58,22 @@ impl Region {
     }
 }
 
-/// Keep at most `MAX_REGIONS` well-formed regions.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn native_frame(
+    region: &Region,
+    origin: (f64, f64),
+    parent_height: f64,
+    flipped: bool,
+) -> (f64, f64, f64, f64) {
+    let x = origin.0 + region.x;
+    let y = if flipped {
+        origin.1 + region.y
+    } else {
+        parent_height - origin.1 - region.y - region.height
+    };
+    (x, y, region.width, region.height)
+}
+
 pub fn sanitize(regions: Vec<Region>) -> Vec<Region> {
     regions
         .into_iter()
@@ -87,7 +82,6 @@ pub fn sanitize(regions: Vec<Region>) -> Vec<Region> {
         .collect()
 }
 
-/// The material this window can use right now.
 pub fn material() -> Material {
     #[cfg(target_os = "macos")]
     {
@@ -99,7 +93,6 @@ pub fn material() -> Material {
     }
 }
 
-/// Replace the window's glass regions. A no-op where the material is solid.
 pub fn set_regions<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     regions: Vec<Region>,
@@ -118,6 +111,20 @@ pub fn set_regions<R: tauri::Runtime>(
     }
 }
 
+pub fn prefer_display_rate<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::prefer_display_rate(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
@@ -125,18 +132,74 @@ mod macos {
 
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2::runtime::AnyClass;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{msg_send, sel};
     use objc2_app_kit::{
         NSAutoresizingMaskOptions, NSColor, NSGlassEffectView, NSView, NSWindowOrderingMode,
         NSWorkspace,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
-    use super::{Anchor, Material, Region, Tint};
+    const NEAR_60_FPS: &str = "PreferPageRenderingUpdatesNear60FPSEnabled";
+
+    pub fn prefer_display_rate<R: tauri::Runtime>(
+        window: &tauri::WebviewWindow<R>,
+    ) -> tauri::Result<()> {
+        window.with_webview(|platform| {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            let pointer = platform.inner().cast::<AnyObject>();
+            if pointer.is_null() {
+                return;
+            }
+            let Some(class) = AnyClass::get(c"WKPreferences") else {
+                return;
+            };
+            if !class.metaclass().responds_to(sel!(_features)) {
+                return;
+            }
+            unsafe {
+                let webview: &AnyObject = &*pointer;
+                let configuration: Option<Retained<AnyObject>> = msg_send![webview, configuration];
+                let Some(configuration) = configuration else {
+                    return;
+                };
+                let preferences: Option<Retained<AnyObject>> =
+                    msg_send![&*configuration, preferences];
+                let Some(preferences) = preferences else {
+                    return;
+                };
+                if !preferences
+                    .class()
+                    .responds_to(sel!(_setEnabled:forFeature:))
+                {
+                    return;
+                }
+                let features: Option<Retained<NSArray<AnyObject>>> = msg_send![class, _features];
+                let Some(features) = features else {
+                    return;
+                };
+                for feature in features.iter() {
+                    if !feature.class().responds_to(sel!(key)) {
+                        continue;
+                    }
+                    let key: Option<Retained<NSString>> = msg_send![&*feature, key];
+                    if key.is_some_and(|key| key.to_string() == NEAR_60_FPS) {
+                        let _: () = msg_send![
+                            &*preferences,
+                            _setEnabled: Bool::NO,
+                            forFeature: &*feature
+                        ];
+                    }
+                }
+            }
+        })
+    }
+
+    use super::{Anchor, Material, Region, Tint, native_frame};
 
     thread_local! {
-        // Main-thread only: AppKit views are created and moved there. One list
-        // per window label (the main window and the menu bar popover).
         static VIEWS: RefCell<HashMap<String, Vec<Retained<NSGlassEffectView>>>> =
             RefCell::new(HashMap::new());
     }
@@ -170,10 +233,6 @@ mod macos {
             if pointer.is_null() {
                 return;
             }
-            // SAFETY: Tauri runs this closure on the main thread and hands us
-            // its live WKWebView (an NSView subclass) for the closure's
-            // duration; we only borrow it, and `superview` is read on the main
-            // thread while nothing else mutates the hierarchy.
             let (webview, parent) = unsafe {
                 let webview: &NSView = &*pointer;
                 (webview, webview.superview())
@@ -213,19 +272,12 @@ mod macos {
                 views.push(view);
             }
             let origin = webview.frame().origin;
-            let height = parent.bounds().size.height;
+            let parent_height = parent.bounds().size.height;
             let flipped = parent.isFlipped();
             for (view, region) in views.iter().zip(regions) {
-                let x = origin.x + region.x;
-                let y = if flipped {
-                    origin.y + region.y
-                } else {
-                    height - origin.y - region.y - region.height
-                };
-                view.setFrame(NSRect::new(
-                    NSPoint::new(x, y),
-                    NSSize::new(region.width, region.height),
-                ));
+                let (x, y, width, height) =
+                    native_frame(region, (origin.x, origin.y), parent_height, flipped);
+                view.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
                 view.setCornerRadius(region.radius);
                 view.setTintColor(tint.as_deref());
                 view.setAutoresizingMask(mask(region.anchor, flipped));
@@ -233,10 +285,7 @@ mod macos {
         });
     }
 
-    /// Keep a region on its edges while the window resizes.
     fn mask(anchor: Anchor, flipped: bool) -> NSAutoresizingMaskOptions {
-        // "Pinned to the top" is a flexible bottom margin, which is MaxY when
-        // the parent is flipped and MinY when it is not.
         let top = if flipped {
             NSAutoresizingMaskOptions::ViewMaxYMargin
         } else {
@@ -279,6 +328,29 @@ mod tests {
         let kept = sanitize(regions);
         assert_eq!(kept.len(), MAX_REGIONS);
         assert!(kept.iter().all(|region| region.width == 240.0));
+    }
+
+    #[test]
+    fn the_inset_popover_panel_keeps_its_gutter_in_native_coordinates() {
+        let panel = Region {
+            x: 12.0,
+            y: 8.0,
+            width: 380.0,
+            height: 420.0,
+            radius: 16.0,
+            anchor: Anchor::Fill,
+        };
+        assert_eq!(
+            native_frame(&panel, (0.0, 0.0), 444.0, false),
+            (12.0, 16.0, 380.0, 420.0)
+        );
+        assert_eq!(
+            native_frame(&panel, (0.0, 0.0), 444.0, true),
+            (12.0, 8.0, 380.0, 420.0)
+        );
+        let (x, y, width, height) = native_frame(&panel, (0.0, 0.0), 444.0, false);
+        assert_eq!(404.0 - x - width, 12.0);
+        assert_eq!(444.0 - y - height, 8.0);
     }
 
     #[test]

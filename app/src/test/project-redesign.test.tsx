@@ -72,7 +72,6 @@ describe("plan map lanes", () => {
     const mvp = plan.lanes[0]!;
     expect(mvp.complete).toBe(true);
     expect(mvp.finished).toBe(2);
-    // Lanes draw only their own edges; the cross-lane edge becomes a label.
     expect(plan.lanes[1]!.graph.edges).toEqual([]);
     expect(plan.after.get("feature:rel/a")).toBe("MVP");
     expect(plan.after.get("feature:next/a")).toBe("rel/a");
@@ -106,7 +105,6 @@ describe("plan map lanes", () => {
     expect(lane.graph.nodes).toHaveLength(2);
     expect(layout.nodeWidth).toBe(LANE_NODEW);
     const boxes = layout.nodes.map(({ position }) => position);
-    // Two columns fit the available width; nothing overlaps.
     expect(new Set(boxes.map((box) => box.x)).size).toBe(2);
     for (const [i, a] of boxes.entries()) {
       for (const b of boxes.slice(i + 1)) {
@@ -172,7 +170,6 @@ describe("long lanes", () => {
     expect(window.graph.nodes.map((node) => node.feature)).toEqual(["b/0", "b/1", "b/2"]);
     expect(window.hiddenFinished).toBe(8);
     expect(window.hiddenAfter).toBe(5);
-    // With every chain finished nothing folds: the window sits on the last steps.
     const finished = steps.map((s) => ({ ...s, progress: "verified" as const }));
     const done = focusWindow(lanesOf(finished).lanes[0]!, Object.fromEntries(finished.map((s) => [s.node, s])));
     expect(done.hiddenFinished).toBe(0);
@@ -182,8 +179,6 @@ describe("long lanes", () => {
     expect(markerLabel([5, 2, 4, 3])).toBe("2–5");
     expect(markerLabel([1, 3, 4, 5, 8])).toBe("1·3–5·8");
     expect(markerLabel([1, 2])).toBe("1·2");
-    // A chain wraps after four columns; three side steps also feed its fifth step,
-    // which opens the second band in the first column.
     const steps = [
       ...chain(5, () => "planned").map((s, i) => (i === 4 ? { ...s, depends_on: ["c/3", "s/0", "s/1", "s/2"] } : s)),
       ...[0, 1, 2].map((i) => feature(`s/${i}`, { milestone: "Long", gate: "open", progress: "planned" })),
@@ -201,7 +196,6 @@ describe("long lanes", () => {
     expect(layout.width).toBeLessThanOrEqual(available);
     const ys = [...new Set(layout.nodes.map(({ position }) => position.y))];
     expect(ys).toHaveLength(3);
-    // An edge into a new band is a numbered marker pair, never a line around the lane.
     const wrapped = layout.edges.filter((edge) => edge.marker);
     expect(wrapped).toHaveLength(2);
     expect(layout.markers.map((m) => `${m.kind}:${m.label}`)).toEqual(["out:1", "out:2", "in:1", "in:2"]);
@@ -242,7 +236,6 @@ describe("finished work and the Now section", () => {
 });
 
 describe("overview on a long project", () => {
-  // Finished steps are named by the order they finished in; titles sort the other way.
   const finished = (i: number) =>
     feature(`done/${i}`, {
       title: `step ${String(100 - i).padStart(3, "0")}`,
@@ -283,14 +276,58 @@ describe("overview on a long project", () => {
     const steps = stepsByState(Object.values(longProject(85, 1).features));
     expect(overviewBar(steps, 1200).folded).toHaveLength(0);
     expect(overviewBar(steps, 720).folded).toHaveLength(79);
-    // Six or fewer finished steps never fold, however long the plan.
     expect(overviewBar(stepsByState(Object.values(longProject(6, 200).features)), 720).folded).toHaveLength(0);
-    // A long plan still shares the row: squares shrink below the 12px cap.
     const wide = overviewBar(stepsByState(Object.values(longProject(30, 48).features)), 720);
     expect(wide.folded).toHaveLength(24);
     expect(wide.square).toBeCloseTo((720 * 0.8 + 2) / 55 - 2, 5);
     const { container } = render(<ProjectOverview project={planProject()} />);
     expect(container.querySelector(".ofold")).toBeNull();
+  });
+
+  const allFinished = (done: number) => {
+    const steps = Array.from({ length: done }, (_, i) =>
+      i % 3 === 0 ? { ...finished(i), progress: "done" as const } : finished(i),
+    );
+    return makeProject("complete", { features: Object.fromEntries(steps.map((step) => [step.node, step])) });
+  };
+
+  it.each([[272, 272], [4, 4]])("draws %i of %i finished steps as one unbroken bar", (done: number) => {
+    const steps = stepsByState(Object.values(allFinished(done).features));
+    for (const width of [320, 720, 1200]) {
+      const bar = overviewBar(steps, width);
+      expect(bar.squares).toEqual([]);
+      expect(bar.folded).toHaveLength(done);
+      expect(bar.square).toBeUndefined();
+      expect(bar.folded[0]!.node).toBe("done/0");
+      expect(bar.folded[done - 1]!.node).toBe(`done/${done - 1}`);
+    }
+    const { container } = render(<ProjectOverview project={allFinished(done)} />);
+    const row = container.querySelector(".osegs")!;
+    expect(row.className).toBe("osegs folded complete");
+    expect(row.children).toHaveLength(1);
+    expect(row.querySelectorAll(":scope > i")).toHaveLength(0);
+    expect((row as HTMLElement).style.getPropertyValue("--osq")).toBe("");
+    const fold = row.querySelector(".ofold")!;
+    expect(fold.getAttribute("title")).toBe(`${done} of ${done} steps finished`);
+    const parts = [...fold.querySelectorAll("i")];
+    expect(parts.map((part) => part.className)).toEqual(["verified", "done"]);
+    const doneCount = Math.ceil(done / 3);
+    expect(parts.map((part) => (part as HTMLElement).style.flexGrow)).toEqual([
+      String(done - doneCount),
+      String(doneCount),
+    ]);
+  });
+
+  it("keeps the squares while any step is left", () => {
+    const { container } = render(<ProjectOverview project={longProject(85, 0)} />);
+    const row = container.querySelector(".osegs")!;
+    expect(row.className).toBe("osegs folded");
+    expect(row.querySelector(".ofold")!.getAttribute("title")).toBe("79 earlier finished steps");
+    expect(row.querySelectorAll(":scope > i")).toHaveLength(7);
+    const reviewing = allFinished(4);
+    const waiting = stepsByState(Object.values(reviewing.features));
+    expect(overviewBar(waiting, 720, new Set(["done/1"])).squares).toHaveLength(4);
+    expect(overviewBar([], 720)).toEqual({ folded: [], squares: [] });
   });
 });
 
@@ -303,7 +340,6 @@ describe("motion on the project page", () => {
         <NowCards project={project} anchor={ANCHOR} needs={[]} selected={null} onSelect={vi.fn()} motion />
       </>,
     );
-    // core/menubar is a live, firm, unpaused doing step in the fixture.
     expect(document.querySelector('.ncard[data-feat="core/menubar"] .gd')?.className).toContain("live");
     expect(document.querySelector(".osegs i.doing.live")).not.toBeNull();
     rerender(
@@ -362,7 +398,7 @@ describe("Now card time line", () => {
     expect(status.textContent).toContain("10 min past the expected finish");
   });
 
-  it("says nobody is working on a stopped step instead of on track or late", () => {
+  it("moves a stopped step out of the cards into the stale list, never on track or late", () => {
     const project = planProject();
     const menubar = project.features["core/menubar"]!;
     for (const finish of [
@@ -377,10 +413,10 @@ describe("Now card time line", () => {
       const { unmount } = render(
         <NowCards project={project} anchor={ANCHOR} needs={[]} selected={null} onSelect={vi.fn()} />,
       );
-      const status = document.querySelector<HTMLElement>('.ncard[data-feat="core/menubar"] .ntl-status')!;
-      expect(status.textContent).toContain("Nobody is working on it");
-      expect(status.textContent).not.toMatch(/On track|past the expected finish/);
-      expect(status.className).not.toContain("late");
+      expect(document.querySelector('.ncard[data-feat="core/menubar"]')).toBeNull();
+      const row = document.querySelector<HTMLElement>('[data-stale="core/menubar"]')!;
+      expect(row.textContent).toMatch(/Stopped/);
+      expect(row.textContent).not.toMatch(/On track|past the expected finish/);
       unmount();
     }
   });
@@ -424,15 +460,14 @@ describe("header statistics", () => {
           agent_ms_24h: 60000,
           timed_steps: 1,
           instant_excluded: 0,
-          tokens: { input: 120_000, cached: 3_400_000, output: 52_000 },
+          tokens: { input: 100_000, cache_write: 20_000, cache_read: 3_400_000, output: 52_000 },
         }}
       />,
     );
     const tile = document.querySelector<HTMLElement>('[data-stat="tokens"]')!;
-    expect(tile.textContent).toContain("3.6M");
-    // The tile keeps one short note so it never truncates; hover has the rest.
-    expect(tile.querySelector(".pstat-n")?.textContent).toBe("3.4M cached");
-    expect(tile.getAttribute("title")).toContain("3.4M cached · 52K out");
+    expect(tile.querySelector(".pstat-v")?.textContent).toBe("172K");
+    expect(tile.querySelector(".pstat-n")?.textContent).toBe("+ 3.4M cached");
+    expect(tile.getAttribute("title")).toContain("100K input · 20K cache write · 52K output · 3.4M cache read");
   });
 });
 
@@ -505,12 +540,26 @@ describe("activity and copy", () => {
     expect(strip.className).toContain("dense");
     const segments = within(strip as HTMLElement).queryAllByRole("presentation");
     expect(segments).toHaveLength(0);
-    // One block per state, sized by count: finished leads, the rest is outlined.
     const blocks = strip.querySelectorAll("i");
     expect(blocks).toHaveLength(2);
     expect(blocks[0]!.className).toBe("d");
     expect(blocks[0]!.getAttribute("data-count")).toBe("13");
     expect(blocks[1]!.className).toBe("p");
     expect(blocks[1]!.getAttribute("data-count")).toBe("13");
+  });
+
+  it("draws a finished project's sidebar strip as one green block, however few steps", () => {
+    const steps = (states: FeatureState["progress"][]) =>
+      Object.fromEntries(states.map((progress, i) => [`s/${i}`, feature(`s/${i}`, { progress, gate: "open" })]));
+    const { container, rerender } = render(<ProjectTrack features={steps(["done", "verified", "done", "done"])} />);
+    let strip = container.querySelector(".track")!;
+    expect(strip.className).toBe("track dense");
+    expect(strip.querySelectorAll("i")).toHaveLength(1);
+    expect(strip.querySelector("i")!.className).toBe("d");
+    expect(strip.querySelector("i")!.getAttribute("data-count")).toBe("4");
+    rerender(<ProjectTrack features={steps(["done", "verified", "done", "planned"])} />);
+    strip = container.querySelector(".track")!;
+    expect(strip.className).toBe("track");
+    expect(strip.querySelectorAll("i")).toHaveLength(4);
   });
 });

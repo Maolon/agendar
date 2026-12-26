@@ -14,7 +14,6 @@ export interface ReceiptPreviewView {
 interface ReceiptProps {
   preview: ReceiptPreviewView;
   anchor: string;
-  /** "Preview" until an event exists; "Saved" only for a persisted receipt. */
   tag: string;
   editable: boolean;
   onDoneWhen: (criteria: Criterion[] | null) => void;
@@ -38,11 +37,6 @@ function validate(texts: string[]): string | null {
   return null;
 }
 
-/**
- * The receipt ticket. It is a preview until the backend returns a persisted
- * receipt; the done-when criteria can be edited (1–3 valid criteria) and the
- * unedited original is kept when the editor is not saved.
- */
 export function Receipt({ preview, anchor, tag, editable, onDoneWhen }: ReceiptProps) {
   const [draft, setDraft] = useState<DraftState>(CLOSED);
 
