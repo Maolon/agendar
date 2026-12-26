@@ -8,14 +8,21 @@ import { Icon } from "./Icon";
 import {
   channelMetaDraftKey,
   clearChannelMetaDraft,
+  hasMailDraft,
   loadChannelMetaDraft,
   mailDraftKey,
   saveChannelMetaDraft,
+  type StoredChannelMetaDraft,
 } from "../state/mailDrafts";
 import { isTriageTag, MAX_MAIL_TAGS, orderTags, projectTags, withStandardTriageTags } from "../state/tags";
 import { composedArtifacts, MailComposer, type ComposedMail } from "./MailComposer";
 import { stepRequests } from "./StepInspector";
 import { shortProjectTitle } from "./TrayPopover";
+
+function draftedProject(saved: StoredChannelMetaDraft | null, draftKey: string): string | undefined {
+  const written = saved !== null && (saved.node !== "" || saved.tags.length > 0 || hasMailDraft(draftKey));
+  return written ? saved.project : undefined;
+}
 
 interface ChannelComposerProps {
   snapshot: Snapshot;
@@ -39,10 +46,14 @@ export function ChannelComposer({
   onSent,
 }: ChannelComposerProps) {
   const client = useClient();
-  const [slug, setSlug] = useState(initialProject);
   const vault = snapshot.local.vault_id;
-  const metaKey = channelMetaDraftKey(vault, channels ? "__all__" : slug);
+  const scope = channels ? "__all__" : initialProject;
+  const metaKey = channelMetaDraftKey(vault, scope);
+  const draftKey = mailDraftKey(vault, scope);
   const initialMeta = useRef(loadChannelMetaDraft(metaKey));
+  const [picked, setPicked] = useState(() => draftedProject(initialMeta.current, draftKey) ?? initialProject);
+  const slug = channels ? picked : initialProject;
+  const destination = channels ? picked : undefined;
   const [node, setNode] = useState(() => initialNode ?? initialMeta.current?.node ?? "");
   const [pickingChannel, setPickingChannel] = useState(false);
   const request = useRef(stepRequests());
@@ -58,12 +69,13 @@ export function ChannelComposer({
     if (loadedMetaKey.current !== metaKey) {
       loadedMetaKey.current = metaKey;
       const saved = loadChannelMetaDraft(metaKey);
+      setPicked(draftedProject(saved, draftKey) ?? initialProject);
       setNode(initialNode ?? saved?.node ?? "");
       setSelectedTags(saved?.tags ?? []);
       return;
     }
-    saveChannelMetaDraft(metaKey, node, selectedTags);
-  }, [metaKey, node, selectedTags, initialNode]);
+    saveChannelMetaDraft(metaKey, node, selectedTags, destination);
+  }, [metaKey, draftKey, node, selectedTags, destination, initialNode, initialProject]);
 
   const project = snapshot.state.projects[slug];
   const linkedFeature = node ? project?.features[node] : undefined;
@@ -156,7 +168,7 @@ export function ChannelComposer({
   function handleTriggerPick(item: MentionItem, _trigger: MentionTrigger, isLeading: boolean): boolean {
     if (item.kind === "#") {
       if (channels && isLeading) {
-        setSlug(item.id);
+        setPicked(item.id);
         setNode("");
         return true;
       }
@@ -208,7 +220,7 @@ export function ChannelComposer({
                         className="mc-suggest-opt"
                         data-active={selected ? "true" : undefined}
                         onClick={() => {
-                          setSlug(itemSlug);
+                          setPicked(itemSlug);
                           setNode("");
                           setPickingChannel(false);
                         }}
@@ -352,7 +364,7 @@ export function ChannelComposer({
     <div className="cc">
       <MailComposer
         project={slug}
-        draftKey={mailDraftKey(vault, channels ? "__all__" : slug)}
+        draftKey={draftKey}
         snapshot={snapshot}
         projectState={project}
         placeholder={tx("mb.message_channel", { project: title })}

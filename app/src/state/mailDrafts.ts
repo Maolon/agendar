@@ -19,6 +19,7 @@ export interface StoredMailDraft {
 }
 
 export interface StoredChannelMetaDraft {
+  project?: string;
   node: string;
   tags: string[];
   updatedAt: number;
@@ -160,7 +161,10 @@ function hydrateChannelMeta(): void {
       const node = typeof v.node === "string" ? v.node : "";
       const tags = Array.isArray(v.tags) ? v.tags.filter((t): t is string => typeof t === "string") : [];
       const updatedAt = typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt) ? v.updatedAt : 0;
-      if (node || tags.length > 0) memoryChannelMeta.set(key, { node, tags, updatedAt });
+      const project = typeof v.project === "string" ? v.project : "";
+      if (node || tags.length > 0 || project) {
+        memoryChannelMeta.set(key, { node, tags, updatedAt, ...(project ? { project } : {}) });
+      }
     }
   } catch {
   }
@@ -322,16 +326,16 @@ export function clearMailDraft(key: string): void {
 export function loadChannelMetaDraft(key: string): StoredChannelMetaDraft | null {
   hydrateChannelMeta();
   const hit = memoryChannelMeta.get(key);
-  return hit ? { node: hit.node, tags: [...hit.tags], updatedAt: hit.updatedAt } : null;
+  return hit ? { ...hit, tags: [...hit.tags] } : null;
 }
 
-export function saveChannelMetaDraft(key: string, node: string, tags: readonly string[]): void {
+export function saveChannelMetaDraft(key: string, node: string, tags: readonly string[], project?: string): void {
   hydrateChannelMeta();
-  if (!node && tags.length === 0) {
+  if (!node && tags.length === 0 && !project) {
     if (memoryChannelMeta.delete(key)) persistChannelMeta();
     return;
   }
-  memoryChannelMeta.set(key, { node, tags: [...tags], updatedAt: Date.now() });
+  memoryChannelMeta.set(key, { node, tags: [...tags], updatedAt: Date.now(), ...(project ? { project } : {}) });
   pruneOldest(memoryChannelMeta);
   persistChannelMeta();
 }

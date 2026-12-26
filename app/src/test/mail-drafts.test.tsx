@@ -1,7 +1,9 @@
 import "fake-indexeddb/auto";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ClientContext } from "../api/store";
+import { ChannelComposer } from "../components/ChannelComposer";
 import { MailComposer, type ComposedMail } from "../components/MailComposer";
 import {
   clearAllMailDrafts,
@@ -10,7 +12,7 @@ import {
   resetMailDraftMemoryForTest,
   saveMailDraft,
 } from "../state/mailDrafts";
-import { makeSnapshot } from "./fixtures";
+import { FakeClient, makeSnapshot } from "./fixtures";
 import { readDraftFiles, removeDraftFiles } from "../state/draftFiles";
 
 const PNG_1X1 =
@@ -158,6 +160,46 @@ describe("local thread draft retention", () => {
     await waitFor(() => expect(submitted).toHaveLength(1));
     expect(submitted[0]?.files).toEqual([{ name: "review.pdf", data_base64: btoa("%PDF-1.7") }]);
     expect(await readDraftFiles(key)).toEqual([]);
+  });
+
+  it("brings an all-channels draft back to the channel it was written for", async () => {
+    const user = userEvent.setup();
+    const client = new FakeClient(makeSnapshot());
+    const composer = (project: string, channels: boolean) => (
+      <ClientContext.Provider value={client}>
+        <ChannelComposer
+          snapshot={client.snapshot} project={project} canMutate onSent={() => undefined}
+          {...(channels ? { channels: Object.values(client.snapshot.state.projects) } : {})}
+        />
+      </ClientContext.Provider>
+    );
+    const channel = () => screen.getByRole("button", { name: "Channel" });
+    const first = render(composer("alpha", true));
+    const initial = channel().textContent;
+    await user.click(channel());
+    await user.click(within(screen.getByRole("option", { name: /beta/i })).getByRole("button"));
+    const chosen = channel().textContent;
+    expect(chosen).not.toBe(initial);
+    await user.type(screen.getByRole("textbox"), "for beta");
+    first.unmount();
+    resetMailDraftMemoryForTest();
+
+    const second = render(composer("alpha", true));
+    expect(screen.getByRole("textbox")).toHaveValue("for beta");
+    expect(channel()).toHaveTextContent(chosen!);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(client.calls.filter((call) => call.command === "mail_post")).toHaveLength(1));
+    expect(client.calls.find((call) => call.command === "mail_post")?.request).toMatchObject({ project: "beta", body: "for beta" });
+    second.unmount();
+
+    const third = render(composer("alpha", true));
+    expect(channel()).toHaveTextContent(initial!);
+    third.unmount();
+
+    const single = render(composer("alpha", false));
+    const before = screen.getByRole("textbox").getAttribute("placeholder");
+    single.rerender(composer("beta", false));
+    expect(screen.getByRole("textbox").getAttribute("placeholder")).not.toBe(before);
   });
 
   it("takes no edits while a message is on its way", async () => {
