@@ -43,6 +43,7 @@ function makeSnapshot(names: [string, string][]): Snapshot {
       evaluated_at: "2026-11-29T22:00:00.000Z",
       projects,
     },
+    local: { vault_id: "v-fixture" },
   } as unknown as Snapshot;
 }
 

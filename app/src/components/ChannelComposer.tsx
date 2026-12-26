@@ -40,7 +40,8 @@ export function ChannelComposer({
 }: ChannelComposerProps) {
   const client = useClient();
   const [slug, setSlug] = useState(initialProject);
-  const metaKey = channelMetaDraftKey(channels ? "__all__" : slug);
+  const vault = snapshot.local.vault_id;
+  const metaKey = channelMetaDraftKey(vault, channels ? "__all__" : slug);
   const initialMeta = useRef(loadChannelMetaDraft(metaKey));
   const [node, setNode] = useState(() => initialNode ?? initialMeta.current?.node ?? "");
   const [pickingChannel, setPickingChannel] = useState(false);
@@ -351,7 +352,7 @@ export function ChannelComposer({
     <div className="cc">
       <MailComposer
         project={slug}
-        draftKey={channels ? "new:__all__" : mailDraftKey(slug)}
+        draftKey={mailDraftKey(vault, channels ? "__all__" : slug)}
         snapshot={snapshot}
         projectState={project}
         placeholder={tx("mb.message_channel", { project: title })}

@@ -10,6 +10,7 @@ import {
   resetMailDraftMemoryForTest,
   saveMailDraft,
 } from "../state/mailDrafts";
+import { makeSnapshot } from "./fixtures";
 import { readDraftFiles, removeDraftFiles } from "../state/draftFiles";
 
 const PNG_1X1 =
@@ -63,7 +64,7 @@ describe("local thread draft retention", () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(submitted[0]?.body).toBe("half typed thought");
     expect(submitted[0]?.images).toHaveLength(1);
-    expect(loadMailDraft(mailDraftKey("agendar"))).toBeNull();
+    expect(loadMailDraft(mailDraftKey("", "agendar"))).toBeNull();
 
     cleanup();
     render(
@@ -141,7 +142,7 @@ describe("local thread draft retention", () => {
         }}
       />
     );
-    const key = mailDraftKey("agendar", "thread-file");
+    const key = mailDraftKey("", "agendar", "thread-file");
     const first = render(composer);
     await user.type(screen.getByRole("textbox", { name: "Reply…" }), "see the file");
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -159,8 +160,28 @@ describe("local thread draft retention", () => {
     expect(await readDraftFiles(key)).toEqual([]);
   });
 
+  it("never shows one Vault's draft in another, even in a composer left open", async () => {
+    const user = userEvent.setup();
+    const inVault = (vault: string) => {
+      const snapshot = makeSnapshot();
+      snapshot.local.vault_id = vault;
+      return (
+        <MailComposer
+          project="agendar" threadId="thread-a" snapshot={snapshot} placeholder="Reply…" submitLabel="Reply" canMutate
+          onSubmit={async () => true}
+        />
+      );
+    };
+    const view = render(inVault("v-work"));
+    await user.type(screen.getByRole("textbox", { name: "Reply…" }), "for work only");
+    view.rerender(inVault("v-home"));
+    expect(screen.getByRole("textbox", { name: "Reply…" })).toHaveValue("");
+    view.rerender(inVault("v-work"));
+    expect(screen.getByRole("textbox", { name: "Reply…" })).toHaveValue("for work only");
+  });
+
   it("names a file it cannot bring back instead of dropping it in silence", async () => {
-    const key = mailDraftKey("agendar", "thread-lost");
+    const key = mailDraftKey("", "agendar", "thread-lost");
     saveMailDraft(key, {
       body: "see the file", drafts: [], files: [new File(["x"], "gone.pdf")], reportIds: [], threadRefs: [], handoff: null,
     });
@@ -175,7 +196,7 @@ describe("local thread draft retention", () => {
 
   it("does not read or overwrite local drafts in edit mode (existing !== undefined)", async () => {
     const user = userEvent.setup();
-    saveMailDraft(mailDraftKey("agendar", "t1"), {
+    saveMailDraft(mailDraftKey("", "agendar", "t1"), {
       body: "saved reply draft",
       drafts: [],
       reportIds: [],
@@ -199,7 +220,7 @@ describe("local thread draft retention", () => {
     const box = screen.getByRole("textbox", { name: "Edit…" });
     expect(box).toHaveValue("original message");
     await user.type(box, " edited");
-    expect(loadMailDraft(mailDraftKey("agendar", "t1"))?.body).toBe("saved reply draft");
+    expect(loadMailDraft(mailDraftKey("", "agendar", "t1"))?.body).toBe("saved reply draft");
   });
 
   it("degrades gracefully when localStorage throws QuotaExceededError while keeping images in memory", () => {

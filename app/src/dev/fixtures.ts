@@ -1855,6 +1855,7 @@ function buildFixtureSnapshotBase(): Snapshot {
       ],
     },
     local: {
+      vault_id: "v-01h0000000000000000000000",
       host: "h-01h0000000000000000000000",
       received_at: "2026-02-10T15:00:00.000Z",
       health: "healthy",

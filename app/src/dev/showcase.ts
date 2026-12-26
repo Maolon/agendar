@@ -305,6 +305,7 @@ export function buildShowcaseSnapshot(): Snapshot {
       at_risk: [],
     },
     local: {
+      vault_id: "v-01h0000000000000000000000",
       host: HOST,
       received_at: NOW,
       health: "healthy",

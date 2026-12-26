@@ -658,6 +658,7 @@ export function makeSnapshot(options: SnapshotOptions = {}): Snapshot {  const f
       ],
     },
     local: {
+      vault_id: "v-fixture",
       host: "h-fixture",
       received_at: EVALUATED_AT,
       health: "healthy",

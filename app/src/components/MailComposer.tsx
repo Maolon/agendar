@@ -144,7 +144,7 @@ export function MailComposer({
   onSubmit,
   onCancel,
 }: MailComposerProps) {
-  const effectiveDraftKey = existing === undefined ? (explicitDraftKey ?? mailDraftKey(project, threadId)) : null;
+  const effectiveDraftKey = existing === undefined ? (explicitDraftKey ?? mailDraftKey(snapshot?.local.vault_id ?? "", project, threadId)) : null;
   const initialDraft = useRef(effectiveDraftKey ? loadMailDraft(effectiveDraftKey) : null);
   const startBody = initialDraft.current ? initialDraft.current.body : initialBody;
   const startDrafts = initialDraft.current ? initialDraft.current.drafts : [];

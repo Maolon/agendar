@@ -679,6 +679,11 @@ impl Host {
             .as_ref()
             .map(|service| service.host().as_str().to_owned())
             .unwrap_or_default();
+        let vault_id = inner
+            .service
+            .as_ref()
+            .map(|service| service.vault().id().as_str().to_owned())
+            .unwrap_or_default();
         let mut capabilities = Vec::new();
         if let Some(service) = inner.service.as_ref() {
             for harness in [Harness::ClaudeCode, Harness::Generic] {
@@ -726,6 +731,7 @@ impl Host {
             object.insert("reason".to_owned(), json!(reason));
         }
         let mut status = json!({
+            "vault_id": vault_id,
             "host": host,
             "received_at": now,
             "health": "healthy",

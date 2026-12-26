@@ -5703,6 +5703,8 @@ fn a_stray_vault_file_degrades_local_health_and_is_named() {
     let (host, _ui, _sink) = fixture.host(ManualClock::new());
     let snapshot = fixture.snapshot(&host);
     assert_eq!(snapshot["local"]["health"], "healthy");
+    let vault = agendar_core::vault::Vault::open(&fixture.vault).expect("vault");
+    assert_eq!(snapshot["local"]["vault_id"], vault.id().as_str());
     assert_eq!(snapshot["local"]["diagnostics"], json!([]));
 
     let host_dir = std::fs::read_dir(fixture.vault.join("projects/demo"))

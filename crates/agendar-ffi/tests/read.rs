@@ -898,13 +898,15 @@ fn a_project_page_carries_the_desktop_activity_and_header_numbers() {
     assert_eq!((first.gate, first.phase), (StepGate::Open, None));
     assert!(first.depends_on.is_empty());
     assert_eq!(page.steps[1].depends_on, ["n0"]);
-    assert_eq!(
-        page.steps[1].late_by_s,
-        project.features[&NodePath::parse("n1").expect("node")]
-            .eta
-            .as_ref()
-            .expect("eta")
-            .late_by_s
+    let late_a_moment_later = project.features[&NodePath::parse("n1").expect("node")]
+        .eta
+        .as_ref()
+        .expect("eta")
+        .late_by_s;
+    assert!(
+        (0..=5).contains(&(late_a_moment_later - page.steps[1].late_by_s)),
+        "{late_a_moment_later} is not {} read a moment later",
+        page.steps[1].late_by_s
     );
 }
 

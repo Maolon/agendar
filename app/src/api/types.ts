@@ -976,6 +976,7 @@ export interface AdapterCapabilities {
 }
 
 export interface LocalStatus {
+  vault_id: VaultId;
   host: HostId;
   received_at: UtcTime;
   health: Health;

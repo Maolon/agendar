@@ -39,12 +39,12 @@ export interface RestoredDraftFiles {
   lost: string[];
 }
 
-export function mailDraftKey(project: string, threadId?: string): string {
-  return threadId ? `reply:${project}:${threadId}` : `new:${project}`;
+export function mailDraftKey(vault: string, project: string, threadId?: string): string {
+  return threadId ? `${vault}:reply:${project}:${threadId}` : `${vault}:new:${project}`;
 }
 
-export function channelMetaDraftKey(project: string): string {
-  return `channel:${project}`;
+export function channelMetaDraftKey(vault: string, project: string): string {
+  return `${vault}:channel:${project}`;
 }
 
 export function isMailDraftEmpty(
