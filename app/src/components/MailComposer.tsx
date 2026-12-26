@@ -370,7 +370,7 @@ export function MailComposer({
   }
 
   async function addFiles(files: File[]): Promise<void> {
-    if (!files.length) return;
+    if (!files.length || busy) return;
     setError(null);
     if (existing === undefined) {
       const annotatable = (file: File) => extForMime(file.type) && file.size <= MAIL_MAX_IMAGE_BYTES;
@@ -453,6 +453,7 @@ export function MailComposer({
     if (busy || restoringFiles || empty || tooLong || handoffNeedsText || !canMutate) return;
     setBusy(true);
     setError(null);
+    const sentImages = new Set(drafts.map((draft) => draft.id));
     try {
       const sent = await onSubmit({
         body: body.trim(),
@@ -470,11 +471,12 @@ export function MailComposer({
       });
       if (sent) {
         if (effectiveDraftKey) clearMailDraft(effectiveDraftKey);
+        if (loadedDraftKey.current !== effectiveDraftKey) return;
         setBody("");
         setCaret(0);
         setDismissedKey(null);
         setAttachments([]);
-        setDrafts([]);
+        setDrafts((current) => current.filter((draft) => !sentImages.has(draft.id)));
         setReportIds([]);
         setPickingReport(false);
         setThreadRefs([]);
@@ -490,7 +492,7 @@ export function MailComposer({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || busy) return;
 
     if (trigger) {
       if (event.key === "ArrowDown" && candidates.length) {
@@ -581,7 +583,7 @@ export function MailComposer({
       onDrop={onDrop}
     >
       {handoff ? (
-        <div className="mc-handoff" data-handoff={`${handoff.target.project}/${handoff.target.threadId}`}>
+        <div className="mc-handoff" inert={busy} data-handoff={`${handoff.target.project}/${handoff.target.threadId}`}>
           <Icon name="corner-up-right" size={13} />
           <span className="mc-handoff-t">
             {tx("xt.ho.banner", {
@@ -602,7 +604,7 @@ export function MailComposer({
         </div>
       ) : null}
       {tags || attachments.length || selectedReports.length || threadRefs.length ? (
-        <div className="mc-tags">
+        <div className="mc-tags" inert={busy}>
           {tags}
           {attachments.map((file, index) => (
             <span key={`${index}:${file.name}`} className="cc-tag report" title={file.name}>
@@ -676,6 +678,7 @@ export function MailComposer({
           ref={textareaRef}
           className="mc-body"
           value={body}
+          readOnly={busy}
           placeholder={placeholder}
           aria-label={placeholder}
           aria-expanded={trigger ? true : undefined}
@@ -701,6 +704,7 @@ export function MailComposer({
       {trigger ? (
         <div
           className={`mc-suggest ${suggestPlacement}`}
+          inert={busy}
           role="listbox"
           aria-label={trigger.kind === "#" ? tx("mb.tag_channels") : tx("mb.tag_steps")}
         >
@@ -735,7 +739,7 @@ export function MailComposer({
         </div>
       ) : null}
       {imageTotal ? (
-        <ul className="mc-thumbs" aria-label={tx("mb.images")}>
+        <ul className="mc-thumbs" inert={busy} aria-label={tx("mb.images")}>
           {kept.map((attachment) => (
             <li key={`${attachment.blob.sha256}.${attachment.blob.ext}`} className="mc-thumb">
               <BlobImage project={project} blob={attachment.blob} alt={attachment.caption ?? ""} />
@@ -778,7 +782,7 @@ export function MailComposer({
           ))}
         </ul>
       ) : null}
-      <div className="mc-bar" hidden={!showBar}>
+      <div className="mc-bar" hidden={!showBar} inert={busy}>
         <button
           type="button"
           className="icon-btn mc-attach"

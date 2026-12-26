@@ -160,6 +160,63 @@ describe("local thread draft retention", () => {
     expect(await readDraftFiles(key)).toEqual([]);
   });
 
+  it("takes no edits while a message is on its way", async () => {
+    const user = userEvent.setup();
+    let arrive: (sent: boolean) => void = () => undefined;
+    const sent: ComposedMail[] = [];
+    render(
+      <MailComposer
+        project="agendar" threadId="thread-slow" placeholder="Reply…" submitLabel="Reply" canMutate
+        onSubmit={(mail) => {
+          sent.push(mail);
+          return new Promise<boolean>((resolve) => {
+            arrive = resolve;
+          });
+        }}
+      />,
+    );
+    const box = screen.getByRole("textbox", { name: "Reply…" });
+    await user.type(box, "first");
+    await user.click(screen.getByRole("button", { name: /Reply/ }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    await user.type(box, " and more");
+    fireEvent.change(screen.getByTestId("mail-file"), { target: { files: [new File(["x"], "late.pdf")] } });
+    expect(box).toHaveValue("first");
+    expect(box).toHaveAttribute("readonly");
+    expect(screen.queryByText("late.pdf")).toBeNull();
+    arrive(true);
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(box).not.toHaveAttribute("readonly");
+    await user.type(box, "next");
+    expect(box).toHaveValue("next");
+  });
+
+  it("never clears another thread opened while a message was on its way", async () => {
+    const user = userEvent.setup();
+    let arrive: (sent: boolean) => void = () => undefined;
+    const composer = (threadId: string) => (
+      <MailComposer
+        project="agendar" threadId={threadId} placeholder="Reply…" submitLabel="Reply" canMutate
+        onSubmit={() => new Promise<boolean>((resolve) => {
+          arrive = resolve;
+        })}
+      />
+    );
+    saveMailDraft(mailDraftKey("", "agendar", "thread-other"), {
+      body: "kept", drafts: [], reportIds: [], threadRefs: [], handoff: null,
+    });
+    const view = render(composer("thread-sent"));
+    const box = screen.getByRole("textbox", { name: "Reply…" });
+    await user.type(box, "going");
+    await user.click(screen.getByRole("button", { name: /Reply/ }));
+    view.rerender(composer("thread-other"));
+    expect(box).toHaveValue("kept");
+    arrive(true);
+    await waitFor(() => expect(box).not.toHaveAttribute("readonly"));
+    expect(box).toHaveValue("kept");
+    expect(loadMailDraft(mailDraftKey("", "agendar", "thread-sent"))).toBeNull();
+  });
+
   it("never shows one Vault's draft in another, even in a composer left open", async () => {
     const user = userEvent.setup();
     const inVault = (vault: string) => {
