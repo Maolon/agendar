@@ -26,6 +26,7 @@ import {
   loadMailDraft,
   mailDraftKey,
   maxDraftImageSeq,
+  restoreDraftFiles,
   saveMailDraft,
 } from "../state/mailDrafts";
 import {
@@ -150,6 +151,7 @@ export function MailComposer({
   const [body, setBody] = useState(startBody);
   const [caret, setCaret] = useState(startBody.length);
   const [attachments, setAttachments] = useState<File[]>(initialDraft.current?.files ?? []);
+  const [restoringFiles, setRestoringFiles] = useState(Boolean(initialDraft.current?.pendingFiles?.length));
   const [drafts, setDrafts] = useState<DraftImage[]>(startDrafts);
   const [reportIds, setReportIds] = useState<string[]>(() => initialDraft.current?.reportIds ?? []);
   const [pickingReport, setPickingReport] = useState(false);
@@ -249,6 +251,24 @@ export function MailComposer({
     }
     saveMailDraft(effectiveDraftKey, { body, drafts, files: attachments, reportIds, threadRefs, handoff });
   }, [effectiveDraftKey, body, drafts, attachments, reportIds, threadRefs, handoff, initialBody]);
+
+  useEffect(() => {
+    if (effectiveDraftKey === null || !loadMailDraft(effectiveDraftKey)?.pendingFiles?.length) {
+      setRestoringFiles(false);
+      return;
+    }
+    let shown = true;
+    setRestoringFiles(true);
+    void restoreDraftFiles(effectiveDraftKey).then(({ files, lost }) => {
+      if (!shown) return;
+      if (files.length) setAttachments((current) => [...files, ...current]);
+      if (lost.length) setError(tx("mb.files_lost", { names: lost.join(", ") }));
+      setRestoringFiles(false);
+    });
+    return () => {
+      shown = false;
+    };
+  }, [effectiveDraftKey]);
 
   useEffect(() => {
     if (!pickingReport) return;
@@ -430,7 +450,7 @@ export function MailComposer({
   }
 
   async function submit(): Promise<void> {
-    if (busy || empty || tooLong || handoffNeedsText || !canMutate) return;
+    if (busy || restoringFiles || empty || tooLong || handoffNeedsText || !canMutate) return;
     setBusy(true);
     setError(null);
     try {
@@ -914,7 +934,7 @@ export function MailComposer({
             className="btn sm primary mc-send"
             aria-label={submitLabel}
             title={`${submitLabel} ${shortcut("mod+enter")}`}
-            disabled={busy || empty || tooLong || handoffNeedsText || !canMutate || (existing !== undefined && !attachmentsChanged && body.trim() === initialBody.trim())}
+            disabled={busy || restoringFiles || empty || tooLong || handoffNeedsText || !canMutate || (existing !== undefined && !attachmentsChanged && body.trim() === initialBody.trim())}
             onClick={() => void submit()}
           >
             <Icon name="send" size={13} />

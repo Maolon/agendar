@@ -3117,6 +3117,14 @@ fn a_process_killed_mid_copy_is_recovered_by_a_started_contender() {
                 && metadata.len() < bytes.len() as u64
             {
                 partial = true;
+                #[cfg(unix)]
+                assert!(
+                    std::process::Command::new("kill")
+                        .args(["-STOP", &owner.id().to_string()])
+                        .status()
+                        .expect("stop the owner")
+                        .success()
+                );
                 break;
             }
             if owner.try_wait().expect("owner").is_some() {

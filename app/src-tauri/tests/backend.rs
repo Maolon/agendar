@@ -6179,6 +6179,17 @@ fn mail_files_are_message_scoped_and_cannot_launch_programs() {
             .message
             .contains("program")
     );
+    for name in ["drawing.svg", "page.XHTML", "saved.mhtml", "data.xml"] {
+        let posted = post(name).expect("store, not open");
+        let open = json!({"project": "demo", "message_id": posted["message_id"], "blob": posted["artifacts"][0]["blob"], "name": name, "action": "open"});
+        assert!(
+            host.mail_file(&open)
+                .unwrap_err()
+                .message
+                .contains("file manager"),
+            "{name} would open with its scripts"
+        );
+    }
     request["name"] = json!("other.xlsx");
     assert!(
         host.mail_file(&request)

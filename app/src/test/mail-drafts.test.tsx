@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +10,7 @@ import {
   resetMailDraftMemoryForTest,
   saveMailDraft,
 } from "../state/mailDrafts";
+import { readDraftFiles, removeDraftFiles } from "../state/draftFiles";
 
 const PNG_1X1 =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
@@ -121,6 +123,54 @@ describe("local thread draft retention", () => {
       />,
     );
     expect(screen.getByRole("textbox", { name: "Reply…" })).toHaveValue("draft for A");
+  });
+
+  it("brings an attached file back after a restart and forgets it once sent", async () => {
+    const user = userEvent.setup();
+    const submitted: ComposedMail[] = [];
+    const composer = (
+      <MailComposer
+        project="agendar"
+        threadId="thread-file"
+        placeholder="Reply…"
+        submitLabel="Reply"
+        canMutate
+        onSubmit={async (mail) => {
+          submitted.push(mail);
+          return true;
+        }}
+      />
+    );
+    const key = mailDraftKey("agendar", "thread-file");
+    const first = render(composer);
+    await user.type(screen.getByRole("textbox", { name: "Reply…" }), "see the file");
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(["%PDF-1.7"], "review.pdf", { type: "application/pdf" })] } });
+    expect(await screen.findByText("review.pdf")).toBeInTheDocument();
+    first.unmount();
+    expect(await readDraftFiles(key)).toHaveLength(1);
+
+    resetMailDraftMemoryForTest();
+    render(composer);
+    expect(await screen.findByText("review.pdf")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Reply/ }));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    expect(submitted[0]?.files).toEqual([{ name: "review.pdf", data_base64: btoa("%PDF-1.7") }]);
+    expect(await readDraftFiles(key)).toEqual([]);
+  });
+
+  it("names a file it cannot bring back instead of dropping it in silence", async () => {
+    const key = mailDraftKey("agendar", "thread-lost");
+    saveMailDraft(key, {
+      body: "see the file", drafts: [], files: [new File(["x"], "gone.pdf")], reportIds: [], threadRefs: [], handoff: null,
+    });
+    await removeDraftFiles(key);
+    resetMailDraftMemoryForTest();
+    render(
+      <MailComposer project="agendar" threadId="thread-lost" placeholder="Reply…" submitLabel="Reply" canMutate onSubmit={async () => true} />,
+    );
+    expect(await screen.findByText(/gone\.pdf/)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Reply…" })).toHaveValue("see the file");
   });
 
   it("does not read or overwrite local drafts in edit mode (existing !== undefined)", async () => {

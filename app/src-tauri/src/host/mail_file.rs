@@ -161,6 +161,17 @@ fn requires_reveal(name: &str) -> bool {
                 | "pl"
                 | "html"
                 | "htm"
+                | "shtml"
+                | "xhtml"
+                | "xht"
+                | "xml"
+                | "xsl"
+                | "xslt"
+                | "svg"
+                | "svgz"
+                | "mht"
+                | "mhtml"
+                | "webarchive"
         )
     )
 }
