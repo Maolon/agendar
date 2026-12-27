@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agendar-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agendar-chrome",
  "agendar-cli",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-chrome"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agendar-core",
  "agendar-icloud",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "directories",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agendar-core",
  "agendar-peer",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-icloud"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -116,11 +116,11 @@ dependencies = [
 
 [[package]]
 name = "agendar-materialize"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "agendar-notify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2",
  "notify-rust",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "agendar-peer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agendar-core",
  "chrono",
