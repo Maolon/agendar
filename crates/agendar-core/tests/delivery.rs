@@ -1,9 +1,3 @@
-//! Cross-host delivery, the Codex queue contract and handoff on loss.
-//!
-//! These tests use two local data directories as two host identities sharing one
-//! Vault and a fake `codex` executable that records its argv. They never start
-//! the Codex daemon, install anything or contact a network service.
-
 mod support;
 
 use std::fs;
@@ -76,6 +70,7 @@ fn registration(scratch: &Scratch, harness: Harness, id: &str) -> SessionRegistr
         pid,
         process_start: process_identity(pid).expect("test process identity"),
         repo_root: scratch.repo.clone(),
+        terminal_id: None,
     }
 }
 
@@ -148,19 +143,14 @@ fn a_cross_host_answer_reaches_the_generic_session_as_an_inbox_packet() {
     let _attempt = start(&service_a, &session);
     let ask_id = ask(&service_a, &session);
 
-    // Host B's human writes the answer. It is a different host writer path.
     let answer = service_b
         .answer_decision(&project(), &ask_id, &option(), None, None, None)
         .expect("answer on host B");
 
-    // Host B's steward only knows host B's registrations; it must not invent a
-    // loss for host A's session.
     let b_report = steward_tick(&service_b).expect("host B steward tick");
     assert_eq!(b_report.lost, 0);
     assert_eq!(b_report.processed, 0);
 
-    // Host A's steward sees the synced answer; the generic adapter is pull-only,
-    // so readiness is an inbox packet, not a fabricated push.
     let a_report = steward_tick(&service_a).expect("host A steward tick");
     assert_eq!(a_report.delivered, 0);
     let (packets, _, _) = service_a
@@ -176,8 +166,6 @@ fn a_cross_host_answer_reaches_the_generic_session_as_an_inbox_packet() {
         "Choose A"
     );
 
-    // The CLI's successful inbox output records the checkpoint; the event is a
-    // steward-owned delivery fact on host A.
     service_a
         .mark_delivered(
             &project(),
@@ -213,7 +201,6 @@ fn a_cross_host_answer_reaches_the_generic_session_as_an_inbox_packet() {
         .expect("receipt from the remote answer");
     assert_eq!(receipt.source, agendar_core::model::ReceiptSource::Human);
 
-    // The answer file is under host B and the delivery event under host A.
     let host_a_dir = host_a
         .vault
         .join("projects")
@@ -233,7 +220,6 @@ fn a_cross_host_answer_reaches_the_generic_session_as_an_inbox_packet() {
         "host B writes its own operator stream"
     );
 
-    // Host B cannot write a delivery event for host A's session.
     let error = service_b
         .mark_delivered(
             &project(),
@@ -244,7 +230,6 @@ fn a_cross_host_answer_reaches_the_generic_session_as_an_inbox_packet() {
         .expect_err("a foreign session is never writable");
     assert_eq!(error.code(), ErrorCode::Context);
 
-    // Silence from host A is staleness after the freshness window, never lost.
     let later = now.add_seconds(20 * 60);
     let stale = service_b.export_state(later).expect("state later");
     let session_state = stale
@@ -327,6 +312,69 @@ fn codex_scratch(
 
 #[cfg(unix)]
 #[test]
+fn an_applied_answer_never_replays_to_an_unrelated_codex_thread() {
+    let (scratch, service, owner, _record, runs) = codex_scratch(false, true);
+    let (packets, _, _) = service
+        .inbox(&project(), &owner, None, false)
+        .expect("inbox");
+    let answer = packets[0].answer.as_ref().expect("human answer");
+    service
+        .ack(&project(), &owner, answer, Vec::new(), None)
+        .expect("owner applied the answer");
+
+    let other = register_session(
+        &service,
+        registration(&scratch, Harness::Codex, "other-thread"),
+    )
+    .expect("unrelated thread joins the project");
+    let (pending, _, _) = service
+        .inbox(&project(), &other, None, false)
+        .expect("inbox");
+    assert!(pending.is_empty());
+    let report = steward_tick(&service).expect("steward tick");
+    assert!(
+        !runs.exists(),
+        "an empty inbox must not trigger a queue call"
+    );
+    assert_eq!(report.delivered, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_is_queued_for_its_live_owner_and_for_no_other_thread() {
+    let (scratch, service, owner, _record, _runs) = codex_scratch(false, true);
+    let other = Scratch::new("other");
+    let (remote, _) = Service::init(&scratch.vault, &other.data).expect("second host");
+    let other_session = register_session(
+        &remote,
+        registration(&other, Harness::Codex, "other-thread"),
+    )
+    .expect("register other");
+    let (script, _, _) = fake_codex(&other.repo, "other-thread", false);
+    Config::update(remote.local().data_root(), |config| {
+        config.codex_bin = Some(script.to_string_lossy().into_owned());
+        Ok(())
+    })
+    .expect("set other codex path");
+
+    let report = steward_tick(&remote).expect("tick without the owner");
+    assert!(report.queued.is_empty());
+    let (packets, _, _) = remote
+        .inbox(&project(), &other_session, None, false)
+        .expect("inbox");
+    assert!(packets.is_empty());
+
+    let (pending, _, _) = service
+        .inbox(&project(), &owner, None, false)
+        .expect("inbox");
+    let report = steward_tick(&service).expect("owner's tick");
+    assert_eq!(report.queued.len(), 1);
+    assert_eq!(report.queued[0].session, owner);
+    assert_eq!(report.queued[0].packet, pending[0].id);
+}
+
+#[cfg(unix)]
+#[test]
 fn the_codex_steward_queues_to_the_original_thread_once_with_exact_argv() {
     let (_scratch, service, session, record, runs) = codex_scratch(false, true);
     let report = steward_tick(&service).expect("steward tick");
@@ -402,7 +450,6 @@ fn the_codex_steward_queues_to_the_original_thread_once_with_exact_argv() {
         "the fake transport ran exactly once"
     );
 
-    // No timer re-enqueue and no duplicate delivered event.
     let second = steward_tick(&service).expect("second tick");
     assert_eq!(second.delivered, 0);
     assert_eq!(
@@ -470,6 +517,7 @@ fn a_lost_feature_is_open_to_a_new_session_and_an_explicit_handoff_still_works()
             pid: dead_pid,
             process_start: dead_start,
             repo_root: scratch.repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register first session");
@@ -486,8 +534,6 @@ fn a_lost_feature_is_open_to_a_new_session_and_an_explicit_handoff_still_works()
     let state = service
         .export_state(agendar_core::vault::SystemClock.now())
         .expect("state");
-    // A lost session's step is free: open to any agent without a hand-off.
-    // The owner may still hand it over from its row.
     assert!(agendar_core::reduce::attention::runnable_for(
         &second,
         &node(),
@@ -512,7 +558,6 @@ fn a_lost_feature_is_open_to_a_new_session_and_an_explicit_handoff_still_works()
         .expect("handoff");
     assert_eq!(resolved["action"], "handoff");
 
-    // A handoff does not answer an independent open human question.
     let blocked_ask = service
         .ask(&project(), &second, &node(), card(), Mode::Ask, None)
         .expect("open ask after the loss");
@@ -581,6 +626,7 @@ fn claude_session(service: &Service, scratch: &Scratch, conversation: &str, pid:
             pid,
             process_start: process_identity(pid).expect("identity"),
             repo_root: scratch.repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register claude code session")
@@ -598,12 +644,10 @@ fn a_resumed_claude_code_conversation_keeps_its_session_and_steps() {
     child.kill().expect("kill");
     child.wait().expect("reap");
 
-    // Within the window an exited Claude Code process is not a loss.
     let report = steward_tick(&service).expect("tick");
     assert_eq!(report.lost, 0);
     assert_eq!(report.resumable, 1);
 
-    // `claude --resume` registers the same conversation from a new process.
     let resumed = claude_session(&service, &scratch, "conversation-1", std::process::id());
     assert_eq!(resumed, session, "the same Agendar session comes back");
     let runtime = RuntimeState::load(service.local(), service.vault()).expect("runtime");
@@ -627,8 +671,38 @@ fn a_resumed_claude_code_conversation_keeps_its_session_and_steps() {
             .all(|need| !need.id.starts_with("rescue:lost:")),
         "no hand-off item"
     );
-    // A later tick leaves the live, resumed session alone.
     assert_eq!(steward_tick(&service).expect("tick").lost, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resumed_conversation_is_continued_once_even_with_no_step() {
+    let scratch = Scratch::new("claude-talk");
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).expect("init");
+    let mut child = Command::new("sleep").arg("30").spawn().expect("spawn");
+    let session = claude_session(&service, &scratch, "conversation-3", child.id());
+    declare_board(&service, &session);
+    child.kill().expect("kill");
+    child.wait().expect("reap");
+    let later = agendar_core::vault::SystemClock
+        .now()
+        .add_seconds(CLAUDE_RESUME_GRACE_S + 60);
+    assert_eq!(steward_tick_at(&service, later).expect("tick").lost, 1);
+
+    let continued = || {
+        let state = service.export_state(later).expect("state");
+        state.projects[&project()].sessions[&session]
+            .continued_by
+            .clone()
+    };
+    assert_eq!(continued(), None);
+    let resumed = claude_session(&service, &scratch, "conversation-3", std::process::id());
+    assert_eq!(continued(), Some(resumed.clone()));
+    let events = service.export_state(later).expect("state").event_set_digest;
+    let again = claude_session(&service, &scratch, "conversation-3", std::process::id());
+    assert_eq!(again, resumed);
+    let after = service.export_state(later).expect("state").event_set_digest;
+    assert_eq!(after, events, "recorded once");
 }
 
 #[cfg(unix)]
@@ -662,8 +736,6 @@ fn an_exited_claude_code_session_is_lost_once_the_window_passes() {
             .any(|need| need.id.starts_with("rescue:lost:")),
         "the hand-off item reaches the human"
     );
-    // A resume after the loss starts a new session that continues the lost
-    // one: the same conversation takes its step back, no hand-off involved.
     let resumed = claude_session(&service, &scratch, "conversation-2", std::process::id());
     assert_ne!(resumed, session, "a sealed session never comes back");
     let state = service
@@ -684,8 +756,6 @@ fn an_exited_claude_code_session_is_lost_once_the_window_passes() {
             .all(|need| !need.id.starts_with("rescue:lost:")),
         "no hand-off item once the conversation is back"
     );
-    // The continuation pulses and finishes the attempt it took over: its
-    // events cite the predecessor's attempt and are not quarantined.
     service
         .pulse(
             &project(),
@@ -703,7 +773,7 @@ fn an_exited_claude_code_session_is_lost_once_the_window_passes() {
             &project(),
             &resumed,
             &node(),
-            &attempt,
+            Some(&attempt),
             agendar_core::model::WorkStatus::Done,
             Vec::new(),
             Some("finished after the restart".to_owned()),
@@ -737,7 +807,6 @@ fn an_exited_claude_code_session_is_lost_once_the_window_passes() {
         state.diagnostics
     );
 
-    // Another conversation never continues it.
     let stranger = claude_session(&service, &scratch, "conversation-3", std::process::id());
     let state = service
         .export_state(agendar_core::vault::SystemClock.now())
@@ -774,6 +843,7 @@ fn a_codex_turn_exit_is_resumable_and_raises_no_rescue() {
             pid: turn_pid,
             process_start: turn_start,
             repo_root: scratch.repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register codex session");
@@ -783,7 +853,6 @@ fn a_codex_turn_exit_is_resumable_and_raises_no_rescue() {
     child.wait().expect("reap the turn process");
     assert!(process_identity(turn_pid).is_none(), "the turn ended");
 
-    // A finished Codex turn is a resumable session, never an agent stopped.
     let report = steward_tick(&service).expect("steward tick");
     assert_eq!(report.lost, 0, "a Codex turn exit is not a loss");
     assert_eq!(report.resumable, 1);
@@ -822,8 +891,6 @@ fn a_codex_turn_exit_is_resumable_and_raises_no_rescue() {
         Liveness::Lost
     );
 
-    // An answer that arrives after the turn ended is still queued to the same
-    // durable thread.
     let (script, _record, runs) = fake_codex(scratch.repo.parent().expect("parent"), thread, false);
     Config::update(service.local().data_root(), |config| {
         config.codex_bin = Some(script.to_string_lossy().into_owned());
@@ -868,6 +935,7 @@ fn the_next_codex_turn_reuses_the_session_and_can_ack_a_delivered_packet() {
             pid: turn_pid,
             process_start: turn_start,
             repo_root: scratch.repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register codex session");
@@ -881,14 +949,12 @@ fn the_next_codex_turn_reuses_the_session_and_can_ack_a_delivered_packet() {
     })
     .expect("set local codex path");
 
-    // The turn process ends; the session is resumable, not lost.
     child.kill().expect("kill the turn process");
     child.wait().expect("reap the turn process");
     let ended = steward_tick(&service).expect("tick");
     assert_eq!(ended.lost, 0);
     assert_eq!(ended.resumable, 1);
 
-    // The human answers after the turn ended; the steward queues to the thread.
     let answer = service
         .answer_decision(&project(), &ask_id, &option(), None, None, None)
         .expect("human answer after the turn ended");
@@ -898,7 +964,6 @@ fn the_next_codex_turn_reuses_the_session_and_can_ack_a_delivered_packet() {
     assert_eq!(delivery.queued[0].status, "queued_waiting_for_resume");
     assert_eq!(recorded_argv(&record)[2], thread);
 
-    // The next `codex exec` turn is a new process with the same thread id.
     let live_pid = std::process::id();
     let resumed = register_session(
         &service,
@@ -909,6 +974,7 @@ fn the_next_codex_turn_reuses_the_session_and_can_ack_a_delivered_packet() {
             pid: live_pid,
             process_start: process_identity(live_pid).expect("test process identity"),
             repo_root: scratch.repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("re-register the same thread");
@@ -940,7 +1006,6 @@ fn the_next_codex_turn_reuses_the_session_and_can_ack_a_delivered_packet() {
         "re-registration raises no rescue item either"
     );
 
-    // Pending packets and acks keep working for the reused session.
     let after_resume = steward_tick(&service).expect("tick after re-registration");
     assert_eq!(after_resume.lost, 0);
     assert_eq!(

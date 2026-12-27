@@ -1,0 +1,75 @@
+.presence-row {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  row-gap: 6px;
+}
+
+.presence-meta {
+  color: var(--fg3);
+}
+
+.presence-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.presence-act {
+  flex: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--fg3);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.presence-row:hover .presence-act,
+.presence-row:focus-within .presence-act {
+  opacity: 1;
+}
+.presence-act:hover,
+.presence-act:focus-visible {
+  color: var(--fg);
+  text-decoration: underline;
+}
+@media (hover: none) {
+  .presence-act {
+    opacity: 1;
+  }
+}
+
+.presence-track {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.presence-track input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+}
+.presence-track-error {
+  flex-basis: 100%;
+  color: var(--amber-ink);
+  font-size: 12px;
+}
+
+@media (max-width: 520px) {
+  .presence-row {
+    grid-template-columns: 16px minmax(0, 1fr);
+  }
+  .presence-side {
+    grid-column: 2;
+    flex-wrap: wrap;
+  }
+}

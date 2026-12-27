@@ -38,7 +38,6 @@ describe("dependency graph", () => {
     expect(hotkeys?.className).toContain("assumed");
     const async = document.querySelector<HTMLElement>('[data-graph-node="feature:core/async"]');
     expect(async?.className).toContain("tainted");
-    // Basis and ETA both come from the feature record, never the DTO.
     expect(within(async as HTMLElement).getByText("Rework · 15m late")).toBeInTheDocument();
     const menubar = document.querySelector<HTMLElement>('[data-graph-node="feature:core/menubar"]');
     expect(within(menubar as HTMLElement).getByText("Menu bar triage")).toBeInTheDocument();
@@ -53,7 +52,6 @@ describe("dependency graph", () => {
       screen.getByRole("button", { name: "Open How should answers reach idle agents?" }),
     );
     expect(onOpenNeed).toHaveBeenCalledWith("need-ipc");
-    // The single click still traces instead of leaving the graph.
     expect(onSelect).not.toHaveBeenCalled();
 
     onOpenNeed.mockClear();
@@ -87,12 +85,10 @@ describe("dependency graph", () => {
     const client = createClient(createFixtureTransport(), "fixture");
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await userEvent.click(
       document.querySelector<HTMLElement>('[data-row="project:agendar"]') as HTMLElement,
     );
-    // Six features, the pending call and the pending review, straight from the
-    // dev fixture graph.
     await waitFor(() =>
       expect(document.querySelectorAll("[data-graph-node]")).toHaveLength(8),
     );
@@ -104,7 +100,6 @@ describe("dependency graph", () => {
     ).not.toBeNull();
 
     await userEvent.keyboard("{Escape}");
-    // The trace clears before Escape means “back to the brief”.
     expect(
       document.querySelector('[data-graph-node="feature:core/ask"] [aria-pressed="true"]'),
     ).toBeNull();
@@ -115,10 +110,8 @@ describe("dependency graph", () => {
     const client = createClient(createFixtureTransport(), "fixture");
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
 
-    // screen-clips's only decision is a defaulted assumption: dashed, not amber,
-    // and it must not offer an Open control it cannot honour.
     await userEvent.click(
       document.querySelector<HTMLElement>('[data-row="project:screen-clips"]') as HTMLElement,
     );
@@ -129,7 +122,6 @@ describe("dependency graph", () => {
     expect(assumed?.textContent).toContain("Assumed · not confirmed");
     expect(within(assumed as HTMLElement).queryByRole("button", { name: /^Open / })).toBeNull();
 
-    // The real pending amber card lives on agendar, with its exact need.
     await userEvent.click(
       document.querySelector<HTMLElement>('[data-row="project:agendar"]') as HTMLElement,
     );
@@ -169,8 +161,6 @@ describe("dependency graph", () => {
         onPlayed={() => undefined}
       />,
     );
-    // Four columns are 724 px wide at full size; the stage keeps that size and
-    // the .gwrap container scrolls horizontally (overflow-x: auto).
     const stage = document.querySelector<HTMLElement>(".gstage");
     expect(stage?.style.width).toBe("724px");
     const graph = document.querySelector<HTMLElement>(".graph");
@@ -219,7 +209,6 @@ describe("dependency graph", () => {
     await userEvent.click(row);
     const node = document.querySelector<HTMLElement>('[data-graph-node="feature:core/menubar"]');
     expect(node?.querySelector('[aria-pressed="true"]')).not.toBeNull();
-    // Ancestors stay lit; an unrelated branch is dimmed.
     expect(document.querySelector('[data-graph-node="feature:core/ask"]')?.className ?? "").not.toContain(
       "dim",
     );

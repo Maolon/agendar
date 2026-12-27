@@ -1,13 +1,3 @@
-/**
- * Search over what the snapshot already holds: needs, projects, steps,
- * decisions, reports and deliveries of every project. Client-side, so it
- * answers on each keystroke without a round trip.
- *
- * Matching is case-, accent- and width-insensitive (NFKD folding with marks
- * removed); every word of the query must appear in some field of the item.
- * Chinese text has no word breaks, so a query matches as a substring.
- */
-
 import { needQuestion, needReason } from "../i18n/msg";
 import { tx, type MessageKey } from "../i18n";
 import type {
@@ -17,26 +7,28 @@ import type {
   Snapshot,
 } from "../api/types";
 import { reviewLabel } from "./delivery";
+import { threadTitle } from "./mailbox";
+import { normalizeTag } from "./tags";
 import { PROGRESS_LABEL } from "./project";
 import { activeNeeds } from "./snooze";
 
-export type HitKind = "need" | "project" | "step" | "decision" | "report" | "delivery";
+export type HitKind = "need" | "project" | "step" | "thread" | "decision" | "report" | "delivery";
 
-/** Fixed group order in the results panel. */
-export const HIT_KINDS: readonly HitKind[] = ["need", "project", "step", "decision", "report", "delivery"];
+export const HIT_KINDS: readonly HitKind[] = ["need", "project", "step", "thread", "decision", "report", "delivery"];
 
-/** Rows per group before "N more". */
+export const THREAD_BODY_CAP = 2000;
+
 export const GROUP_CAP = 8;
 
 export type SearchTarget =
   | { kind: "need"; id: string }
   | { kind: "project"; project: string }
   | { kind: "step"; project: string; node: string }
+  | { kind: "thread"; project: string; threadId: string }
   | { kind: "decision"; project: string; id: string }
   | { kind: "report"; project: string; report: ReportState }
   | { kind: "delivery"; project: string; id: string };
 
-/** A folded string and, per folded UTF-16 unit, the original span it came from. */
 export interface Folded {
   text: string;
   starts: number[];
@@ -47,21 +39,18 @@ export interface SearchItem {
   key: string;
   kind: HitKind;
   title: string;
-  /** Quiet context parts: project · node or milestone · state. */
   context: string[];
   ts?: string | undefined;
-  /** Open or pending work ranks before finished work. */
   open: boolean;
-  /** Variant for the row icon (need kind, step progress). */
   variant?: string;
   target: SearchTarget;
   folded: Folded;
   body: string;
+  tags?: string[];
 }
 
 export interface SearchHit {
   item: SearchItem;
-  /** Matched spans of the title, in original string offsets. */
   ranges: [number, number][];
   score: number;
 }
@@ -71,7 +60,6 @@ export interface SearchGroup {
   hits: SearchHit[];
 }
 
-/** Fold one string for matching, keeping a map back to the original. */
 export function fold(value: string): Folded {
   let text = "";
   const starts: number[] = [];
@@ -89,11 +77,58 @@ export function fold(value: string): Folded {
   return { text, starts, ends };
 }
 
-/** The query as folded words; empty when there is nothing to search. */
 export function queryTokens(query: string): string[] {
   return fold(query)
     .text.split(/\s+/)
     .filter((token) => token.length > 0);
+}
+
+export interface ParsedQuery {
+  tokens: string[];
+  tags: string[];
+}
+
+const TAG_WORD = /^tag:/i;
+
+export function parseSearchQuery(query: string): ParsedQuery {
+  const words: string[] = [];
+  const tags: string[] = [];
+  for (const word of query.split(/\s+/)) {
+    if (!word) continue;
+    if (!TAG_WORD.test(word)) {
+      words.push(word);
+      continue;
+    }
+    const raw = word.slice(4);
+    if (!raw) continue;
+    const tag = normalizeTag(raw) ?? `tag:${raw.toLowerCase()}`;
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  return { tokens: queryTokens(words.join(" ")), tags };
+}
+
+export interface TagFragment {
+  start: number;
+  end: number;
+  prefix: string;
+}
+
+export function tagFragmentAt(value: string, caret: number): TagFragment | null {
+  const at = Math.min(Math.max(caret, 0), value.length);
+  let start = at;
+  while (start > 0 && !/\s/.test(value[start - 1]!)) start -= 1;
+  let end = at;
+  while (end < value.length && !/\s/.test(value[end]!)) end += 1;
+  const word = value.slice(start, end);
+  if (!TAG_WORD.test(word) || at < start + 4) return null;
+  return { start, end, prefix: word.slice(4).toLowerCase() };
+}
+
+export function completeTag(value: string, fragment: TagFragment, tag: string): { value: string; caret: number } {
+  const before = value.slice(0, fragment.start);
+  const after = value.slice(fragment.end).replace(/^\s*/, "");
+  const word = `tag:${tag} `;
+  return { value: `${before}${word}${after}`, caret: before.length + word.length };
 }
 
 const NEED_STATE: Record<NeedKind, MessageKey> = {
@@ -123,12 +158,15 @@ function item(
   };
 }
 
-/** Everything searchable in one snapshot, built once per snapshot and language. */
+function threadState(thread: { status: string; needs_agent_ack: boolean }): string {
+  if (thread.status === "resolved") return tx("mb.resolved");
+  return thread.needs_agent_ack ? tx("mb.waiting") : tx("mb.f.open");
+}
+
 export function buildSearchIndex(snapshot: Snapshot): SearchItem[] {
   const items: SearchItem[] = [];
   const projects = snapshot.state.projects;
   const shownNeeds = activeNeeds(snapshot);
-  /** Decisions and deliveries already listed under Needs you. */
   const covered = new Set<string>();
   for (const need of shownNeeds) {
     covered.add(need.source);
@@ -197,11 +235,34 @@ export function buildSearchIndex(snapshot: Snapshot): SearchItem[] {
       );
     }
 
+    for (const thread of Object.values(project.mail ?? {})) {
+      const tags = thread.tags ?? [];
+      const text = [thread.subject, ...thread.messages.map((message) => message.body)]
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, THREAD_BODY_CAP);
+      items.push({
+        ...item(
+          {
+            key: `thread:${slug}/${thread.id}`,
+            kind: "thread",
+            title: threadTitle(thread),
+            context: [projectTitle, tags.join(" · "), threadState(thread)],
+            ts: thread.updated_at,
+            open: thread.status === "open",
+            variant: thread.status,
+            target: { kind: "thread", project: slug, threadId: thread.id },
+          },
+          [text, ...tags],
+        ),
+        ...(tags.length ? { tags } : {}),
+      });
+    }
+
     for (const decision of Object.values(project.decisions)) {
       if (covered.has(decision.id)) continue;
       const receipt = decision.effective_receipt ? project.receipts[decision.effective_receipt] : undefined;
       const chose = receipt?.chose;
-      // An answer in the human's own words keeps its text in `consequence`.
       const own = chose?.id === "own" ? chose.consequence : undefined;
       const state = chose
         ? tx("search.dec.chose", { x: own ?? chose.label })
@@ -280,22 +341,25 @@ function titleRanges(folded: Folded, tokens: string[]): [number, number][] {
   return merged;
 }
 
-/**
- * Score: a title holding every word 0, some words 1, body only 2; finished
- * work adds 1.5, so an open body match still follows a finished title match
- * and an open partial-title match leads both.
- */
-export function matchItem(item: SearchItem, tokens: string[]): SearchHit | null {
+export function matchItem(item: SearchItem, tokens: string[], tags: string[] = []): SearchHit | null {
+  if (tags.length) {
+    if (item.kind !== "thread" || !tags.every((tag) => item.tags?.includes(tag))) return null;
+    if (!tokens.length) return { item, ranges: [], score: item.open ? 0 : 1.5 };
+  }
   if (!tokens.length) return null;
   let inTitle = 0;
+  let titleTokens = 0;
   for (const token of tokens) {
-    if (item.folded.text.includes(token)) inTitle += 1;
+    if (item.folded.text.includes(token)) {
+      inTitle += 1;
+      titleTokens += 1;
+    } else if (item.tags?.some((tag) => tag.includes(token))) inTitle += 1;
     else if (!item.body.includes(token)) return null;
   }
   const rank = inTitle === tokens.length ? 0 : inTitle > 0 ? 1 : 2;
   return {
     item,
-    ranges: inTitle ? titleRanges(item.folded, tokens) : [],
+    ranges: titleTokens ? titleRanges(item.folded, tokens) : [],
     score: rank + (item.open ? 0 : 1.5),
   };
 }
@@ -308,13 +372,12 @@ function compareHits(a: SearchHit, b: SearchHit): number {
   return a.item.title.localeCompare(b.item.title);
 }
 
-/** Ranked hits per type, in the fixed group order; empty groups are left out. */
 export function runSearch(index: SearchItem[], query: string): SearchGroup[] {
-  const tokens = queryTokens(query);
-  if (!tokens.length) return [];
+  const { tokens, tags } = parseSearchQuery(query);
+  if (!tokens.length && !tags.length) return [];
   const byKind = new Map<HitKind, SearchHit[]>();
   for (const entry of index) {
-    const hit = matchItem(entry, tokens);
+    const hit = matchItem(entry, tokens, tags);
     if (!hit) continue;
     const list = byKind.get(entry.kind);
     if (list) list.push(hit);

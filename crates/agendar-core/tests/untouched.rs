@@ -1,9 +1,3 @@
-//! The `untouched` label: a planned step that only agents wrote, nobody
-//! started, with no question on it and no word for 14 days. Each condition
-//! alone keeps the step unfolded; all together fold it; the owner's Keep (an
-//! operator patch on the step) unfolds it for good; hosts agree in any event
-//! order. Built from explicit events in memory.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -103,14 +97,12 @@ impl World {
         event
     }
 
-    /// An agent declares a step.
     fn declare(&mut self, by: &str, name: &str, s: i64) {
         let body = json!({"title": name, "slice": "s", "demo_kind": "cli_transcript",
                           "agent": agent(by)});
         self.push(&writer(by), s, "plan.feature", json!({"node": name}), body);
     }
 
-    /// An agent patches a field of a step (a word on it).
     fn agent_patch(&mut self, by: &str, name: &str, s: i64) {
         self.push(
             &writer(by),
@@ -121,7 +113,6 @@ impl World {
         );
     }
 
-    /// The owner's Keep: an operator patch on the step.
     fn keep(&mut self, name: &str, s: i64) {
         self.push(
             OPERATOR,
@@ -158,7 +149,6 @@ fn agent(session: &str) -> Value {
     json!({"session": session, "harness": "generic"})
 }
 
-/// Day 0: an agent declares the step. Nothing else.
 fn declared() -> World {
     let mut world = World::new();
     world.declare(S1, STEP, 0);
@@ -171,7 +161,6 @@ fn the_window_is_fourteen_days_of_event_time() {
     let world = declared();
     assert!(!untouched(&world.events, 14 * DAY - 1));
     assert!(untouched(&world.events, 14 * DAY));
-    // Still planned and still there: only the label differs.
     let state = reduce_at(&world.events, 30 * DAY);
     assert_eq!(step(&state, STEP).progress, Progress::Planned);
 }
@@ -180,7 +169,6 @@ fn the_window_is_fourteen_days_of_event_time() {
 fn each_condition_alone_keeps_the_step_unfolded() {
     let late = 30 * DAY;
 
-    // The owner wrote it.
     let mut world = World::new();
     world.push(
         OPERATOR,
@@ -191,12 +179,10 @@ fn each_condition_alone_keeps_the_step_unfolded() {
     );
     assert!(!untouched(&world.events, late), "owner declared it");
 
-    // The owner edited an agent's step.
     let mut world = declared();
     world.keep(STEP, DAY);
     assert!(!untouched(&world.events, late), "owner patched it");
 
-    // Started once (even if later dropped).
     let mut world = declared();
     let attempt = world.start(S1, STEP, DAY);
     assert!(!untouched(&world.events, late), "started");
@@ -209,18 +195,15 @@ fn each_condition_alone_keeps_the_step_unfolded() {
     );
     assert!(!untouched(&world.events, late), "started then dropped");
 
-    // An open question on it.
     let mut world = declared();
     world.ask(S1, STEP, DAY);
     assert!(!untouched(&world.events, late), "open question");
 
-    // Touched 13 days before as_of.
     let mut world = declared();
     world.agent_patch(S2, STEP, 2 * DAY);
     assert!(!untouched(&world.events, 15 * DAY), "touched 13 days ago");
     assert!(untouched(&world.events, 16 * DAY));
 
-    // Kept.
     let mut world = declared();
     world.keep(STEP, DAY);
     assert!(!untouched(&world.events, 365 * DAY), "kept");
@@ -231,7 +214,6 @@ fn all_conditions_together_fold_the_step_and_keep_unfolds_it_for_good() {
     let mut world = World::new();
     world.declare(S1, STEP, 0);
     world.agent_patch(S2, STEP, DAY);
-    // Another step in the same project is unaffected.
     world.declare(S2, "u/b", 10 * DAY);
 
     let state = reduce_at(&world.events, 15 * DAY);
@@ -280,8 +262,6 @@ fn two_hosts_agree_in_any_event_order() {
         duplicated.extend(world.events.iter().take(4).cloned());
         assert_eq!(forward, canonical(&duplicated, s), "rotated, day {s}");
     }
-    // The event set decides, not the event times: with the Keep present the
-    // step is never folded, whatever `as_of` is; without it, it is.
     assert!(!untouched(&world.events, 19 * DAY));
     let without_keep: Vec<Event> = world
         .events

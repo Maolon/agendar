@@ -16,7 +16,6 @@ import {
   consentDetection,
   installDetection,
   openedMessage,
-  SKILL_INSTALL_COMMAND,
   systemPermissionNote,
   vaultPathProblem,
 } from "../state/setup";
@@ -28,7 +27,6 @@ import {
   sha,
 } from "./fixtures";
 
-// Each test mounts its own tree: unmount it here so no earlier render is queried.
 afterEach(() => {
   cleanup();
 });
@@ -38,7 +36,6 @@ const STEP_ONE = "Where should Agendar keep its shared data?";
 const STEP_TWO = "Connect your tools";
 const CREATE = "Create folder and continue";
 
-/** The native shell's not-configured answer, with the revisions Setup needs. */
 function notConfigured(): ApiError {
   return new ApiError({
     code: "E_CONTEXT",
@@ -78,7 +75,6 @@ function renderSetup(client: FakeClient, overrides: Partial<ComponentProps<typeo
   };
 }
 
-/** Fill step 1 with the explicit button and wait for the optional step. */
 async function reachConnectStep(
   client: FakeClient,
   overrides: Partial<ComponentProps<typeof Setup>> = {},
@@ -109,12 +105,9 @@ describe("setup vault step", () => {
     expect(screen.getByRole("heading", { name: STEP_ONE })).toBeInTheDocument();
     expect(screen.getByLabelText("Shared data folder")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: CREATE })).toBeEnabled();
-    // One checkbox only: whether to create a custom folder. No acknowledgement,
-    // no tools and no notification controls on the required screen.
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
     expect(screen.queryByText(/agent skill/)).toBeNull();
     expect(screen.queryByText(/desktop notifications/i)).toBeNull();
-    // Location detection is read-only; no install or configuration is sent.
     expect(client.order).toEqual(["get_setup_locations"]);
   });
 
@@ -132,7 +125,6 @@ describe("setup vault step", () => {
     expect(screen.getByText(ICLOUD_LOCATION.path)).toBeVisible();
     expect(screen.queryByLabelText("Shared data folder", { selector: "input" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: /Create this folder/ })).toBeNull();
-    // The manual choice is the final location option.
     expect(screen.getAllByRole("radio").at(-1)).toBe(custom);
 
     await user.click(screen.getByRole("button", { name: CREATE }));
@@ -312,7 +304,6 @@ describe("setup vault step", () => {
     expect(screen.getByRole("button", { name: CREATE })).toBeDisabled();
     expect(screen.getByText(/Refreshing setup/)).toBeInTheDocument();
 
-    // Enter must not send the rejected revision again.
     await user.keyboard("{Enter}");
     expect(client.calls.filter((call) => call.command === "configure_vault")).toHaveLength(1);
 
@@ -358,8 +349,9 @@ describe("setup optional step", () => {
     expect(command).toBeEnabled();
     expect(notify).toBeEnabled();
     expect(screen.getAllByRole("checkbox")).toHaveLength(2);
-    expect(within(region("Agent skill")).getByText(SKILL_INSTALL_COMMAND)).toBeVisible();
-    // The PATH check is the only dry run; nothing is installed, consented or saved yet.
+    const skill = region("Agent skill");
+    expect(await within(skill).findByText("Not installed")).toBeVisible();
+    expect(within(skill).getByRole("button", { name: "Install Agent skill" })).toBeVisible();
     const requests = installRequests(client);
     expect(requests).toHaveLength(1);
     expect(requests.every((request) => request.dry_run && request.consent === false)).toBe(true);
@@ -390,7 +382,6 @@ describe("setup optional step", () => {
   });
 
   it("keeps the manual command collapsed and copyable", async () => {
-    // userEvent.setup() installs its own clipboard stub, so the mock goes in after it.
     const { user } = await reachConnectStep(new FakeClient());
     const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = vi.fn(async (_text: string) => undefined);
@@ -432,10 +423,10 @@ describe("setup optional step", () => {
     expect(alert).not.toHaveTextContent("AGENDAR_CLI_PATH");
     expect(alert).not.toHaveFocus();
     expect(within(cli).getByRole("checkbox", { name: "Command line is not verified" })).toBeDisabled();
-    // The skill command does not depend on the failed check.
-    expect(within(region("Agent skill")).getByText(SKILL_INSTALL_COMMAND)).toBeVisible();
+    expect(
+      await within(region("Agent skill")).findByRole("button", { name: "Install Agent skill" }),
+    ).toBeVisible();
 
-    // Retrying reloads only the failed check.
     await user.click(within(cli).getByRole("button", { name: "Check again" }));
     expect(await within(cli).findByText(PATH_LINK_PLAN.destination ?? "")).toBeVisible();
   });
@@ -502,29 +493,25 @@ describe("setup optional step", () => {
     expect(installRequests(client).every((request) => request.kind === "path_link")).toBe(true);
   });
 
-  it("shows the standard skill install command and never writes or detects a skill", async () => {
-    // userEvent.setup() installs its own clipboard stub, so the mock goes in after it.
+  it("installs the agent skill on one click and shows Installed", async () => {
     const client = new FakeClient();
     const { user } = await reachConnectStep(client);
-    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    const writeText = vi.fn(async (_text: string) => undefined);
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    try {
-      const skill = region("Agent skill");
-      expect(within(skill).getByText(SKILL_INSTALL_COMMAND)).toBeVisible();
-      expect(within(skill).queryByRole("checkbox")).toBeNull();
-      expect(within(skill).queryByText("Detected")).toBeNull();
-      expect(within(skill).queryByText(/SessionStart|PostToolUse|Stop hook/)).toBeNull();
+    const skill = region("Agent skill");
+    expect(await within(skill).findByText("Not installed")).toBeVisible();
+    expect(
+      within(skill).getByText("Kept another install at /home/u/.agents/skills/agendar."),
+    ).toBeVisible();
+    expect(within(skill).queryByRole("checkbox")).toBeNull();
+    expect(within(skill).queryByText(/SessionStart|PostToolUse|Stop hook/)).toBeNull();
 
-      await user.click(within(skill).getByRole("button", { name: "Copy command" }));
-      expect(writeText).toHaveBeenCalledWith("npx skills add Maolon/agendar -g");
-      expect(await within(skill).findByText("Copied.")).toBeInTheDocument();
-      expect(installRequests(client).every((request) => request.kind === "path_link")).toBe(true);
-      expect(installRequests(client).some((request) => !request.dry_run)).toBe(false);
-    } finally {
-      if (original) Object.defineProperty(navigator, "clipboard", original);
-      else Reflect.deleteProperty(navigator, "clipboard");
-    }
+    await user.click(within(skill).getByRole("button", { name: "Install Agent skill" }));
+    expect(await within(skill).findByText("Installed")).toBeVisible();
+    expect(within(skill).queryByRole("button", { name: "Install Agent skill" })).toBeNull();
+    expect(
+      client.calls.filter((call) => call.command === "skill").map((call) => call.request),
+    ).toEqual([{ action: "status" }, { action: "install" }, { action: "status" }]);
+    expect(installRequests(client).every((request) => request.kind === "path_link")).toBe(true);
+    expect(installRequests(client).some((request) => !request.dry_run)).toBe(false);
   });
 
   it("shows an already-linked command as checked and connected", async () => {
@@ -675,9 +662,7 @@ describe("setup optional step", () => {
     await user.click(screen.getByRole("button", { name: "Skip for now" }));
     expect(await screen.findByRole("heading", { name: "Agendar is ready to open" })).toHaveFocus();
     expect(screen.getByText("Command line: not connected. Nothing was installed.")).toBeInTheDocument();
-    expect(screen.getByText(/Agent skill: install it yourself with/)).toHaveTextContent(
-      SKILL_INSTALL_COMMAND,
-    );
+    expect(screen.getByText("Agent skill: not installed.")).toBeInTheDocument();
     expect(screen.getByText("Desktop notifications: Agendar consent is not stored.")).toBeInTheDocument();
     expect(installRequests(client).some((request) => !request.dry_run)).toBe(false);
     expect(onOpen).not.toHaveBeenCalled();
@@ -858,7 +843,6 @@ describe("setup inside the app", () => {
     await user.click(screen.getByRole("button", { name: CREATE }));
     await screen.findByRole("heading", { name: STEP_TWO });
 
-    // The snapshot refresh after configuration must not unmount the step.
     await waitFor(() => expect(client.snapshotCalls).toBeGreaterThanOrEqual(2));
     await screen.findByText(PATH_LINK_PLAN.destination ?? "");
     await waitFor(() =>
@@ -867,7 +851,7 @@ describe("setup inside the app", () => {
     expect(screen.getByRole("heading", { name: STEP_TWO })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Open Agendar" }));
-    expect(await screen.findByRole("heading", { name: /Since you last looked/ })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Now" })).toBeInTheDocument();
     expect(
       await screen.findByText(
         "Agendar is open. Not set up: command line, notification consent.",
@@ -885,7 +869,6 @@ describe("setup resume", () => {
     render(<App client={client} store={new SnapshotStore(client)} surface="main" />);
 
     await user.type(await screen.findByLabelText("Shared data folder"), VAULT);
-    // The snapshot refresh that follows the Vault step fails once.
     client.snapshotError = new ApiError({
       code: "E_IO",
       message: "Cannot reach the Agendar service.",

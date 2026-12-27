@@ -1,21 +1,18 @@
-//! The shared answer guard: revisions that never change by accident, the
-//! guard × surface table, the notice rules and every denial of an answer.
-
 use serde_json::json;
 
 use agendar_core::guard::{
-    AnswerDenial, AnswerRequest, Choice, Guard, Refusal, Surface, approve_eligible, check_answer,
-    choice_options, decision_revision, effective_risk, guard_for, need_revision, notice_eligible,
-    revision, surface_allows,
+    AnswerDenial, AnswerRequest, AnswerStage, Choice, Guard, Refusal, Surface, answer_guard,
+    answer_stage, approve_eligible, check_answer, choice_options, decision_revision,
+    effective_risk, guard_for, need_revision, notice_eligible, revision, same_as_effective,
+    surface_allows,
 };
 use agendar_core::model::{
     Confidence, DecisionLifecycle, DecisionState, EventId, NeedsKind, NeedsYouItem, NodePath,
-    OWN_ANSWER_MAX, OptionId, ProjectSlug, Reversibility, Sha256, State, UtcTime,
+    OWN_ANSWER_MAX, OptionId, ProjectSlug, ReceiptSource, Reversibility, Sha256, State, UtcTime,
 };
 
 const PROJECT: &str = "example";
 
-/// The reduced state a checked-in reducer fixture expects.
 fn fixture_state(name: &str) -> State {
     let path = format!(
         "{}/tests/fixtures/{name}/expected.json",
@@ -28,7 +25,6 @@ fn project() -> ProjectSlug {
     ProjectSlug::parse(PROJECT).expect("project")
 }
 
-/// The fixture's one decision and its project's policy revision.
 fn fixture(name: &str) -> (DecisionState, Sha256) {
     let state = fixture_state(name);
     let project = &state.projects[&project()];
@@ -58,13 +54,6 @@ fn need(kind: NeedsKind, source: &EventId, node: Option<&str>) -> NeedsYouItem {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Revisions
-// ---------------------------------------------------------------------------
-
-/// Prepare tokens, notices and mobile client actions bind to these hashes. The
-/// expected values were computed by the desktop's `projection.rs` before the
-/// functions moved here; a change means every outstanding answer goes stale.
 #[test]
 fn revisions_of_fixed_states_are_byte_identical_to_the_desktop_ones() {
     let golden = [
@@ -85,13 +74,20 @@ fn revisions_of_fixed_states_are_byte_identical_to_the_desktop_ones() {
         ),
     ];
     for (name, as_reduced, without_receipt) in golden {
-        let (decision, policy) = fixture(name);
+        let (mut decision, policy) = fixture(name);
+        if decision.applied_answer.is_some() {
+            assert_eq!(
+                decision_revision(&project(), &decision, &policy).as_str(),
+                "9a770bab23176f400bff07b8166e8cc7537311f71ed8708e139bf4525a94aeab",
+                "{name} acked"
+            );
+            decision.applied_answer = None;
+        }
         assert_eq!(
             decision_revision(&project(), &decision, &policy).as_str(),
             as_reduced,
             "{name}"
         );
-        // A row that shows a decision carries the decision's revision.
         let row = need(
             NeedsKind::Decide,
             &decision.id,
@@ -128,11 +124,6 @@ fn revisions_of_fixed_states_are_byte_identical_to_the_desktop_ones() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Guard and surface
-// ---------------------------------------------------------------------------
-
-/// The fixture's question, open again, with the given risk facts.
 fn open_decision(
     risk: Reversibility,
     confidence: Confidence,
@@ -216,12 +207,15 @@ fn the_app_answers_every_guard_and_button_surfaces_only_easy_ones() {
         (Guard::Easy, Surface::App, true),
         (Guard::Easy, Surface::Notification, true),
         (Guard::Easy, Surface::Island, true),
+        (Guard::Easy, Surface::Watch, true),
         (Guard::Choose, Surface::App, true),
         (Guard::Choose, Surface::Notification, false),
         (Guard::Choose, Surface::Island, false),
+        (Guard::Choose, Surface::Watch, false),
         (Guard::Confirm, Surface::App, true),
         (Guard::Confirm, Surface::Notification, false),
         (Guard::Confirm, Surface::Island, false),
+        (Guard::Confirm, Surface::Watch, false),
     ];
     for (guard, surface, allowed) in table {
         assert_eq!(
@@ -232,15 +226,10 @@ fn the_app_answers_every_guard_and_button_surfaces_only_easy_ones() {
     }
     assert_eq!(
         Surface::ALL.map(Surface::as_str),
-        ["app", "notification", "island"]
+        ["app", "notification", "island", "watch"]
     );
 }
 
-// ---------------------------------------------------------------------------
-// The answer check
-// ---------------------------------------------------------------------------
-
-/// A state whose one question is `decision`, and that question's revision.
 fn state_with(decision: DecisionState) -> (State, EventId, Sha256) {
     let mut state = fixture_state("one-question");
     let slug = project();
@@ -332,7 +321,6 @@ fn an_answer_is_refused_with_one_typed_reason() {
         Err(refused(Refusal::StaleRevision, false))
     );
 
-    // A closed question says so whether or not its revision moved as well.
     for (lifecycle, refusal) in [
         (DecisionLifecycle::Answered, Refusal::AlreadyAnswered),
         (DecisionLifecycle::Acked, Refusal::AlreadyAnswered),
@@ -355,7 +343,6 @@ fn an_answer_is_refused_with_one_typed_reason() {
         );
     }
 
-    // The reduced fixtures agree: an acked answer and a withdrawn question.
     for (name, refusal) in [
         ("one-question", Refusal::AlreadyAnswered),
         ("answer-race", Refusal::AlreadyAnswered),
@@ -364,8 +351,13 @@ fn an_answer_is_refused_with_one_typed_reason() {
         let state = fixture_state(name);
         let (decision, policy) = fixture(name);
         let revision = decision_revision(&project(), &decision, &policy);
+        let effective = decision
+            .effective_receipt
+            .as_ref()
+            .and_then(|id| state.projects[&project()].receipts.get(id))
+            .map_or_else(|| adapters.clone(), |receipt| receipt.chose.id.clone());
         let denial =
-            check_answer(&state, &request(&adapters, &decision.id, &revision)).unwrap_err();
+            check_answer(&state, &request(&effective, &decision.id, &revision)).unwrap_err();
         assert_eq!(denial, refused(refusal, true), "{name}");
         assert_eq!(denial.refusal(), Some(refusal));
     }
@@ -407,7 +399,6 @@ fn the_choice_and_its_echoed_label_must_belong_to_the_card() {
         assert_eq!(denial.refusal(), None);
     }
 
-    // An easy card may be answered without an echo; a given echo must match.
     assert!(check(easy(), Choice::Option(&adapters), None).is_ok());
     assert!(
         check(
@@ -451,7 +442,6 @@ fn the_choice_and_its_echoed_label_must_belong_to_the_card() {
             .is_ok()
         );
     }
-    // A card whose option has no label still needs a deliberate echo.
     let mut unlabelled = choose();
     unlabelled.card.options[0].label = " ".to_owned();
     assert_eq!(
@@ -493,14 +483,13 @@ fn own_words_are_trimmed_bounded_and_written_only_in_the_app() {
         Err(AnswerDenial::OwnAnswerTooLong)
     );
 
-    for surface in [Surface::Notification, Surface::Island] {
+    for surface in [Surface::Notification, Surface::Island, Surface::Watch] {
         assert_eq!(
             check(easy(), "Ship both.", surface, None),
             Err(refused(Refusal::SurfaceNotAllowed, true)),
             "{surface:?}"
         );
     }
-    // On a choose or confirm card the echo is the own option's label.
     for decision in [choose(), confirm()] {
         assert_eq!(
             check(decision.clone(), "Ship both.", Surface::App, None),
@@ -509,10 +498,6 @@ fn own_words_are_trimmed_bounded_and_written_only_in_the_app() {
         assert!(check(decision, "Ship both.", Surface::App, Some(&label)).is_ok());
     }
 }
-
-// ---------------------------------------------------------------------------
-// Notice rules
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_notice_offers_answers_only_for_an_open_plainly_easy_question() {
@@ -535,7 +520,6 @@ fn a_notice_offers_answers_only_for_an_open_plainly_easy_question() {
         Some(("adapters".to_owned(), "Use harness adapters".to_owned()))
     );
 
-    // The recommended option comes first, and three buttons are the most.
     let mut many = easy();
     many.card.recommended.option = option("inbox");
     for id in ["third", "fourth"] {
@@ -545,8 +529,6 @@ fn a_notice_offers_answers_only_for_an_open_plainly_easy_question() {
     }
     assert_eq!(labels(&many), ["inbox", "adapters", "third"]);
 
-    // Low confidence: each button is still an explicit choice, but there is
-    // no approval of the recommendation.
     let low = open_decision(Reversibility::Easy, Confidence::Low, false, "Blocked.");
     assert_eq!(labels(&low), ["adapters", "inbox"]);
     assert_eq!(approve(&low), None);
@@ -579,7 +561,6 @@ fn a_notice_offers_answers_only_for_an_open_plainly_easy_question() {
         assert_eq!(approve(&closed), None);
     }
 
-    // Only a question row answers; a rescue or review row is announced or not.
     let rescue = need(NeedsKind::Rescue, &plain.id, Some("x"));
     assert!(choice_options(&rescue, Some(&plain)).is_empty());
     assert_eq!(approve_eligible(&rescue, None), None);
@@ -590,4 +571,250 @@ fn a_notice_offers_answers_only_for_an_open_plainly_easy_question() {
     for kind in [NeedsKind::Confirm, NeedsKind::Review] {
         assert!(!notice_eligible(&need(kind, &plain.id, Some("x"))));
     }
+}
+
+fn label(state: &State, ask: &EventId, option: &OptionId) -> String {
+    state.projects[&project()].decisions[ask]
+        .card
+        .options
+        .iter()
+        .find(|candidate| &candidate.id == option)
+        .expect("option")
+        .label
+        .clone()
+}
+
+fn current(state: &State, ask: &EventId) -> Sha256 {
+    let slug = project();
+    let project = &state.projects[&slug];
+    decision_revision(&slug, &project.decisions[ask], &project.policy.revision)
+}
+
+#[test]
+fn the_app_changes_a_human_answer_with_a_raised_guard() {
+    let adapters = option("adapters");
+    let inbox = option("inbox");
+    let state = fixture_state("answer-race");
+    let ask = state.projects[&project()]
+        .decisions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let decision = &state.projects[&project()].decisions[&ask];
+    let project_state = &state.projects[&project()];
+    assert_eq!(decision.lifecycle, DecisionLifecycle::Answered);
+    assert_eq!(guard_for(&decision.card), Guard::Easy);
+    assert_eq!(answer_guard(project_state, decision), Guard::Choose);
+    assert_eq!(
+        answer_stage(project_state, decision, Surface::App),
+        Ok(AnswerStage::Change { acked: false })
+    );
+    let revision = current(&state, &ask);
+    let adapters_label = label(&state, &ask, &adapters);
+    let inbox_label = label(&state, &ask, &inbox);
+    let check = |choice, surface, echo: Option<&str>, expected: &Sha256| {
+        check_answer(
+            &state,
+            &AnswerRequest {
+                ask: &ask,
+                choice,
+                expected_revision: expected,
+                surface,
+                echo_label: echo,
+            },
+        )
+    };
+    let checked = check(
+        Choice::Option(&adapters),
+        Surface::App,
+        Some(&adapters_label),
+        &revision,
+    )
+    .expect("a change from the app");
+    assert_eq!(checked.stage, AnswerStage::Change { acked: false });
+    assert_eq!(checked.guard, Guard::Choose);
+    assert_eq!(checked.chosen.id, adapters);
+    assert_eq!(
+        check(Choice::Option(&adapters), Surface::App, None, &revision),
+        Err(AnswerDenial::EchoMissing)
+    );
+    assert_eq!(
+        check(
+            Choice::Option(&inbox),
+            Surface::App,
+            Some(&inbox_label),
+            &revision
+        ),
+        Err(refused(Refusal::AlreadyAnswered, true))
+    );
+    let other = Sha256::from_bytes(b"another revision");
+    assert_eq!(
+        check(
+            Choice::Option(&adapters),
+            Surface::App,
+            Some(&adapters_label),
+            &other
+        ),
+        Err(refused(Refusal::StaleRevision, false))
+    );
+    for surface in [Surface::Notification, Surface::Island, Surface::Watch] {
+        assert_eq!(
+            answer_stage(project_state, decision, surface),
+            Err(Refusal::AlreadyAnswered)
+        );
+        assert_eq!(
+            check(
+                Choice::Option(&adapters),
+                surface,
+                Some(&adapters_label),
+                &revision
+            ),
+            Err(refused(Refusal::AlreadyAnswered, true)),
+            "{surface:?}"
+        );
+    }
+
+    let state = fixture_state("one-question");
+    let ask = state.projects[&project()]
+        .decisions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let project_state = &state.projects[&project()];
+    let decision = &project_state.decisions[&ask];
+    assert_eq!(decision.lifecycle, DecisionLifecycle::Acked);
+    assert_eq!(answer_guard(project_state, decision), Guard::Confirm);
+    let revision = current(&state, &ask);
+    let request = |expected| AnswerRequest {
+        ask: &ask,
+        choice: Choice::Option(&inbox),
+        expected_revision: expected,
+        surface: Surface::App,
+        echo_label: Some(&inbox_label),
+    };
+    let checked = check_answer(&state, &request(&revision)).expect("a pivot from the app");
+    assert_eq!(checked.stage, AnswerStage::Change { acked: true });
+    assert_eq!(checked.guard, Guard::Confirm);
+    let mut unacked = decision.clone();
+    unacked.applied_answer = None;
+    let before_ack = decision_revision(&project(), &unacked, &project_state.policy.revision);
+    assert_eq!(
+        check_answer(&state, &request(&before_ack)),
+        Err(refused(Refusal::StaleRevision, false))
+    );
+
+    let mut amended = state.clone();
+    let project_mut = amended.projects.get_mut(&project()).unwrap();
+    project_mut.decisions.get_mut(&ask).unwrap().lifecycle = DecisionLifecycle::Amended;
+    project_mut.decisions.get_mut(&ask).unwrap().pending_pivot = true;
+    let checked = check_answer(&amended, &request(&revision)).expect("amended");
+    assert_eq!(checked.stage, AnswerStage::Change { acked: true });
+    assert_eq!(checked.guard, Guard::Confirm);
+}
+
+#[test]
+fn defaults_stay_answered_and_own_words_compare_trimmed() {
+    let inbox = option("inbox");
+    let state = fixture_state("one-question");
+    let ask = state.projects[&project()]
+        .decisions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let inbox_label = label(&state, &ask, &inbox);
+
+    let mut defaulted = state.clone();
+    let project_mut = defaulted.projects.get_mut(&project()).unwrap();
+    project_mut.decisions.get_mut(&ask).unwrap().lifecycle = DecisionLifecycle::Defaulted;
+    let mut acked_default = state.clone();
+    let project_mut = acked_default.projects.get_mut(&project()).unwrap();
+    let receipt = project_mut.decisions[&ask]
+        .effective_receipt
+        .clone()
+        .unwrap();
+    project_mut.receipts.get_mut(&receipt).unwrap().source = ReceiptSource::Assumed;
+    for (name, state) in [("defaulted", &defaulted), ("acked default", &acked_default)] {
+        let project_state = &state.projects[&project()];
+        let decision = &project_state.decisions[&ask];
+        assert_eq!(
+            answer_stage(project_state, decision, Surface::App),
+            Err(Refusal::AlreadyAnswered),
+            "{name}"
+        );
+        assert_eq!(
+            answer_guard(project_state, decision),
+            guard_for(&decision.card)
+        );
+        let revision = current(state, &ask);
+        assert_eq!(
+            check_answer(
+                state,
+                &AnswerRequest {
+                    ask: &ask,
+                    choice: Choice::Option(&inbox),
+                    expected_revision: &revision,
+                    surface: Surface::App,
+                    echo_label: Some(&inbox_label),
+                },
+            ),
+            Err(refused(Refusal::AlreadyAnswered, true)),
+            "{name}"
+        );
+    }
+
+    let mut own = fixture_state("answer-race");
+    let ask = own.projects[&project()]
+        .decisions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let project_mut = own.projects.get_mut(&project()).unwrap();
+    let receipt = project_mut.decisions[&ask]
+        .effective_receipt
+        .clone()
+        .unwrap();
+    let words = project_mut.decisions[&ask].card.own_option("Ship it");
+    let stored = project_mut.receipts.get_mut(&receipt).unwrap();
+    stored.chose = words;
+    stored.own_answer = Some("Ship it".to_owned());
+    let project_state = &own.projects[&project()];
+    let decision = &project_state.decisions[&ask];
+    assert!(same_as_effective(
+        project_state,
+        decision,
+        Choice::Own("  Ship it ")
+    ));
+    assert!(!same_as_effective(
+        project_state,
+        decision,
+        Choice::Own("Hold it")
+    ));
+    assert!(!same_as_effective(
+        project_state,
+        decision,
+        Choice::Option(&inbox)
+    ));
+    let revision = current(&own, &ask);
+    let check = |text: &str| {
+        let echo = decision.card.own_option(text.trim()).label;
+        check_answer(
+            &own,
+            &AnswerRequest {
+                ask: &ask,
+                choice: Choice::Own(text),
+                expected_revision: &revision,
+                surface: Surface::App,
+                echo_label: Some(&echo),
+            },
+        )
+    };
+    assert_eq!(
+        check(" Ship it "),
+        Err(refused(Refusal::AlreadyAnswered, true))
+    );
+    assert!(check("Hold it").is_ok());
 }

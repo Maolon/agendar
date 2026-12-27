@@ -19,7 +19,6 @@ function snapshotWith(needs: Snapshot["needs"]): Snapshot {
 
 describe("questions on closed steps", () => {
   const active = makeNeed({ id: `decide:${ulid(1)}`, source: ulid(1), question: "Still needed?", unblocks: [] });
-  // Inside the window: labelled, still active.
   const closing = makeNeed({
     id: `decide:${ulid(2)}`,
     source: ulid(2),
@@ -27,7 +26,6 @@ describe("questions on closed steps", () => {
     unblocks: [],
     closed_step: { since: "2026-02-10T10:00:00.000Z" },
   });
-  // A day after the step closed: folded out of Needs you.
   const folded = makeNeed({
     id: `decide:${ulid(3)}`,
     source: ulid(3),

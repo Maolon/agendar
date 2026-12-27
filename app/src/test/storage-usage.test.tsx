@@ -14,7 +14,6 @@ function numbers(patch: Partial<UsageNumbers>): UsageNumbers {
 
 const tally = (count: number, bytes: number, local = bytes) => ({ count, bytes, local_bytes: local });
 
-/** An archived project that could free its delivery attachments, and a live one that frees nothing. */
 function twoProjects(): ProjectUsage[] {
   return [
     {
@@ -93,10 +92,8 @@ describe("storage usage", () => {
     const old = within(table).getByRole("row", { name: /Old launch/ });
     expect(cellsOf(old)).toEqual(["6.6 MB", "5.9 MB", "3.1 MB"]);
     expect(within(old).getByText("Archived")).toBeInTheDocument();
-    // Nothing else to say about it: no secondary line.
     expect(within(old).getByRole("rowheader").textContent).toBe("Old launchArchived");
 
-    // A live project frees nothing; the other numbers sit quietly under its name.
     const alpha = within(table).getByRole("row", { name: /Alpha project/ });
     expect(cellsOf(alpha)).toEqual(["2.4 MB", "2.0 MB", "—"]);
     expect(within(alpha).getByText("Superseded 800 KB · Unreferenced 48 KB · On this computer 1.9 MB")).toBeInTheDocument();
@@ -104,7 +101,6 @@ describe("storage usage", () => {
     const all = within(table).getByRole("row", { name: /All projects/ });
     expect(cellsOf(all)).toEqual(["9.0 MB", "7.9 MB", "3.1 MB"]);
 
-    // It measures and lists; there is nothing to press.
     expect(within(usage).queryByRole("button")).toBeNull();
     expect(client.order).toContain("get_storage_usage");
   });

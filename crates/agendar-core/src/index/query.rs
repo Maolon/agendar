@@ -1,9 +1,3 @@
-//! Typed read queries over the projection tables.
-//!
-//! Queries are bound-parameter SQL only and never interpolate Vault text. Local
-//! status, preferences and registration live elsewhere: `snapshot`
-//! reports `E_NOT_IMPLEMENTED` until the app shell supplies those local facts.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::params;
@@ -16,9 +10,9 @@ use crate::model::{
     Progress, ProjectSlug, ProjectState, ProjectSummary, Receipt, ReviewStatus, ReviewVerdict,
     RuleState, SessionId, Sha256, UtcTime, WorkStatus,
 };
+use crate::reduce::audience::{Route, answer_route};
 use crate::reduce::{ReduceContext, reduce};
 
-/// One typed query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Query {
@@ -53,12 +47,10 @@ pub enum Query {
     Health,
 }
 
-/// Default page size when `limit` is omitted from a history request.
 fn default_history_limit() -> u16 {
     HISTORY_DEFAULT_LIMIT
 }
 
-/// One plain-text event summary row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventSummary {
@@ -70,7 +62,6 @@ pub struct EventSummary {
     pub text: String,
 }
 
-/// One source file health row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileHealth {
@@ -80,11 +71,6 @@ pub struct FileHealth {
     pub health: String,
 }
 
-/// A local health note about one Vault file: its content is not on this
-/// computer yet (`source_waiting`, retryable) or its name is not a writer file
-/// (`source_stray`, a conflict copy or foreign file whose events are not read).
-/// One more note, `awaiting_newer_version` with path `projects`, counts the
-/// event lines this version cannot read but a newer one may.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDiagnostic {
@@ -94,7 +80,6 @@ pub struct SourceDiagnostic {
     pub retryable: bool,
 }
 
-/// The source notes the last full ingest recorded.
 pub fn source_diagnostics(index: &Index) -> Result<Vec<SourceDiagnostic>> {
     use crate::index::ingest::{SOURCE_STRAY, SOURCE_WAITING};
     let mut statement = index
@@ -132,8 +117,6 @@ pub fn source_diagnostics(index: &Index) -> Result<Vec<SourceDiagnostic>> {
     Ok(notes)
 }
 
-/// Code of the one health note that counts the lines kept for a newer
-/// Agendar version.
 pub const AWAITING_NEWER_VERSION: &str = "awaiting_newer_version";
 
 fn awaiting_newer_version(lines: u64) -> SourceDiagnostic {
@@ -152,7 +135,6 @@ fn awaiting_newer_version(lines: u64) -> SourceDiagnostic {
     }
 }
 
-/// One rule with the identity of its winning event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleRecord {
@@ -162,6 +144,7 @@ pub struct RuleRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum QueryResult {
     Project {
         state: ProjectState,
@@ -193,23 +176,16 @@ pub enum QueryResult {
         invalid: u64,
         generation: u64,
         event_set_digest: Option<Sha256>,
-        /// Files waiting for the sync app, and stray file names.
         #[serde(default)]
         diagnostics: Vec<SourceDiagnostic>,
     },
 }
 
-/// Maximum scalar length of a search string.
 pub const SEARCH_MAX_SCALARS: usize = 200;
 
-/// Default history page size.
 pub const HISTORY_DEFAULT_LIMIT: u16 = 50;
 
-/// Execute one typed query at one evaluation time.
 pub fn query(index: &Index, request: Query, now: UtcTime) -> Result<QueryResult> {
-    // Composite queries run in one read transaction: another process committing
-    // an ingest can never expose a summary with children from a different
-    // generation, or a decision without its matching receipt.
     read_transaction(&index.connection, || query_inner(index, request, now))
 }
 
@@ -351,8 +327,6 @@ fn query_inner(index: &Index, request: Query, now: UtcTime) -> Result<QueryResul
                     projects.push(state.summary.clone());
                 }
                 for row in &state.needs_you {
-                    // The tie-break uses every project need, not only the rows
-                    // that matched the search text.
                     all_needs.push(row.clone());
                     if row.question.to_lowercase().contains(&needle)
                         || row.reason.to_lowercase().contains(&needle)
@@ -563,6 +537,8 @@ fn load_project(index: &Index, slug: &ProjectSlug) -> Result<Option<ProjectState
     }
     let needs_you = needs_for_project(index, slug)?;
     Ok(Some(ProjectState {
+        resources: BTreeMap::new(),
+        points: BTreeMap::new(),
         summary,
         features,
         decisions,
@@ -572,8 +548,13 @@ fn load_project(index: &Index, slug: &ProjectSlug) -> Result<Option<ProjectState
         policy,
         sessions,
         needs_you,
-        // Reports live in the reduced state; the index view carries none.
         reports: Vec::new(),
+        observed_agents: Vec::new(),
+        mail: BTreeMap::new(),
+        mail_deleted: std::collections::BTreeSet::new(),
+        mail_tags: Vec::new(),
+        mail_tag_aliases: BTreeMap::new(),
+        wake: crate::model::ProjectWakeState::default(),
     }))
 }
 
@@ -596,8 +577,6 @@ fn needs_for_project(index: &Index, slug: &ProjectSlug) -> Result<Vec<NeedsYouIt
     Ok(items)
 }
 
-/// Needs are ordered by age (`since`, then id) here, never by score; the score
-/// fields are still computed and persisted.
 fn sort_needs(items: &mut [NeedsYouItem]) {
     crate::reduce::ordering::sort_needs(items);
 }
@@ -628,13 +607,17 @@ fn rules_for_project(index: &Index, slug: &ProjectSlug) -> Result<Vec<RuleRecord
     Ok(rules)
 }
 
-/// The winning `rule.set` event for one rule identity.
 fn rule_source(index: &Index, slug: &ProjectSlug, rule_id: &str) -> Result<EventId> {
     let (_, resolution) = crate::index::load_resolution(index)?;
-    resolution
-        .ordered
-        .iter()
-        .rev()
+    rule_source_in(&resolution.ordered, slug, rule_id)
+}
+
+pub(crate) fn rule_source_in(
+    events: &[Event],
+    slug: &ProjectSlug,
+    rule_id: &str,
+) -> Result<EventId> {
+    events.iter().rev()
         .find(|event| {
             &event.project == slug
                 && matches!(&event.payload, EventPayload::RuleSet(body) if body.rule_id.as_str() == rule_id)
@@ -677,14 +660,27 @@ fn inbox(
     let Some(project_state) = state.projects.get(project) else {
         return Err(not_found("Project", project.as_str()));
     };
-    let mut packets = review_packets(
+    Ok(inbox_from_state(
         project_state,
         &events,
         &resolution.order_index,
         project,
         session,
         node,
-    );
+        now,
+    ))
+}
+
+pub(crate) fn inbox_from_state(
+    project_state: &ProjectState,
+    events: &[Event],
+    order: &BTreeMap<EventId, usize>,
+    project: &ProjectSlug,
+    session: &SessionId,
+    node: Option<&NodePath>,
+    now: UtcTime,
+) -> Vec<InboxPacket> {
+    let mut packets = review_packets(project_state, events, order, project, session, node);
     for decision in project_state.decisions.values() {
         let Some(effective) = &decision.effective_receipt else {
             continue;
@@ -695,9 +691,6 @@ fn inbox(
         let Some(receipt) = project_state.receipts.get(effective) else {
             continue;
         };
-        // An override turns every `assumed(d)` into redo work: the pivot goes to
-        // each affected live session and nowhere else. A repaired feature is no longer tainted, so its
-        // session drops out of the recipient set by itself.
         let redo = crate::reduce::assumptions::pivot_redo(project_state, &decision.id);
         let override_pivot = crate::reduce::assumptions::is_override(
             project_state,
@@ -733,30 +726,14 @@ fn inbox(
             });
             continue;
         }
-        if decision
-            .applied_sessions
-            .iter()
-            .any(|applied| applied == session)
-        {
-            continue;
-        }
-        // An ordinary answer is addressed to the step's current session. Until
-        // someone applies it any session may pick it up; once applied, it
-        // stays only with the step's owner (if that is someone else), never
-        // with unrelated sessions.
-        let owns_node = project_state
-            .features
-            .get(&decision.node)
-            .and_then(|feature| feature.session.as_ref())
-            == Some(session);
-        if !decision.pending_pivot && !decision.applied_sessions.is_empty() && !owns_node {
-            continue;
-        }
         let kind = if decision.pending_pivot {
             PacketKind::Pivot
         } else {
             PacketKind::Answer
         };
+        if !answer_route(project_state, decision, session, now).is_some_and(Route::tells) {
+            continue;
+        }
         packets.push(InboxPacket {
             id: InboxPacket::compute_id(kind, project, &decision.node, effective, &redo),
             project: project.clone(),
@@ -776,14 +753,9 @@ fn inbox(
         (left.created_at.canonical(), left.id.as_str())
             .cmp(&(right.created_at.canonical(), right.id.as_str()))
     });
-    Ok(packets)
+    packets
 }
 
-/// Review intents (an accepted or sent-back delivery) for the session that
-/// owns the step. A review has no ack: the packet stays until the agent reports
-/// progress or delivers again on that step. An accept on a step the agent had
-/// already reported finished, or on one that was dropped, is not sent; an
-/// accept that finished the step says there is nothing to do.
 fn review_packets(
     project_state: &ProjectState,
     events: &[Event],
@@ -792,8 +764,21 @@ fn review_packets(
     session: &SessionId,
     node: Option<&NodePath>,
 ) -> Vec<InboxPacket> {
+    owned_review_packets(project_state, events, order, project, Some(session), node)
+        .into_iter()
+        .map(|(_, packet)| packet)
+        .collect()
+}
+
+pub(crate) fn owned_review_packets(
+    project_state: &ProjectState,
+    events: &[Event],
+    order: &BTreeMap<EventId, usize>,
+    project: &ProjectSlug,
+    only: Option<&SessionId>,
+    node: Option<&NodePath>,
+) -> Vec<(SessionId, InboxPacket)> {
     let order_of = |id: &EventId| order.get(id).copied();
-    // The causally latest progress or delivery event on each step.
     let mut continued: BTreeMap<&NodePath, usize> = BTreeMap::new();
     for event in events {
         if !matches!(
@@ -808,7 +793,6 @@ fn review_packets(
         let latest = continued.entry(step).or_insert(position);
         *latest = (*latest).max(position);
     }
-    // Attempts the agent itself reported done or verified.
     let reported_finished: BTreeSet<&EventId> = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -839,12 +823,12 @@ fn review_packets(
         let Some(feature) = project_state.features.get(&delivery.node) else {
             continue;
         };
-        if feature.session.as_ref() != Some(session) {
+        let Some(owner) = feature.session.as_ref() else {
+            continue;
+        };
+        if only.is_some_and(|only| only != owner) {
             continue;
         }
-        // An accept the step was finished by (a derived done) still reaches the
-        // agent once, as "nothing to do"; an accept on work the agent had
-        // already reported finished is not sent.
         let finished = matches!(feature.progress, Progress::Done | Progress::Verified)
             && feature
                 .attempt
@@ -868,26 +852,29 @@ fn review_packets(
         let EventPayload::ReviewResult(body) = &review.payload else {
             continue;
         };
-        packets.push(InboxPacket {
-            id: InboxPacket::compute_id(
-                PacketKind::Review,
-                project,
-                &delivery.node,
-                review_id,
-                &[],
-            ),
-            project: project.clone(),
-            node: delivery.node.clone(),
-            kind: PacketKind::Review,
-            ask: None,
-            answer: None,
-            receipt: None,
-            review: Some(body.clone()),
-            delivery: Some(delivery.id.clone()),
-            source: review_id.clone(),
-            redo: Vec::new(),
-            created_at: review.ts,
-        });
+        packets.push((
+            owner.clone(),
+            InboxPacket {
+                id: InboxPacket::compute_id(
+                    PacketKind::Review,
+                    project,
+                    &delivery.node,
+                    review_id,
+                    &[],
+                ),
+                project: project.clone(),
+                node: delivery.node.clone(),
+                kind: PacketKind::Review,
+                ask: None,
+                answer: None,
+                receipt: None,
+                review: Some(body.clone()),
+                delivery: Some(delivery.id.clone()),
+                source: review_id.clone(),
+                redo: Vec::new(),
+                created_at: review.ts,
+            },
+        ));
     }
     packets
 }
@@ -905,8 +892,10 @@ fn history(
         .ordered
         .iter()
         .filter(|event| &event.project == project)
-        // A snooze is the owner's display state, not project history.
         .filter(|event| !crate::reduce::snooze::is_snooze(event))
+        .filter(|event| !matches!(event.payload, EventPayload::SessionObserved(_)))
+        .filter(|event| !crate::reduce::usage_rollup::is_usage(event))
+        .filter(|event| !crate::reduce::wake::is_wake(event))
         .collect();
     if let Some(after) = after {
         let index = ordered
@@ -919,11 +908,6 @@ fn history(
     Ok(ordered.into_iter().take(limit).map(summarize).collect())
 }
 
-/// The newest `limit` valid events of one project, returned oldest first.
-///
-/// A read-only local query for the non-canonical activity feed: it reads
-/// `raw_events` rows whose status is `valid` and never touches the reducer or
-/// the projection tables. Rows that no longer decode are skipped.
 pub fn recent_project_events(
     index: &Index,
     project: &ProjectSlug,
@@ -934,7 +918,10 @@ pub fn recent_project_events(
         .connection
         .prepare(
             "SELECT id, digest, json, writer FROM raw_events
-             WHERE project = ?1 AND status = 'valid' AND kind != 'need.snoozed'
+             WHERE project = ?1 AND status = 'valid'
+               AND kind NOT IN ('need.snoozed', 'session.observed', 'usage.reported',
+                                'usage.by_session', 'mail.read', 'mail.tagged', 'host.wake_ready',
+                                'wake.requested', 'wake.lifecycle')
              ORDER BY ts DESC, id DESC
              LIMIT ?2",
         )
@@ -960,6 +947,60 @@ pub fn recent_project_events(
         }
     }
     events.reverse();
+    Ok(events)
+}
+
+pub fn usage_reported_events(
+    index: &Index,
+    project: &ProjectSlug,
+    since: crate::model::UtcTime,
+) -> Result<Vec<crate::model::Event>> {
+    usage_events(index, "usage.reported", project, since)
+}
+
+pub fn usage_by_session_events(
+    index: &Index,
+    project: &ProjectSlug,
+    since: crate::model::UtcTime,
+) -> Result<Vec<crate::model::Event>> {
+    usage_events(index, "usage.by_session", project, since)
+}
+
+fn usage_events(
+    index: &Index,
+    kind: &str,
+    project: &ProjectSlug,
+    since: crate::model::UtcTime,
+) -> Result<Vec<crate::model::Event>> {
+    let mut statement = index
+        .connection
+        .prepare(
+            "SELECT id, digest, json, writer FROM raw_events
+             WHERE project = ?1 AND status = 'valid' AND kind = ?3
+               AND ts >= ?2
+             ORDER BY ts ASC, seq ASC, id ASC",
+        )
+        .map_err(index_error)?;
+    let rows = statement
+        .query_map(params![project.as_str(), since.canonical(), kind], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(index_error)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (id, digest, json, writer) = row.map_err(index_error)?;
+        let (Ok(id), Ok(digest)) = (EventId::parse(&id), Sha256::parse(&digest)) else {
+            continue;
+        };
+        if let Some(event) = crate::index::decode_stored(&id, &digest, &json, &writer) {
+            events.push(event);
+        }
+    }
     Ok(events)
 }
 
@@ -992,6 +1033,30 @@ fn summary_text(event: &crate::model::Event) -> String {
                 .as_ref()
                 .map_or("a step", crate::model::NodePath::as_str)
         ),
+        EventPayload::PlanClosed(body) => format!(
+            "Closed {} as {} (owner){}",
+            event
+                .refs
+                .node
+                .as_ref()
+                .map_or("a step", crate::model::NodePath::as_str),
+            match body.reason {
+                crate::model::CloseReason::Completed => "completed",
+                crate::model::CloseReason::Superseded => "superseded",
+            },
+            body.superseded_by
+                .as_ref()
+                .map(|other| format!(" by {other}"))
+                .unwrap_or_default()
+        ),
+        EventPayload::PlanReopened(_) => format!(
+            "Reopened {} (owner)",
+            event
+                .refs
+                .node
+                .as_ref()
+                .map_or("a step", crate::model::NodePath::as_str)
+        ),
         EventPayload::WorkProgress(body) => format!(
             "Work {} on {}",
             match body.status {
@@ -1007,6 +1072,8 @@ fn summary_text(event: &crate::model::Event) -> String {
                 .map(NodePath::as_str)
                 .unwrap_or("(no node)")
         ),
+        EventPayload::Resource(_) => "Resource change".to_owned(),
+        EventPayload::Point(_) => "Decision point".to_owned(),
         EventPayload::Pulse(body) => format!("Pulse: {}", body.message),
         EventPayload::DecisionAsk(body) => format!("Asked: {}", body.card.question),
         EventPayload::DecisionAssumed(body) => {
@@ -1041,6 +1108,38 @@ fn summary_text(event: &crate::model::Event) -> String {
         EventPayload::PolicySet(body) => format!("Policy set to {:?}", body.preset).to_lowercase(),
         EventPayload::SessionLost(_) => "Session lost".to_owned(),
         EventPayload::SessionContinued(_) => "Session continued".to_owned(),
+        EventPayload::SessionLinked(_) => "Session linked".to_owned(),
+        EventPayload::SessionObserved(_) => "Agent window observed".to_owned(),
+        EventPayload::UsageReported(_) => "Token usage reported".to_owned(),
+        EventPayload::UsageBySession(_) => "Token usage by session reported".to_owned(),
         EventPayload::Delivered(_) => "Packet delivered".to_owned(),
+        EventPayload::MailPosted(body) => match (&body.thread_id, &body.subject) {
+            (None, Some(subject)) => format!("Mail: {subject}"),
+            (None, None) => "Started a mail thread".to_owned(),
+            (Some(_), _) => "Replied to a mail thread".to_owned(),
+        },
+        EventPayload::MailEdited(_) => "Edited a mail message".to_owned(),
+        EventPayload::MailReacted(body) if body.remove => "Removed a mail reaction".to_owned(),
+        EventPayload::MailReacted(body) => format!("Reacted {} to mail", body.emoji),
+        EventPayload::MailStatusChanged(body) => match body.status {
+            crate::model::MailThreadStatus::Open => "Reopened a mail thread".to_owned(),
+            crate::model::MailThreadStatus::Resolved => "Resolved a mail thread".to_owned(),
+        },
+        EventPayload::MailRead(_) => "Read a mail thread".to_owned(),
+        EventPayload::MailArchived(body) if body.archived => "Archived a mail thread".to_owned(),
+        EventPayload::MailArchived(_) => "Unarchived a mail thread".to_owned(),
+        EventPayload::MailDeleted(_) => "Deleted a mail thread".to_owned(),
+        EventPayload::MailTagged(body) if body.assignments.len() == 1 => {
+            "Tagged a mail thread".to_owned()
+        }
+        EventPayload::MailTagged(body) => {
+            format!("Tagged {} mail threads", body.assignments.len())
+        }
+        EventPayload::MailTagMerged(_) => "Merged mail tags".to_owned(),
+        EventPayload::MailHandoff(body) => format!("Handoff {}", body.action.as_str()),
+        EventPayload::HostWakeReady(body) if body.enabled => "Host ready to wake agents".to_owned(),
+        EventPayload::HostWakeReady(_) => "Host stopped waking agents".to_owned(),
+        EventPayload::WakeRequested(_) => "Asked to wake an agent".to_owned(),
+        EventPayload::WakeLifecycle(body) => format!("Wake {}", body.outcome.status().as_str()),
     }
 }

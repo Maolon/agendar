@@ -1,16 +1,3 @@
-#!/usr/bin/env node
-/**
- * Stage the bundled agendar CLI as the Tauri sidecar.
- *
- * `tauri.conf.json` declares `bundle.externalBin = ["binaries/agendar"]`, so the
- * CLI binary must be named `binaries/agendar-<triple>[.exe]` before a Tauri
- * build. The file is generated (ignored by Git); no download and no unsigned
- * prebuilt binary is used.
- *
- * Usage: node scripts/bundle-cli.mjs [--target <triple>]
- * Set AGENDAR_BUNDLE_ZIGBUILD=1 with --target to use `cargo zigbuild` for a
- * cross-target staging check (the release path uses the native C toolchain).
- */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, copyFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

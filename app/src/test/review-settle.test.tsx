@@ -5,7 +5,7 @@ import { ProjectOverview } from "../components/ProjectOverview";
 import { squareState } from "../components/PlanMap";
 import { isRadarCandidate, nodeDisplay } from "../graph/display";
 import { nowBoard, sentBackUnattended } from "../state/now";
-import { idleAgents, reviewWaiting, whoLabel, workingAgents } from "../state/project";
+import { reviewWaiting, workingAgents } from "../state/project";
 import { makeDelivery, makeProject, makeSnapshot, ulid } from "./fixtures";
 
 function feature(node: string, overrides: Partial<FeatureState> = {}): FeatureState {
@@ -25,8 +25,6 @@ function project(features: FeatureState[], deliveries: DeliveryState[]): Project
 }
 
 describe("honest review counts", () => {
-  // Accepted (done, no review pending), agent-done with a review pending, in
-  // review, verified, and a dropped attempt's pending delivery.
   const steps = [
     feature("accepted", { progress: "done" }),
     feature("awaiting", { progress: "done" }),
@@ -64,7 +62,6 @@ describe("honest review counts", () => {
     const node = { id: "feature:accepted", kind: "feature" as const, label: "a", feature: "accepted", state: "done", assumed: false };
     expect(nodeDisplay(node, value.features.accepted).sub).toBe("Done");
     expect(nodeDisplay({ ...node, feature: "inreview" }, value.features.inreview).sub).toBe("Ready for review");
-    expect(whoLabel(value.features.inreview!, value).text).toBe("waiting on you");
   });
 });
 
@@ -95,14 +92,12 @@ describe("home page placement", () => {
     const result = board(steps);
     expect(result.moving.map((item) => item.feature.node)).toEqual(["other"]);
     expect(result.stalled).toHaveLength(0);
-    // The agent counts (tray, sidebar): working on the second step; with only
-    // the step in review it is connected and idle, not working.
     const value = project(steps, []);
     value.summary.active_agents = 1;
-    expect([workingAgents(value), idleAgents(value)]).toEqual([1, 0]);
+    expect(workingAgents(value)).toBe(1);
     const waiting = project([steps[0]!], []);
     waiting.summary.active_agents = 1;
-    expect([workingAgents(waiting), idleAgents(waiting)]).toEqual([0, 1]);
+    expect(workingAgents(waiting)).toBe(0);
   });
 
   it("puts a sent-back step whose agent went quiet in Stalled as sent back", () => {
@@ -117,12 +112,9 @@ describe("home page placement", () => {
   it("stalls a sent-back step nobody is on whatever its claim says, by the core's rule", () => {
     const held: ClaimState = { state: "held", since: "2026-02-10T14:00:00.000Z", last_word: "2026-02-10T14:00:00.000Z" };
     const steps = [
-      // Quiet inside its ETA: the ETA was for the delivery already answered.
       feature("quiet-held", { progress: "doing", phase: "sent_back", liveness: "quiet", claim: held }),
-      // Its session is live elsewhere, the claim on this step has stalled.
       feature("live-stalled", { progress: "doing", phase: "sent_back", liveness: "live", claim: { ...held, state: "stalled" } }),
       feature("fixing", { progress: "doing", phase: "sent_back", liveness: "live", claim: held }),
-      // Waiting on its own question: under that question, in neither list.
       feature("asking", { progress: "doing", phase: "sent_back", liveness: "quiet", claim: { ...held, waiting_on: ulid(700) } }),
     ];
     expect(steps.map(sentBackUnattended)).toEqual([true, true, false, false]);
@@ -141,10 +133,9 @@ describe("home page placement", () => {
     expect(alone.moving).toHaveLength(0);
     expect(alone.stalled).toHaveLength(0);
     expect(isRadarCandidate(accepted)).toBe(false);
-    // Connected with nothing in progress: idle, not working.
     const value = project([accepted], []);
     value.summary.active_agents = 1;
-    expect([workingAgents(value), idleAgents(value)]).toEqual([0, 1]);
+    expect(workingAgents(value)).toBe(0);
 
     const other = feature("other", { progress: "doing", liveness: "live", session });
     const both = board([accepted, other]);

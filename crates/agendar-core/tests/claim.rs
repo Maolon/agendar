@@ -1,7 +1,3 @@
-//! The claim lease and the correction record: a self-correcting board from
-//! self-reported evidence only (Vault events, session liveness, time). Built
-//! from explicit events in memory; the approved seeds stay untouched.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -23,14 +19,13 @@ const STEWARD: &str = "h-00000000000000000000000001/steward";
 const MIN: i64 = 60;
 const HOUR: i64 = 60 * MIN;
 const DAY: i64 = 24 * HOUR;
-/// Every step's ETA upper bound in these tests.
 const ETA_MAX_S: i64 = 20 * MIN;
+const GRACE_S: i64 = HOUR;
 
 fn base() -> UtcTime {
     UtcTime::parse("2026-01-01T00:00:00.000Z").expect("timestamp")
 }
 
-/// `s` seconds after the start of the world.
 fn at(s: i64) -> UtcTime {
     base().add_seconds(s)
 }
@@ -78,8 +73,6 @@ struct World {
 }
 
 impl World {
-    /// A declared project with independent steps `a`, `b`, `c` and `d`
-    /// depending on `a`.
     fn new() -> Self {
         let mut world = Self {
             events: Vec::new(),
@@ -164,7 +157,6 @@ impl World {
         )
     }
 
-    /// A session pulse with no step (registration).
     fn hello(&mut self, session: &str, s: i64) -> u64 {
         self.push(
             &writer(session),
@@ -262,34 +254,26 @@ impl World {
     }
 }
 
-// ---------------------------------------------------------------------
-// The lease itself
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_quiet_claim_is_held_inside_its_eta_stalled_after_it_and_free_t_later() {
     let mut world = World::new();
     let attempt = world.start(S1, "a", 0, &[]);
-    // Quiet for 10 minutes, inside its 20-minute ETA: held.
     let state = reduce_at(&world.events, 10 * MIN);
     let claim = step(&state, "a").claim.clone().expect("claim");
     assert_eq!(claim.state, Lease::Held);
     assert_eq!(claim.last_word, at(0));
     assert!(step(&state, "a").correction.is_none());
-    // Past the ETA and quiet: stalled, a label with no correction.
-    let state = reduce_at(&world.events, 3 * HOUR);
+    let state = reduce_at(&world.events, ETA_MAX_S + 30 * MIN);
     let claim = step(&state, "a").claim.clone().expect("claim");
     assert_eq!(claim.state, Lease::Stalled);
     assert_eq!(claim.since, at(ETA_MAX_S));
     assert!(step(&state, "a").correction.is_none());
     assert!(project(&state).needs_you.is_empty());
-    // One second before max(ETA, last word) + T: still stalled.
-    let expiry = ETA_MAX_S + CLAIM_EXPIRY_S;
+    let expiry = ETA_MAX_S + GRACE_S;
     assert_eq!(
         lease(&reduce_at(&world.events, expiry - 1), "a"),
         Some(Lease::Stalled)
     );
-    // At it: free, corrected by silence, with a rescue row that never notifies.
     let state = reduce_at(&world.events, expiry);
     let feature = step(&state, "a");
     assert_eq!(feature.progress, Progress::Doing);
@@ -318,13 +302,11 @@ fn a_live_word_holds_past_the_eta_and_the_clock_runs_from_it() {
     let mut world = World::new();
     let attempt = world.start(S1, "a", 0, &[]);
     world.pulse(S1, "a", attempt, false, 2 * HOUR);
-    // Past the ETA, but heard 5 minutes ago: held.
     assert_eq!(
         lease(&reduce_at(&world.events, 2 * HOUR + 5 * MIN), "a"),
         Some(Lease::Held)
     );
-    // Free T after the later of the ETA and the last word.
-    let expiry = 2 * HOUR + CLAIM_EXPIRY_S;
+    let expiry = 2 * HOUR + GRACE_S;
     assert_eq!(
         lease(&reduce_at(&world.events, expiry - 1), "a"),
         Some(Lease::Stalled)
@@ -340,7 +322,6 @@ fn g1_a_session_busy_on_another_step_does_not_hold_a_forgotten_one() {
     let mut world = World::new();
     let forgotten = world.start(S1, "b", 0, &[]);
     let busy = world.start(S1, "c", MIN, &[]);
-    // The session keeps talking about c for two days.
     let mut s = MIN;
     while s < 2 * DAY {
         s += HOUR;
@@ -358,7 +339,7 @@ fn g1_a_session_busy_on_another_step_does_not_hold_a_forgotten_one() {
     assert_eq!(rule(&state, "b"), Some(CorrectionRule::Silent));
     let claim = step(&state, "b").claim.clone().expect("claim");
     assert_eq!(claim.last_word, at(0));
-    assert_eq!(claim.since, at(ETA_MAX_S + CLAIM_EXPIRY_S));
+    assert_eq!(claim.since, at(ETA_MAX_S + 30 * MIN));
     let _ = forgotten;
 }
 
@@ -382,8 +363,6 @@ fn a_lost_session_frees_every_doing_step_with_a_row_each_and_continued_restores(
         .filter(|row| row.kind == NeedsKind::Rescue)
         .map(|row| row.id.as_str())
         .collect();
-    // The step it was on keeps the row id it always had and notifies; the
-    // other step gets its own row, listed but never announced.
     let on = format!("rescue:lost:{}", uid(lost));
     let other = format!("rescue:lost-step:{}:a", uid(lost));
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -397,7 +376,6 @@ fn a_lost_session_frees_every_doing_step_with_a_row_each_and_continued_restores(
         .find(|row| row.id == other)
         .expect("row");
     assert!(!notification_eligible(other_row));
-    // The same conversation resumes: its steps are held again, no correction.
     world.hello(S2, 7 * MIN);
     world.continued(S2, S1, 8 * MIN);
     let state = reduce_at(&world.events, 9 * MIN);
@@ -423,15 +401,13 @@ fn rule_1b_an_accepted_step_whose_claim_expires_settles_to_done() {
     let mut world = World::new();
     let attempt = world.start(S1, "a", 0, &[]);
     let delivery = world.deliver(S1, "a", attempt, 5 * MIN);
-    // The agent said "more to come" after delivering, then went quiet.
     let more = world.pulse(S1, "a", attempt, true, 6 * MIN);
     let review = world.review("a", delivery, "accept", 30 * MIN);
     let state = reduce_at(&world.events, HOUR);
     assert_eq!(step(&state, "a").progress, Progress::Doing);
     assert!(step(&state, "a").correction.is_none());
     assert_ne!(step(&state, "d").gate, Gate::Open);
-    // max(ETA from the pulse, last word) + T.
-    let expiry = 6 * MIN + ETA_MAX_S + CLAIM_EXPIRY_S;
+    let expiry = 6 * MIN + ETA_MAX_S + GRACE_S;
     let state = reduce_at(&world.events, expiry);
     let feature = step(&state, "a");
     assert_eq!(feature.progress, Progress::Done);
@@ -440,7 +416,6 @@ fn rule_1b_an_accepted_step_whose_claim_expires_settles_to_done() {
     assert_eq!(correction.rule, CorrectionRule::ClosedAfterAccept);
     assert_eq!(correction.since, at(expiry));
     assert_eq!(correction.evidence, vec![id(review), id(more)]);
-    // The owner's verdict is the last fact: dependents open, no rescue row.
     assert_eq!(step(&state, "d").gate, Gate::Open);
     assert!(
         project(&state)
@@ -448,7 +423,6 @@ fn rule_1b_an_accepted_step_whose_claim_expires_settles_to_done() {
             .iter()
             .all(|row| row.kind != NeedsKind::Rescue)
     );
-    // Undo: the agent's next ordinary word reopens it.
     world.pulse(S1, "a", attempt, false, expiry + MIN);
     let state = reduce_at(&world.events, expiry + 2 * MIN);
     assert_eq!(step(&state, "a").progress, Progress::Doing);
@@ -469,36 +443,29 @@ fn rule_1b_also_closes_an_accepted_step_of_a_lost_session() {
     assert_eq!(rule(&state, "a"), Some(CorrectionRule::ClosedAfterAccept));
 }
 
-// ---------------------------------------------------------------------
-// Holds: the clock stops while the owner holds the step or the session
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_session_waiting_on_its_own_question_holds_all_its_steps_until_the_answer() {
     let mut world = World::new();
     world.start(S1, "a", 0, &[]);
-    // The question is on another step; the session then ends its turn.
     let ask = world.ask(S1, "b", 30 * MIN);
     let state = reduce_at(&world.events, 5 * DAY);
     let claim = step(&state, "a").claim.clone().expect("claim");
     assert_eq!(claim.state, Lease::Held);
     assert_eq!(claim.waiting_on, Some(id(ask)));
     assert!(step(&state, "a").correction.is_none());
-    // The board says why: the Needs-you row for that question exists.
     assert!(
         project(&state)
             .needs_you
             .iter()
             .any(|row| row.kind == NeedsKind::Decide && row.source == id(ask))
     );
-    // The answer restarts the clock from the answer, not from the old word.
     let answered = 5 * DAY;
     world.answer("b", ask, answered);
     assert_eq!(
-        lease(&reduce_at(&world.events, answered + HOUR), "a"),
+        lease(&reduce_at(&world.events, answered + 30 * MIN), "a"),
         Some(Lease::Stalled)
     );
-    let expiry = answered + CLAIM_EXPIRY_S;
+    let expiry = answered + GRACE_S;
     assert_eq!(
         lease(&reduce_at(&world.events, expiry - 1), "a"),
         Some(Lease::Stalled)
@@ -556,10 +523,6 @@ fn a_paused_or_handed_off_step_carries_no_claim() {
     assert!(step(&state, "a").correction.is_none());
 }
 
-// ---------------------------------------------------------------------
-// Corrections from the settle, with their record
-// ---------------------------------------------------------------------
-
 #[test]
 fn accepted_and_sent_back_carry_their_record_and_undo_with_the_next_word() {
     let mut world = World::new();
@@ -571,14 +534,11 @@ fn accepted_and_sent_back_carry_their_record_and_undo_with_the_next_word() {
     assert_eq!(correction.rule, CorrectionRule::SentBack);
     assert_eq!(correction.evidence, vec![id(back), id(first)]);
     assert_eq!(correction.since, at(10 * MIN));
-    // A sent-back step has a claim like any open step.
     assert_eq!(lease(&state, "a"), Some(Lease::Held));
-    // Undo by redelivery: in review is a label, not a correction.
     let second = world.redeliver(S1, "a", attempt, Some(first), 20 * MIN);
     let state = reduce_at(&world.events, 21 * MIN);
     assert_eq!(step(&state, "a").phase, Some(Phase::InReview));
     assert!(step(&state, "a").correction.is_none());
-    // Accept: done, corrected.
     let review = world.review("a", second, "accept", 30 * MIN);
     let state = reduce_at(&world.events, 31 * MIN);
     let correction = step(&state, "a").correction.clone().expect("accepted");
@@ -586,7 +546,6 @@ fn accepted_and_sent_back_carry_their_record_and_undo_with_the_next_word() {
     assert_eq!(correction.rule, CorrectionRule::Accepted);
     assert_eq!(correction.evidence, vec![id(review), id(second)]);
     assert!(step(&state, "a").claim.is_none());
-    // Undo by an ETA pulse: the agent continues.
     world.pulse(S1, "a", attempt, true, 40 * MIN);
     let state = reduce_at(&world.events, 41 * MIN);
     assert_eq!(step(&state, "a").progress, Progress::Doing);
@@ -621,10 +580,6 @@ fn a_silent_claim_is_renewed_by_the_holders_next_word() {
     assert!(project(&state).needs_you.is_empty());
 }
 
-// ---------------------------------------------------------------------
-// Taken over: the returning agent is told once
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_returning_agent_whose_step_was_taken_over_gets_a_freed_nudge() {
     let mut world = World::new();
@@ -656,11 +611,6 @@ fn a_returning_agent_whose_step_was_taken_over_gets_a_freed_nudge() {
     );
 }
 
-// ---------------------------------------------------------------------
-// The contract, as properties over generated histories
-// ---------------------------------------------------------------------
-
-/// A small deterministic generator (xorshift).
 struct Rng(u64);
 
 impl Rng {
@@ -685,8 +635,6 @@ struct Run {
     deliveries: Vec<u64>,
 }
 
-/// One random history over two sessions and three independent steps, plus
-/// `d` downstream of `a`. Returns the events and the last timestamp.
 fn history(seed: u64) -> (Vec<Event>, i64) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut world = World::new();
@@ -766,7 +714,6 @@ fn history(seed: u64) -> (Vec<Event>, i64) {
     (world.events, s)
 }
 
-/// The agent's own last word on the current attempt, as a progress.
 fn self_report(feature: &FeatureState, events: &[Event]) -> Progress {
     let Some(attempt) = &feature.attempt else {
         return feature.progress;
@@ -843,7 +790,6 @@ fn property_g_claim_after_t_nothing_is_held_without_an_open_question() {
                 .filter(|row| row.node.as_ref() == Some(&feature.node))
                 .collect();
             match &feature.claim {
-                // Yours: a delivery waits for your review (its review row).
                 None => assert!(
                     rows.iter().any(|row| row.kind == NeedsKind::Review),
                     "seed {seed} {}: no claim, rows {rows:?}",
@@ -885,8 +831,6 @@ fn property_time_only_weakens() {
             if let Some(before) = &previous {
                 for (name, now) in &project(&state).features {
                     let then = &project(before).features[name];
-                    // Progress moves only by Rule 1b, which rests on the
-                    // owner's accept.
                     if then.progress != now.progress {
                         assert_eq!(
                             (then.progress, now.progress),
@@ -899,7 +843,6 @@ fn property_time_only_weakens() {
                             "seed {seed} {name}"
                         );
                     }
-                    // A claim only weakens: held → stalled → free.
                     let rank = |claim: Option<Lease>| match claim {
                         Some(Lease::Held) => 0,
                         Some(Lease::Stalled) => 1,

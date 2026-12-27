@@ -13,6 +13,7 @@
     "allow-answer-decision",
     "allow-snooze-need",
     "allow-dismiss-need",
+    "allow-read-report",
     "allow-show-main",
     "allow-hide-popover",
     "allow-window-chrome",

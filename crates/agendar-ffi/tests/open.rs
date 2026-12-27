@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-//! What a failed `Session::open` says, row by row: the code, the detail that
-//! names the fault, the input or file it is about, and whether trying again
-//! can help. The first table is the Vault folder and its manifest, the second
-//! this device's own data directory. A mobile client tells the two apart by
-//! the detail alone.
-
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -20,11 +14,8 @@ use agendar_ffi::{FfiError, Session};
 const MANIFEST: &str =
     r#"{"v":1,"id":"00000000000000000000000001","created_at":"2026-01-01T00:00:00.000Z"}"#;
 
-/// What one row expects: code, detail, field, retryable.
 type Expected = (&'static str, &'static str, Option<&'static str>, bool);
-/// Arranges a folder to pick, and returns it.
 type Picked = Box<dyn Fn(&Place) -> PathBuf>;
-/// Arranges a data directory beside the Vault given, and returns it.
 type DataDir = Box<dyn Fn(&Place, &Path) -> PathBuf>;
 
 struct Place {
@@ -38,21 +29,18 @@ impl Place {
         }
     }
 
-    /// A folder to pick, not a Vault yet.
     fn folder(&self) -> PathBuf {
         let folder = self.dir.path().join("picked");
         fs::create_dir_all(&folder).expect("folder");
         folder
     }
 
-    /// A Vault another host made.
     fn vault(&self) -> PathBuf {
         let vault = self.dir.path().join("vault");
         Service::init(&vault, &self.dir.path().join("mac")).expect("init");
         vault
     }
 
-    /// This device's data directory, made.
     fn data(&self) -> PathBuf {
         let data = self.dir.path().join("mobile");
         fs::create_dir_all(&data).expect("data");
@@ -80,14 +68,12 @@ fn fails(name: &str, result: Result<Session, FfiError>, expected: Expected) {
             assert_eq!(field.as_deref(), want_field, "{name}: {message}");
             assert_eq!(retryable, want_retryable, "{name}: {message}");
             assert_eq!(details::listed(want_detail), Some(want_detail), "{name}");
-            // The detail is a field now; the sentence does not repeat it.
             assert!(!message.is_empty() && !message.ends_with(']'), "{message}");
         }
         other => panic!("{name}: expected {want_code} ({want_detail}), got {other:?}"),
     }
 }
 
-/// A picked folder with this `vault.json`.
 fn with_manifest(place: &Place, bytes: &[u8]) -> PathBuf {
     let folder = place.folder();
     fs::write(folder.join("vault.json"), bytes).expect("manifest");
@@ -199,11 +185,9 @@ fn a_fault_of_the_vault_folder_or_its_manifest_names_itself() {
         let picked = arrange(&place);
         let data = place.dir.path().join("mobile");
         fails(name, open(&picked, &data), expected);
-        // Nothing of this device was made for a folder that is not a Vault.
         assert!(!data.exists(), "{name}");
         seen.insert(expected.1);
     }
-    // One detail per fault, apart from the two pairs that are one fault.
     assert_eq!(seen.len(), 10);
 }
 
@@ -326,8 +310,6 @@ fn a_fault_of_this_devices_own_files_names_itself() {
                 fs::write(data.join("vaults"), b"").expect("file");
                 data
             }),
-            // From the third stage (the service): the core's sentence says
-            // "Cannot access the Vault", the detail says whose file it is.
             ("E_IO", "local_data_unreadable", Some("/data-dir"), false),
         ),
     ];
@@ -337,22 +319,16 @@ fn a_fault_of_this_devices_own_files_names_itself() {
         let before = listing(&vault);
         let data = arrange(&place, &vault);
         fails(name, open(&vault, &data), expected);
-        // No detail of this table is one of the Vault's.
         assert!(!expected.1.starts_with("vault_manifest"), "{name}");
-        // Whatever the data directory was, the Vault holds nothing new.
         assert_eq!(listing(&vault), before, "{name}");
     }
 }
 
-/// The identity lock held by another process is the one fault of an open
-/// that passes by itself.
 #[test]
 fn a_busy_identity_lock_can_be_tried_again() {
     let place = Place::new();
     let vault = place.vault();
     let data = place.data();
-    // Every other open in this file is alone in its own folder, so a short
-    // wait changes nothing for them.
     set_lock_wait(Duration::from_millis(50));
     let held = acquire_lock(&data.join("identity.lock")).expect("lock");
     fails(
@@ -362,10 +338,15 @@ fn a_busy_identity_lock_can_be_tried_again() {
     );
     drop(held);
     let session = open(&vault, &data).expect("the same open passes once the lock is free");
-    assert!(!session.health().expect("health").host.is_empty());
+    assert!(
+        !session
+            .refresh(2_000)
+            .expect("refresh")
+            .this_host
+            .is_empty()
+    );
 }
 
-/// Every entry below `root`, relative, sorted.
 fn listing(root: &Path) -> Vec<PathBuf> {
     let mut entries = Vec::new();
     let mut pending = vec![root.to_path_buf()];

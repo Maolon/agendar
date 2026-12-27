@@ -1,10 +1,3 @@
-/**
- * The home page by state: what is moving (a live agent is on it), what is
- * stalled (claimed, nobody on it), what needs the human, what finished since
- * the last look and what comes next. Pure derivations from the snapshot; the
- * view only lays them out.
- */
-
 import { currentLanguage, tx } from "../i18n";
 import { formatClockTime } from "../api/format";
 import type {
@@ -18,9 +11,9 @@ import type {
 import { orderedProjects } from "../components/Sidebar";
 import { demoGap, demoGapLine } from "./demoGap";
 import { planSteps } from "./project";
-import { activeNeeds, closedStepNeeds, isHidden } from "./snooze";
+import { closedStepNeeds, isHidden } from "./snooze";
 import { heldBy, hostQuietSince } from "./claim";
-import { isMoving, isStalled } from "./moving";
+import { attentionSteps, movingStepsOf, shownNeeds } from "./counts";
 
 export { isMoving, isStalled, sentBackUnattended } from "./moving";
 
@@ -28,13 +21,10 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-/** At most this many finished items are listed; the rest is "+N more". */
-export const DONE_CAP = 6;
+export const DONE_CAP = 4;
 
 export interface EtaBar {
-  /** Elapsed share of the window, 0..1 (1 when late). */
   share: number;
-  /** Seconds past the window's latest finish; 0 when not late. */
   lateS: number;
   paused: boolean;
   earliest: UtcTime;
@@ -47,38 +37,27 @@ export interface MovingStep {
   harness: string | undefined;
   startedAt: UtcTime | undefined;
   bar: EtaBar | undefined;
-  /** The agent's latest progress note for this attempt, when projected. */
   note: string | undefined;
-  /** Held but quiet inside its ETA: the agent's last word, shown muted. */
   lastWord: UtcTime | undefined;
-  /** The session's host has not been heard from for a day: sync may lag. */
   hostHeard: UtcTime | undefined;
 }
 
-/**
- * Why nobody is moving a claimed step: quiet / lost / none / paused (no claim
- * from the core), sent back with nobody on it, no word since its ETA passed
- * (stalled), or abandoned (the claim ended).
- */
 export type StalledAgent = "quiet" | "lost" | "none" | "paused" | "sent_back" | "silent" | "abandoned";
 
 export interface StalledStep {
   feature: FeatureState;
   agent: StalledAgent;
-  /** silent: the last word; abandoned: when the claim ended. */
   since: UtcTime | undefined;
-  /** Seconds late (ETA or deadline); 0 when not late. */
   lateS: number;
-  /** A future deadline, when not late. */
   due: UtcTime | undefined;
-  /** An active rescue need for this step, opened instead of the project. */
   needId: string | undefined;
+  blocking?: boolean;
+  missedDeadline?: boolean;
 }
 
 export interface RiskChip {
   text: string;
   level: "red" | "amber";
-  /** What is missing and what clears it, for a tooltip. */
   why?: string;
 }
 
@@ -91,12 +70,9 @@ export interface StalledGroup {
 export interface NeedRow {
   need: NeedsYouItem;
   project: ProjectSummary | undefined;
-  /** Titles of the steps this need holds up. */
   holds: string[];
-  /** When the need goes ahead on its own, and with what. */
   defaultAt: UtcTime | undefined;
   defaultLabel: string | undefined;
-  /** Steps on hold because their agent waits for this answer. */
   waiting: string[];
 }
 
@@ -116,10 +92,10 @@ export interface NextItem {
 
 export interface NowBoard {
   needs: NeedRow[];
-  /** Questions on closed steps, folded out of Needs you. */
   closed: NeedRow[];
   moving: MovingStep[];
   stalled: StalledGroup[];
+  unattended: StalledGroup[];
   done: DoneItem[];
   next: NextItem[];
 }
@@ -133,7 +109,6 @@ function ms(value: string | undefined): number {
 export function etaBar(feature: FeatureState, now: UtcTime): EtaBar | undefined {
   const eta = feature.eta;
   if (!eta) return undefined;
-  // The same window as everywhere else: history-adjusted when calibrated.
   const window = eta.likely_finish ?? eta.agent_finish;
   const start = ms(eta.anchor);
   const end = ms(window.latest);
@@ -150,7 +125,6 @@ export function etaBar(feature: FeatureState, now: UtcTime): EtaBar | undefined 
   };
 }
 
-/** Coarse lateness: "2d", "13h", "25m". */
 export function lateText(seconds: number): string {
   const delta = seconds * 1000;
   if (delta >= DAY) return tx("time.day", { n: Math.floor(delta / DAY) });
@@ -158,7 +132,6 @@ export function lateText(seconds: number): string {
   return tx("time.min", { n: Math.max(1, Math.floor(delta / MINUTE)) });
 }
 
-/** A future time as the shortest local label: "16:00" today, "Wed" this week, else "12 Feb". */
 export function dueText(due: UtcTime, now: UtcTime): string {
   const at = ms(due);
   const base = ms(now);
@@ -166,26 +139,25 @@ export function dueText(due: UtcTime, now: UtcTime): string {
   const date = new Date(at);
   const today = new Date(base);
   if (date.toDateString() === today.toDateString()) return formatClockTime(due);
-  // The app's language, not the browser's: "周三" beside Chinese text, not "Wed".
   const locale = currentLanguage();
   if (at - base < 6 * DAY) return new Intl.DateTimeFormat(locale, { weekday: "short" }).format(date);
   return new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(date);
 }
 
-/** "done 19:30–02:30" in local time. */
-export function windowText(bar: EtaBar): string {
+export function windowText(bar: EtaBar, now?: string): string {
   const a = formatClockTime(bar.earliest);
   const b = formatClockTime(bar.latest);
   if (!a || !b) return "";
+  if (now !== undefined && a !== b && ms(bar.earliest) <= ms(now) && ms(now) < ms(bar.latest)) {
+    return tx("eta.by", { t: b });
+  }
   return a === b ? tx("dash.done_at", { t: a }) : tx("dash.done_at", { t: `${a}–${b}` });
 }
 
-/** The latest pulse note of this attempt, from the projected activity feed. */
 export function latestNote(project: ProjectState, feature: FeatureState): string | undefined {
   const since = ms(feature.eta?.anchor);
   for (const item of project.activity ?? []) {
     if (item.node !== feature.node || item.msg?.key !== "act.pulse") continue;
-    // A note from an earlier attempt says nothing about this one.
     if (!Number.isNaN(since) && ms(item.ts) < since) return undefined;
     const message = item.msg.args?.message;
     return message?.t === "text" && message.v.trim() ? message.v.trim() : undefined;
@@ -210,17 +182,16 @@ function stalledAgent(project: ProjectState, feature: FeatureState): StalledAgen
   return "quiet";
 }
 
-function stepLateness(feature: FeatureState, now: UtcTime): { lateS: number; due: UtcTime | undefined } {
-  const etaLate = feature.eta?.late_by_s ?? 0;
+function stepLateness(feature: FeatureState, now: UtcTime) {
+  const etaLate = feature.claim?.state === "free" ? 0 : feature.eta?.late_by_s ?? 0;
   const deadline = ms(feature.deadline);
   const at = ms(now);
   const deadlineLate =
     !Number.isNaN(deadline) && !Number.isNaN(at) && at > deadline ? Math.floor((at - deadline) / 1000) : 0;
   const lateS = Math.max(etaLate, deadlineLate);
-  return { lateS, due: lateS > 0 ? undefined : feature.deadline };
+  return { lateS, due: lateS > 0 ? undefined : feature.deadline, missedDeadline: deadlineLate > 0 };
 }
 
-/** Speculation-budget pressure as chips: red at the limit, amber near it. */
 export function riskChips(project: ProjectState): RiskChip[] {
   const usage = project.summary.budget;
   const budget = project.policy.value.budget;
@@ -255,7 +226,6 @@ export function riskChips(project: ProjectState): RiskChip[] {
   return chips;
 }
 
-/** The first runnable planned step: open gate, not paused, dependencies finished. */
 export function runnableSteps(project: ProjectState): FeatureState[] {
   const finished = (node: string) => {
     const dependency = project.features[node];
@@ -273,7 +243,6 @@ export function runnableSteps(project: ProjectState): FeatureState[] {
     );
 }
 
-/** Milliseconds encoded in a ULID event id (its first ten characters). */
 export function ulidTime(id: string): number {
   const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   if (id.length < 10) return Number.NaN;
@@ -286,7 +255,6 @@ export function ulidTime(id: string): number {
   return value;
 }
 
-/** A plausible event time inside (since, now], or undefined. */
 function eventTime(ids: (string | undefined)[], since: UtcTime | undefined, now: UtcTime): UtcTime | undefined {
   const low = ms(since);
   const high = ms(now) + MINUTE;
@@ -318,17 +286,17 @@ function needRow(snapshot: Snapshot, need: NeedsYouItem): NeedRow {
 export function nowBoard(snapshot: Snapshot): NowBoard {
   const now = snapshot.state.evaluated_at;
   const since = snapshot.preferences.last_looked_at;
-  const needs = activeNeeds(snapshot);
+  const needs = shownNeeds(snapshot);
   const projects = orderedProjects(snapshot)
     .map((summary) => snapshot.state.projects[summary.slug])
     .filter((project): project is ProjectState => Boolean(project));
 
   const moving: MovingStep[] = [];
   const stalled: StalledGroup[] = [];
+  const unattended: StalledGroup[] = [];
   const next: NextItem[] = [];
   for (const project of projects) {
-    const features = planSteps(project.features).map((step) => step.feature);
-    for (const feature of features.filter(isMoving)) {
+    for (const feature of movingStepsOf(project)) {
       moving.push({
         project: project.summary,
         feature,
@@ -340,9 +308,8 @@ export function nowBoard(snapshot: Snapshot): NowBoard {
         hostHeard: hostQuietSince(project, feature, now),
       });
     }
-    const steps = features.filter(isStalled).map((feature): StalledStep => {
-      // Free steps' rows are information, not in Needs you, but still open
-      // Hand over / Pause from the step.
+    const attention = attentionSteps(project, now);
+    const toRow = (feature: FeatureState): StalledStep => {
       const rescue = snapshot.needs.find(
         (need) =>
           need.kind === "rescue" &&
@@ -353,10 +320,16 @@ export function nowBoard(snapshot: Snapshot): NowBoard {
       const agent = stalledAgent(project, feature);
       const since =
         agent === "abandoned" ? feature.claim?.since : agent === "silent" ? feature.claim?.last_word : undefined;
-      return { feature, agent, since, ...stepLateness(feature, now), needId: rescue?.id };
-    });
+      return {
+        feature, agent, since, ...stepLateness(feature, now),
+        blocking: attention.blockers.has(feature.node), needId: rescue?.id,
+      };
+    };
+    if (attention.unattended.length) {
+      unattended.push({ project: project.summary, risks: [], steps: attention.unattended.map(toRow) });
+    }
+    const steps = attention.stalled.map(toRow);
     if (steps.length) {
-      // Latest first: the step most overdue leads its project.
       steps.sort((a, b) => b.lateS - a.lateS);
       stalled.push({ project: project.summary, risks: riskChips(project), steps });
     }
@@ -364,8 +337,6 @@ export function nowBoard(snapshot: Snapshot): NowBoard {
     if (runnable[0]) next.push({ project: project.summary, feature: runnable[0], more: runnable.length - 1 });
   }
 
-  // Done since the last look: accepted deliveries (the core's watermark rows)
-  // and steps the activity feed reports finished after the watermark.
   const done: DoneItem[] = [];
   const seen = new Set<string>();
   for (const row of snapshot.brief.delivered) {
@@ -402,19 +373,20 @@ export function nowBoard(snapshot: Snapshot): NowBoard {
   done.sort((a, b) => (ms(b.ts) || 0) - (ms(a.ts) || 0));
 
   return {
-    needs: needs.filter((need) => !snapshot.state.projects[need.project]?.summary.archived).map((need) => needRow(snapshot, need)),
+    needs: needs.map((need) => needRow(snapshot, need)),
     closed: closedStepNeeds(snapshot)
       .filter((need) => !snapshot.state.projects[need.project]?.summary.archived)
       .map((need) => needRow(snapshot, need)),
     moving,
     stalled,
+    unattended,
     done,
     next,
   };
 }
 
 export function boardEmpty(board: NowBoard): boolean {
-  return !board.needs.length && !board.moving.length && !board.stalled.length && !board.done.length && !board.next.length;
+  return !board.needs.length && !board.moving.length && !board.stalled.length && !board.unattended.length && !board.closed.length && !board.done.length && !board.next.length;
 }
 
 export function stalledCount(board: NowBoard): number {

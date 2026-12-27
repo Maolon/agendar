@@ -34,7 +34,6 @@ p {
   margin: 0;
 }
 
-/* Focus is a 2px fg outline with 2px offset; text colours never change. */
 :focus-visible {
   outline: 2px solid var(--fg);
   outline-offset: 2px;
@@ -109,6 +108,7 @@ p {
   justify-content: center;
   color: var(--fg);
   flex: none;
+  overflow: hidden;
 }
 .av .ic {
   width: 13px;
@@ -157,7 +157,6 @@ p {
   height: 11px;
 }
 
-/* One discrete segment per feature; no numeric percentage. */
 .track {
   display: inline-flex;
   gap: 3px;
@@ -218,9 +217,6 @@ p {
   background: conic-gradient(from 0deg, transparent 0 68%, color-mix(in srgb, var(--fg) 60%, transparent));
 }
 
-/* Motion keyframes. Every one is scoped by the still switch
-   below, which is set when the preference, reduced motion, visibility or data
-   freshness forbids movement. */
 @keyframes ag-spin {
   to {
     transform: rotate(360deg);
@@ -272,7 +268,6 @@ p {
 .track i.w.live {
   animation: ag-breathe-soft 3.2s ease-in-out infinite;
 }
-/* A pulse flashes the segment once. */
 .track i.w::after {
   content: "";
   position: absolute;
@@ -292,7 +287,6 @@ p {
   }
 }
 
-/* The footer radar is the fleet's ambient motif: only while a live agent works. */
 .radar::before {
   animation: ag-spin 3.6s linear infinite;
 }
@@ -301,14 +295,9 @@ p {
 :root.still *::before,
 :root.still *::after {
   animation: none !important;
-  /* The preference stops every kind of motion, not only keyframes: a hover or
-     selection transition is still movement. */
   transition: none !important;
 }
 
-/* Many steps: a fixed-width bar with one block per state, sized by count.
-   Green = finished, the working colour = doing, dim = waiting, outlined = to do: the
-   same language as one segment per step. */
 .track.dense {
   width: 88px;
   gap: 2px;
@@ -341,4 +330,227 @@ p {
 }
 .track.dense i.h {
   background: var(--fg3);
+}
+
+
+.ag-gif-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+.ag-media-badge {
+  position: absolute;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(15, 18, 24, 0.76);
+  color: #f4f6fa;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+.ag-gif-badge {
+  top: 6px;
+  left: 6px;
+}
+.ag-video-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.ag-video-shell.compact {
+  max-width: 520px;
+}
+.ag-video-stage {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #0c0e13;
+}
+.ag-video-el {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: #0c0e13;
+}
+.mv-video-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 24px 48px;
+}
+.mv-video-stage .ag-video-shell {
+  width: min(86vw, 1120px);
+  max-width: 86vw;
+}
+.mv-video-stage .ag-video-stage {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mv-video-stage .ag-video-el {
+  width: 100%;
+  height: auto;
+  max-height: 80vh;
+  max-width: 86vw;
+}
+.ag-video-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+.ag-video-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ag-video-dur-pill {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  color: var(--fg2);
+  font-variant-numeric: tabular-nums;
+}
+.ag-video-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-left: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+  color: var(--fg2);
+  cursor: default;
+}
+.ag-video-expand:hover {
+  background: var(--bg3);
+  color: var(--fg);
+}
+.ag-video-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--line);
+  color: var(--fg2);
+  font-size: 12.5px;
+}
+.ag-video-cap {
+  font-size: 12px;
+  color: var(--fg2);
+}
+.ag-inline-asset {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  max-width: 100%;
+}
+.ag-inline-img-btn {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: transparent;
+  cursor: default;
+  line-height: 0;
+}
+.ag-inline-img-btn img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+}
+.ag-inline-cap {
+  font-size: 12px;
+  color: var(--fg2);
+}
+.ag-report-assets {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.ag-report-assets-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg2);
+  margin-bottom: 10px;
+}
+.ag-report-assets-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.ag-report-asset-img {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+  cursor: default;
+  text-align: left;
+}
+.ag-report-asset-img img {
+  width: 100%;
+  max-height: 180px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.ag-report-asset-name {
+  font-size: 12px;
+  color: var(--fg2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-card-media {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 12px 0 16px;
+}
+.ag-card-media-img {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: transparent;
+  cursor: default;
+  text-align: left;
+}
+.ag-card-media-img img {
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+}
+.ma-video {
+  margin: 4px 0;
 }

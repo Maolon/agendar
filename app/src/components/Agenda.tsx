@@ -34,11 +34,6 @@ interface GoalEditorProps {
   onRefresh?: () => void;
 }
 
-/**
- * Inline project-goal edit through `update_project`. The expected field map
- * carries the revision of exactly the patched field, and a successful save is
- * marked "Edited by you" (the projection does not publish who wrote a field).
- */
 export function GoalEditor({
   project,
   canMutate,
@@ -122,7 +117,6 @@ export function GoalEditor({
   return (
     <div className="goal">
       <Icon name="target" />
-      {/* The pencil follows the goal's last word, so it never lands mid-sentence. */}
       <span>
         {project.summary.goal || tx("ag.no_goal")}
         <button
@@ -165,14 +159,6 @@ interface FeatureEditorProps {
   onRefresh?: () => void;
 }
 
-/**
- * Inline agenda edit for one plan step: title, deadline (tagged set/clear) and
- * priority 0..3. Only changed fields are patched and guarded.
- */
-/**
- * Archive or restore a project. Archiving hides it from the lists, never its
- * history; a human's choice outranks an agent's.
- */
 export function ArchiveToggle({
   project,
   canMutate,

@@ -1,27 +1,18 @@
-//! Pages of `agendar board`: one page of open steps, one page per milestone,
-//! and the whole board. Each page names the command that fetches the others.
-
 use serde_json::{Value, json};
 
 use crate::error::{AgendarError, Result};
 use crate::model::state::Progress;
 use crate::model::state::{FeatureState, ProjectState};
 
-/// Which part of the board to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardView {
-    /// Open steps of every milestone plus the page index (the default).
     Open,
-    /// One milestone; `None` is the steps without a milestone.
     Milestone(Option<String>),
-    /// Every step in full (the board before pages existed).
     All,
 }
 
-/// Pointer from the default page to the other ways of reading the board.
 pub const HINT: &str = "Open steps only. Run a page's `cmd` for one milestone with its finished steps; `board --all` lists every step; add `--out <file>` to save it instead of printing.";
 
-/// Done, verified and dropped steps are finished.
 pub const fn finished(progress: Progress) -> bool {
     matches!(
         progress,
@@ -29,8 +20,6 @@ pub const fn finished(progress: Progress) -> bool {
     )
 }
 
-/// The exact command for one milestone page. The steps without a milestone
-/// are `--milestone ''` (a real milestone is never empty).
 pub fn page_cmd(milestone: Option<&str>) -> String {
     let name = milestone.unwrap_or_default();
     format!(
@@ -39,8 +28,6 @@ pub fn page_cmd(milestone: Option<&str>) -> String {
     )
 }
 
-/// One entry per milestone in plan order (steps without one under null),
-/// with its open and finished counts and the command for its page.
 pub fn pages(state: &ProjectState) -> Vec<Value> {
     let mut pages: Vec<(Option<&str>, [u64; 4])> = Vec::new();
     for feature in state.features.values() {
@@ -75,7 +62,6 @@ pub fn pages(state: &ProjectState) -> Vec<Value> {
         .collect()
 }
 
-/// The steps of one milestone page, or a validation error naming the pages.
 pub fn milestone_steps<'a>(
     state: Option<&'a ProjectState>,
     milestone: Option<&str>,
@@ -114,7 +100,6 @@ pub fn milestone_steps<'a>(
     .with_hint("Run `agendar board` for the page index with each page's command."))
 }
 
-/// A finished step on a milestone page: enough to know it exists.
 pub fn short_step(feature: &FeatureState) -> Value {
     let mut step = json!({
         "node": feature.node,
@@ -125,8 +110,6 @@ pub fn short_step(feature: &FeatureState) -> Value {
     step
 }
 
-/// Say that the owner dropped the step: `"dropped_by": "owner"` and their
-/// note. A step an agent dropped has neither.
 pub fn dropped_by(feature: &FeatureState, step: &mut Value) {
     let (Some(drop), Some(object)) = (&feature.owner_drop, step.as_object_mut()) else {
         return;

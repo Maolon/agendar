@@ -1,10 +1,4 @@
-//! Derived projection wrappers, revision-token hashing and the derived DTOs of
-//! Section 3.5.
-//!
-//! These are projections, never wire bodies. `PolicySet` and `RuleSet` remain
-//! raw bodies without a `revision` field.
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +7,9 @@ use crate::error::{AgendarError, Result};
 use crate::model::cards::{
     CheckResult, Criterion, DecisionCard, DecisionOption, Demo, DemoKind, Disclosure, ReviewComment,
 };
-use crate::model::event::{BudgetUsage, PolicySet, Reply, ReviewResult, RuleSet};
+use crate::model::event::{
+    BudgetUsage, FeatureKind, ObservedState, PolicySet, Reply, ReviewResult, RuleSet,
+};
 use crate::model::ids::{
     EtaRange, EventId, Harness, HostId, Mode, NodePath, ProjectSlug, RuleId, SessionId, Sha256,
     UtcTime,
@@ -59,100 +55,79 @@ impl Progress {
     }
 }
 
-/// The derived phase of a step in progress whose latest work is a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// Delivered; the owner holds it until they review. Never late.
     InReview,
-    /// The owner sent the delivery back; the step is open again.
     SentBack,
 }
 
-/// Whether an agent still stands behind a step in progress. Derived from the
-/// events and `as_of`; a time rule never writes an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lease {
-    /// The agent's ETA has not passed, it spoke recently, or the clock is
-    /// stopped because it waits on a human.
     Held,
-    /// The ETA passed and nothing was heard on the attempt: a label only.
     Stalled,
-    /// Nobody stands behind it: its session was lost, or no word came for
-    /// [`CLAIM_EXPIRY_S`] after the later of its ETA and its last word.
     Free,
 }
 
-/// A claim with nothing heard after its ETA is free this long after the later
-/// of its ETA bound and the agent's last word on the attempt (T = 24 h).
-pub const CLAIM_EXPIRY_S: i64 = 24 * 60 * 60;
+pub const CLAIM_EXPIRY_S: i64 = 6 * 60 * 60;
 
-/// A planned step nobody touched for this long (14 days) is `untouched`.
+pub const CLAIM_GRACE_MIN_S: i64 = 60 * 60;
+
+pub const CLAIM_GRACE_FLOOR_S: i64 = 30 * 60;
+
 pub const UNTOUCHED_AFTER_S: i64 = 14 * 24 * 60 * 60;
 
-/// The claim of the agent session on a step in progress (doing or sent back).
-/// A step in review, paused or handed off has none: it is the owner's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerHandoffHold {
+    pub handoff_id: EventId,
+    pub project: ProjectSlug,
+    pub thread_id: EventId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimState {
     pub state: Lease,
-    /// When this state began: held, from the last word (or the answer that
-    /// restarted the clock); stalled, from the ETA bound; free, from the loss
-    /// or the expiry.
     pub since: UtcTime,
-    /// The latest event on this attempt by its session: a pulse, a delivery, a
-    /// progress event or a question on the step.
     pub last_word: UtcTime,
-    /// The open question to the owner that stops the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_handoff: Option<PeerHandoffHold>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_lag: bool,
 }
 
-/// The closed table of corrections: rules by which the board shows something
-/// other than the agent's last self-report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrectionRule {
-    /// The owner accepted every live delivery: done.
     Accepted,
-    /// The owner sent the delivery back: open again.
     SentBack,
-    /// The host reported the session gone: free.
     Lost,
-    /// No word on the attempt for T after its ETA: free.
     Silent,
-    /// Rule 1b: the claim on an accepted step expired: done.
     ClosedAfterAccept,
 }
 
-/// Why the board shows a step differently from its last self-report. Present
-/// exactly when the shown status differs from what the agent last said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Correction {
     pub rule: CorrectionRule,
     pub since: UtcTime,
-    /// The events the rule rests on, at most two.
     pub evidence: Vec<EventId>,
 }
 
-/// The attempt the current one took over from another session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakenFrom {
     pub attempt: EventId,
     pub session: SessionId,
-    /// The start that took it over.
     pub at: UtcTime,
-    /// The owner's answer that let it (a takeover the agent asked for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_by: Option<EventId>,
 }
 
-/// The owner let `session` continue a step another agent holds: their
-/// current answer to its question chose the `takeover` option. The session
-/// starts the step by applying `answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverGrant {
@@ -267,7 +242,6 @@ impl NeedsKind {
     }
 }
 
-/// Human rescue intent. It patches the plan; it never controls a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RescueAction {
@@ -452,31 +426,18 @@ pub struct FeatureState {
     pub paused: bool,
     pub handoff: bool,
     pub depends_on: Vec<NodePath>,
-    /// The declared edges that survived cycle rejection. The rejected edges are
-    /// surfaced as rescue rows; the accepted subset is required to reproduce the
-    /// canonical graph without re-deriving the causal order.
     pub accepted_depends_on: Vec<NodePath>,
-    /// Title, slice and demo kind are all declared; only complete features can be
-    /// scheduled.
     pub complete: bool,
     pub field_sources: BTreeMap<String, EventId>,
     pub progress: Progress,
-    /// Where a step in progress stands after its delivery: waiting for the
-    /// owner's review, or sent back. Derived from the reviews; absent while
-    /// the agent is at work and once the step is finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<Phase>,
-    /// The agent's claim on a step in progress; see [`ClaimState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimState>,
-    /// Present exactly when the shown status differs from the last
-    /// self-report; see [`CorrectionRule`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction: Option<Correction>,
-    /// The other session's unfinished attempt the current one replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_from: Option<TakenFrom>,
-    /// Agents the owner let continue this step while another agent holds it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takeover_grants: Vec<TakeoverGrant>,
     pub gate: Gate,
@@ -499,19 +460,36 @@ pub struct FeatureState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_consumed_by: Option<EventId>,
     pub handoff_pending: bool,
-    /// A planned step only agents wrote, nobody started, with no question on
-    /// it and no word for [`UNTOUCHED_AFTER_S`]: the app folds it at the end
-    /// of the list. A label, never a correction; the step stays work left. Any
-    /// owner event on the step (the "Keep" button is one) clears it for good.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untouched: bool,
-    /// Present when the step is dropped and the owner dropped it
-    /// (`plan.dropped`); a step an agent dropped has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dormant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_drop: Option<OwnerDrop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_close: Option<OwnerClose>,
+    #[serde(default, skip_serializing_if = "FeatureKind::is_task")]
+    pub kind: FeatureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watching_since: Option<UtcTime>,
 }
 
-/// The owner's drop a dropped step rests on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerClose {
+    pub event: EventId,
+    pub at: UtcTime,
+    pub reason: crate::model::event::CloseReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<NodePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerDrop {
@@ -529,15 +507,13 @@ pub struct DecisionState {
     pub card: DecisionCard,
     pub mode: Mode,
     pub lifecycle: DecisionLifecycle,
+    pub asked_by: SessionId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_receipt: Option<EventId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_answer: Option<EventId>,
     pub answer_history: Vec<EventId>,
     pub ack_history: Vec<EventId>,
-    /// Sessions that applied the effective receipt through an ack or an explicit
-    /// start/progress reference; the runnable predicate uses it to return the
-    /// pending packet before other work.
     pub applied_sessions: Vec<SessionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_at: Option<UtcTime>,
@@ -566,7 +542,6 @@ pub struct Receipt {
     pub created_at: UtcTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_finish: Option<TimeRange>,
-    /// The human's own words when no option fit (`chose.id` is `own`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_answer: Option<String>,
 }
@@ -592,8 +567,6 @@ pub struct DeliveryState {
     pub id: EventId,
     pub node: NodePath,
     pub attempt: EventId,
-    /// The decision receipt this delivery answers. A delivery of finished work
-    /// that no decision asked for has none, and then lists no criteria.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<EventId>,
     pub name: String,
@@ -608,18 +581,14 @@ pub struct DeliveryState {
     pub review_history: Vec<EventId>,
     pub review_frontier: Vec<EventId>,
     pub review_conflict: bool,
-    /// The earlier delivery on the same feature this one replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<EventId>,
-    /// The agent's replies to the send-back of `supersedes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
-    /// This delivery's latest send-back, kept after it is superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_back: Option<SentBackNote>,
 }
 
-/// What a send-back said: its reason and anchored comments, in stored order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SentBackNote {
@@ -644,7 +613,36 @@ pub struct SessionState {
     pub liveness: Liveness,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost_event: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_by: Option<SessionId>,
     pub stalled_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SessionId>,
+    #[serde(default, skip_serializing_if = "SessionRole::is_solo")]
+    pub role: SessionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    Orchestrator,
+    Worker,
+    #[default]
+    Solo,
+}
+
+impl SessionRole {
+    pub fn is_solo(&self) -> bool {
+        *self == Self::Solo
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,39 +661,25 @@ pub struct NeedsYouItem {
     pub weight_x2: u8,
     pub score_x2: u64,
     pub reason: String,
-    /// `reason` as a catalog message, for the app's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_msg: Option<crate::model::Msg>,
-    /// The question as a catalog message when the core wrote it (rescue,
-    /// review); an agent's own question has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_msg: Option<crate::model::Msg>,
     pub unblocks: Vec<NodePath>,
-    /// A question whose step was dropped, or done with the owner's accept:
-    /// when the step closed, and whether the row has folded out of the active
-    /// list ([`MOOT_FOLD_S`] later, still unanswered). A folded question stays
-    /// answerable, never notifies and no longer holds its session's steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_step: Option<ClosedStep>,
-    /// The owner snoozed this row (`need.snoozed`): hosts hide it until
-    /// then. Display only; nothing else in the state depends on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<UtcTime>,
 }
 
-/// A question that is still open on a step that has closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosedStep {
-    /// When the step was dropped, or accepted and done.
     pub since: UtcTime,
-    /// The row left the active Needs-you list ("On closed steps").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded: bool,
 }
 
-/// An open question on a closed step folds this long after the step closed
-/// (T = 24 h).
 pub const MOOT_FOLD_S: i64 = 24 * 60 * 60;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -712,16 +696,17 @@ pub struct ProjectSummary {
     pub goal: String,
     pub glyph: String,
     pub archived: bool,
-    /// The project's own icon, when an agent or a human set one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<crate::model::BlobRef>,
     pub variance: Variance,
     pub active_agents: u32,
     pub stalled_agents: u32,
-    /// Steps that are not finished and whose holder is lost. A project with
-    /// live work stays active and carries this count instead of `stopped`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub stopped_steps: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub stale_steps: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub watching_count: u32,
     pub needs_count: u32,
     pub feature_counts: BTreeMap<Progress, u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -731,11 +716,25 @@ pub struct ProjectSummary {
     pub host_as_of: BTreeMap<HostId, UtcTime>,
     pub budget: BudgetUsage,
     pub calibration: Vec<Calibration>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub mail_open: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub mail_unacked: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub mail_unread_replies: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectState {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resources: super::Resources,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub points: BTreeMap<EventId, super::PointState>,
     pub summary: ProjectSummary,
     pub features: BTreeMap<NodePath, FeatureState>,
     pub decisions: BTreeMap<EventId, DecisionState>,
@@ -745,15 +744,56 @@ pub struct ProjectState {
     pub policy: PolicyState,
     pub sessions: BTreeMap<SessionId, SessionState>,
     pub needs_you: Vec<NeedsYouItem>,
-    /// Published reports, newest first (at most [`MAX_REPORTS`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<ReportState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_agents: Vec<ObservedAgent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mail: BTreeMap<EventId, crate::model::mail::MailThreadState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub mail_deleted: BTreeSet<EventId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mail_tags: Vec<crate::model::mail::ProjectMailTag>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mail_tag_aliases: BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::wake::ProjectWakeState::is_empty"
+    )]
+    pub wake: crate::model::wake::ProjectWakeState,
 }
 
-/// Reports kept per project.
+pub const OBSERVED_TTL_MS: i64 = 30 * 60 * 1000;
+
+pub const OBSERVED_IDLE_WAITING_TTL_MS: i64 = 5 * 60 * 1000;
+
+pub const fn observed_ttl_ms(state: ObservedState, bound: bool) -> i64 {
+    if matches!(state, ObservedState::Waiting) && !bound {
+        OBSERVED_IDLE_WAITING_TTL_MS
+    } else {
+        OBSERVED_TTL_MS
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedAgent {
+    pub host: HostId,
+    pub observer_key: String,
+    pub harness: Harness,
+    pub state: ObservedState,
+    pub since: UtcTime,
+    pub updated_at: UtcTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
 pub const MAX_REPORTS: usize = 50;
 
-/// One published report: a summary for the app, the document in the Vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportState {
@@ -767,6 +807,8 @@ pub struct ReportState {
     pub kind: Option<crate::model::ReportKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<crate::model::Domain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::model::ReportAsset>,
     pub ts: UtcTime,
     pub session: SessionId,
     pub harness: Harness,
@@ -827,7 +869,6 @@ pub struct InboxPacket {
     pub receipt: Option<Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewResult>,
-    /// On a review packet, the delivery reviewed: a redelivery supersedes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<EventId>,
     pub source: EventId,
@@ -836,8 +877,6 @@ pub struct InboxPacket {
 }
 
 impl InboxPacket {
-    /// Packet identity is stable across hosts: sha256 of canonical JSON
-    /// `{kind,project,node,source,redo}`.
     pub fn compute_id(
         kind: PacketKind,
         project: &ProjectSlug,
@@ -855,11 +894,6 @@ impl InboxPacket {
         Sha256::from_bytes(canonical_json(&value).as_bytes())
     }
 
-    /// The pivot instruction for agent-facing delivery paths.
-    ///
-    /// It names the new receipt and the sorted features to redo. It never asks
-    /// the agent to ack its way out of rework: an ack proves the answer was
-    /// applied, not that the tainted work was repaired.
     pub fn pivot_text(&self) -> Option<String> {
         if self.kind != PacketKind::Pivot {
             return None;
@@ -888,8 +922,6 @@ impl InboxPacket {
     }
 }
 
-/// Canonical JSON: recursively sorted object keys, no insignificant
-/// whitespace, arrays in their semantic order.
 pub fn canonical_json(value: &Value) -> String {
     let mut output = String::new();
     write_canonical(value, &mut output);
@@ -936,11 +968,6 @@ fn write_canonical(value: &Value, output: &mut String) {
     }
 }
 
-/// Canonical JSON bytes of a serializable value.
-pub fn canonical_value<T: Serialize>(value: &T) -> Value {
-    serde_json::to_value(value).expect("projection values always serialize")
-}
-
 fn revision(parts: &[&str]) -> Sha256 {
     let value = Value::Array(
         parts
@@ -951,21 +978,17 @@ fn revision(parts: &[&str]) -> Sha256 {
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// H(`["policy", project, source]`) where source is
-/// the winning policy.set event ID or the literal `absent`.
 pub fn policy_revision(project: &ProjectSlug, source: Option<&EventId>) -> Sha256 {
     let source = source.map_or("absent", EventId::as_str);
     revision(&["policy", project.as_str(), source])
 }
 
-/// H(`["rule", project, rule_id, source]`).
 pub fn rule_revision(project: &ProjectSlug, rule_id: &RuleId, source: Option<&EventId>) -> Sha256 {
     let source = source.map_or("absent", EventId::as_str);
     revision(&["rule", project.as_str(), rule_id.as_str(), source])
 }
 
-/// Every feature field an agenda edit can patch, in a fixed order.
-pub const FEATURE_FIELDS: [&str; 9] = [
+pub const FEATURE_FIELDS: [&str; 12] = [
     "title",
     "slice",
     "demo_kind",
@@ -975,15 +998,11 @@ pub const FEATURE_FIELDS: [&str; 9] = [
     "paused",
     "handoff",
     "depends_on",
+    "kind",
+    "watch_for",
+    "heartbeat_s",
 ];
 
-/// Every project field an agenda edit can patch, in a fixed order.
-pub const PROJECT_FIELDS: [&str; 5] = ["title", "brief", "goal", "glyph", "archived"];
-
-/// Per-field revision token used as the `expected_fields` guard.
-///
-/// H(`["field", project, node, field, source]`) where `source` is the winning
-/// patch event ID or the literal `absent`.
 pub fn feature_field_revision(
     project: &ProjectSlug,
     node: &NodePath,
@@ -994,18 +1013,11 @@ pub fn feature_field_revision(
     revision(&["field", project.as_str(), node.as_str(), field, source])
 }
 
-/// Per-field dependency revision token, used as `expected_graph_revision`.
 pub fn graph_revision(project: &ProjectSlug, node: &NodePath, source: Option<&EventId>) -> Sha256 {
     let source = source.map_or("absent", EventId::as_str);
     revision(&["graph", project.as_str(), node.as_str(), source])
 }
 
-/// Project field revision token.
-///
-/// The event envelope does not project who wrote a project field, so the token
-/// hashes the projected canonical value instead of a source ID; it still changes
-/// whenever the field changes and survives a rebuild from JSON. Source IDs are
-/// preferred where the projection carries them.
 pub fn project_field_revision(
     project: &ProjectSlug,
     field: &str,
@@ -1015,7 +1027,6 @@ pub fn project_field_revision(
     revision(&["project_field", project.as_str(), field, &value])
 }
 
-/// Project the field revision map of one feature.
 pub fn feature_field_revisions(
     project: &ProjectSlug,
     feature: &FeatureState,
@@ -1032,7 +1043,6 @@ pub fn feature_field_revisions(
         .collect()
 }
 
-/// Project the field revision map of one project declaration.
 pub fn project_field_revisions(
     project: &ProjectSlug,
     summary: &ProjectSummary,

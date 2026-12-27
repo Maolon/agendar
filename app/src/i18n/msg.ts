@@ -1,9 +1,3 @@
-/**
- * Core-made text in the chosen language. The core sends its English `text`
- * plus a language-neutral `msg` (catalog key and typed arguments); this renders
- * the `msg`, and falls back to the English text for an unknown key or an older
- * backend that sends none.
- */
 import { currentLanguage, tx } from "./index";
 import { MESSAGES, type MessageKey } from "./messages";
 
@@ -23,7 +17,6 @@ function known(key: string): key is MessageKey {
   return Object.prototype.hasOwnProperty.call(MESSAGES.en, key);
 }
 
-/** Ages as the core writes them: whole minutes, hours or days. */
 export function formatMinutes(minutes: number): string {
   if (minutes < 60) return tx("time.min", { n: minutes });
   if (minutes < 24 * 60) return tx("time.hour", { n: Math.floor(minutes / 60) });
@@ -62,10 +55,8 @@ function renderArg(arg: MsgArg): string | number | null {
   }
 }
 
-/** CJK typography: a space stays between Chinese and Latin text, never between two Chinese characters. */
 const CJK_GAP = /([\u3400-\u9fff\uff00-\uffef\u3000-\u303f])\s+(?=[\u3400-\u9fff\uff00-\uffef\u3000-\u303f])/g;
 
-/** The message in the active language, else the core's English text. */
 export function renderMsg(msg: Msg | null | undefined, fallback: string): string {
   if (!msg) return fallback;
   const text = render(msg);
@@ -73,12 +64,10 @@ export function renderMsg(msg: Msg | null | undefined, fallback: string): string
   return currentLanguage() === "en" ? text : text.replace(CJK_GAP, "$1");
 }
 
-/** A need's question: an agent's own words, or the core's in the chosen language. */
 export function needQuestion(need: { question: string; question_msg?: Msg }): string {
   return renderMsg(need.question_msg, need.question);
 }
 
-/** Why a need waits, in the chosen language. */
 export function needReason(need: { reason: string; reason_msg?: Msg }): string {
   return renderMsg(need.reason_msg, need.reason);
 }

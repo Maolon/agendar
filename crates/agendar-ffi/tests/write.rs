@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Contract v1 writes, with two hosts on one Vault in a temporary directory:
-//! the "Mac" (a core `Service`) and a mobile client (a `Session`). Agents write raw
-//! lines, as an agent host would.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agendar_core::error::details;
 use agendar_core::guard::{decision_revision, need_revision};
-use agendar_core::model::{EventId, OptionId, ProjectSlug};
+use agendar_core::model::{DecisionLifecycle, EventId, OptionId, ProjectSlug};
 use agendar_core::service::Service;
 use agendar_core::vault::{Clock, SystemClock};
 use agendar_ffi::{
-    Choice, FfiError, Receipt, ReceiptStep, RefusalCode, RescueAction, Session, Surface,
+    CardStatus, Choice, FfiError, Guard, Receipt, ReceiptStep, RefusalCode, RescueAction, Session,
+    Surface,
 };
 use serde_json::{Value, json};
 
@@ -24,7 +21,6 @@ const EASY: &str = "00000000000000000000000021";
 const CHOOSE: &str = "00000000000000000000000022";
 const CONFIRM: &str = "00000000000000000000000023";
 const ASKS: [&str; 3] = [EASY, CHOOSE, CONFIRM];
-/// The first of the two concurrent starts on step `n3`.
 const CONTESTED_START: &str = "00000000000000000000000031";
 const OWN_LABEL: &str = "Your own answer";
 
@@ -72,9 +68,6 @@ fn policy(risk: &str) -> Value {
 }
 
 impl World {
-    /// One project: steps `n0`..`n2` each hold an open ask (easy, choose,
-    /// confirm), `n6` follows `n0`, `n3` was started by two agents at once
-    /// (a contested rescue row), and `n4` ⇄ `n5` is a rejected cycle.
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = dir.path().join("vault");
@@ -85,7 +78,7 @@ impl World {
         )
         .expect("open");
         let world = Self {
-            mobile_host: mobile.health().expect("health").host,
+            mobile_host: mobile.refresh(2_000).expect("refresh").this_host,
             mobile,
             dir,
             mac,
@@ -119,7 +112,6 @@ impl World {
                 feature(title, depends_on),
             );
         }
-        // The edge that would close n4 → n5 → n4 is rejected: a cycle rescue row.
         world.line(
             "00000000000000000000000009",
             operator,
@@ -153,7 +145,7 @@ impl World {
         }
         start(CONTESTED_START, 104, "n3");
         start("00000000000000000000000032", 105, "n3");
-        world.mobile.spike_refresh().expect("refresh");
+        world.mobile.refresh(2_000).expect("refresh");
         world
     }
 
@@ -161,7 +153,6 @@ impl World {
         self.dir.path().join("vault")
     }
 
-    /// Append one raw line as a writer of the agent host.
     fn line(&self, id: &str, writer: &str, kind: &str, refs: Value, body: Value) {
         let seq = {
             let mut seqs = self.seqs.borrow_mut();
@@ -169,7 +160,6 @@ impl World {
             *seq += 1;
             *seq
         };
-        // Fixture ids are small; the first lines are a minute old, in id order.
         let number: i64 = id.parse().expect("numeric fixture id");
         let line = json!({
             "v": 1, "id": id, "seq": seq, "writer": format!("{AGENT_HOST}/{writer}"),
@@ -194,7 +184,6 @@ impl World {
         ProjectSlug::parse(PROJECT).expect("slug")
     }
 
-    /// The revision of a card, as the Mac reads it now.
     fn revision(&self, ask: &str) -> String {
         let fresh = self.mac.refresh(SystemClock.now(), false).expect("refresh");
         let project = &fresh.state.projects[&Self::slug()];
@@ -204,7 +193,6 @@ impl World {
             .to_owned()
     }
 
-    /// The id and revision of the rescue row whose id starts with `prefix`.
     fn rescue_row(&self, prefix: &str) -> (String, String) {
         let fresh = self.mac.refresh(SystemClock.now(), false).expect("refresh");
         let project = &fresh.state.projects[&Self::slug()];
@@ -256,7 +244,6 @@ impl World {
         self.mobile_host.clone()
     }
 
-    /// Every line the mobile client wrote, oldest first.
     fn mobile_lines(&self) -> Vec<Value> {
         let file = self
             .vault()
@@ -271,12 +258,21 @@ impl World {
             .collect()
     }
 
-    /// Hide one Vault file behind an iCloud placeholder, as an evicted or not
-    /// yet downloaded file looks.
     fn evict(&self, relative: &str) {
         let file = self.vault().join(relative);
         let name = file.file_name().expect("name").to_string_lossy();
         std::fs::rename(&file, file.with_file_name(format!(".{name}.icloud"))).expect("evict");
+    }
+
+    fn download(&self, relative: &str) {
+        let file = self.vault().join(relative);
+        let name = file.file_name().expect("name").to_string_lossy();
+        std::fs::rename(file.with_file_name(format!(".{name}.icloud")), &file).expect("download");
+    }
+
+    fn placeholder(&self, name: &str) {
+        let host = self.vault().join("projects").join(PROJECT).join(AGENT_HOST);
+        std::fs::write(host.join(format!(".{name}.icloud")), b"x").expect("placeholder");
     }
 }
 
@@ -322,7 +318,6 @@ fn core_error<T: std::fmt::Debug>(result: Result<T, FfiError>, expected: &str) -
             ..
         }) => {
             assert_eq!(code, expected, "{message}");
-            // The detail is a field; the sentence no longer carries it.
             assert!(!message.ends_with(']'), "{message}");
             detail.unwrap_or_default()
         }
@@ -332,14 +327,17 @@ fn core_error<T: std::fmt::Debug>(result: Result<T, FfiError>, expected: &str) -
 
 #[test]
 fn the_guard_decides_which_surface_may_answer() {
-    for surface in [Surface::App, Surface::Notification, Surface::Island] {
+    for surface in [
+        Surface::App,
+        Surface::Notification,
+        Surface::Island,
+        Surface::Watch,
+    ] {
         let world = World::new();
-        // An easy card is answered from every surface.
         let receipt = world
             .answer(EASY, adapters(), surface, ADAPTERS)
             .unwrap_or_else(|error| panic!("{surface:?} answers an easy card: {error}"));
         assert_eq!(receipt.chose_label, ADAPTERS);
-        // A choose or confirm card only in the app.
         for ask in [CHOOSE, CONFIRM] {
             let result = world.answer(ask, inbox(), surface, INBOX);
             if surface == Surface::App {
@@ -357,7 +355,6 @@ fn the_guard_decides_which_surface_may_answer() {
 fn every_refusal_code_and_nothing_written() {
     let world = World::new();
 
-    // not_synced: the mobile client has not read the question.
     refused(
         world.mobile.answer_checked(
             "00000000000000000000009999".to_owned(),
@@ -369,7 +366,6 @@ fn every_refusal_code_and_nothing_written() {
         RefusalCode::NotSynced,
     );
 
-    // stale_revision: the question is open, but not as the caller read it.
     refused(
         world.mobile.answer_checked(
             EASY.to_owned(),
@@ -381,14 +377,11 @@ fn every_refusal_code_and_nothing_written() {
         RefusalCode::StaleRevision,
     );
 
-    // surface_not_allowed.
     refused(
         world.answer(CONFIRM, adapters(), Surface::Island, ADAPTERS),
         RefusalCode::SurfaceNotAllowed,
     );
 
-    // withdrawn: the agent took the question back; the revision the caller
-    // holds is the one from before.
     let before = world.revision(CHOOSE);
     world.line(
         &world.later_id(),
@@ -408,7 +401,6 @@ fn every_refusal_code_and_nothing_written() {
         RefusalCode::Withdrawn,
     );
 
-    // already_answered: the Mac answered first.
     let before = world.revision(EASY);
     world.mac_answers(EASY, "inbox");
     refused(
@@ -419,14 +411,16 @@ fn every_refusal_code_and_nothing_written() {
             Surface::App,
             ADAPTERS.to_owned(),
         ),
-        RefusalCode::AlreadyAnswered,
+        RefusalCode::StaleRevision,
     );
+    for surface in [Surface::Notification, Surface::Island, Surface::Watch] {
+        refused(
+            world.answer(EASY, adapters(), surface, ADAPTERS),
+            RefusalCode::AlreadyAnswered,
+        );
+    }
 
-    // not_synced: a file of the project is still to download.
-    world.evict(&format!(
-        "projects/{PROJECT}/{AGENT_HOST}/s-{}.jsonl",
-        session(104)
-    ));
+    world.evict(&format!("projects/{PROJECT}/{AGENT_HOST}/operator.jsonl"));
     refused(
         world.answer(CONFIRM, adapters(), Surface::App, ADAPTERS),
         RefusalCode::NotSynced,
@@ -436,11 +430,64 @@ fn every_refusal_code_and_nothing_written() {
 }
 
 #[test]
+fn only_files_that_can_change_the_answer_hold_it_back() {
+    let world = World::new();
+    let confirm = world.revision(CONFIRM);
+    let easy = world.revision(EASY);
+    let answer = |ask: &str, revision: &str| {
+        world.mobile.answer_checked(
+            ask.to_owned(),
+            adapters(),
+            revision.to_owned(),
+            Surface::App,
+            ADAPTERS.to_owned(),
+        )
+    };
+    let not_synced = |result: Result<_, FfiError>, says: &str| match result {
+        Err(FfiError::Refused {
+            code: RefusalCode::NotSynced,
+            message,
+        }) => assert!(message.contains(says), "{message}"),
+        other => panic!("expected not_synced, got {other:?}"),
+    };
+    let asker = format!("projects/{PROJECT}/{AGENT_HOST}/s-{}.jsonl", session(103));
+    world.evict(&asker);
+    world.evict(&format!(
+        "projects/{PROJECT}/{AGENT_HOST}/s-{}.jsonl",
+        session(104)
+    ));
+    world.placeholder("steward.jsonl");
+    let waiting = world.mobile.refresh(2_000).expect("refresh").waiting;
+    assert_eq!(waiting.len(), 3, "{waiting:?}");
+    let receipt = answer(EASY, &easy).expect("other agents' and steward files do not hold it back");
+    assert_eq!(receipt.ask_id, EASY);
+    assert_eq!(world.mobile_lines().len(), 1);
+    not_synced(answer(CONFIRM, &confirm), "agent's latest changes");
+
+    world.download(&asker);
+    let operator = format!("projects/{PROJECT}/{AGENT_HOST}/operator.jsonl");
+    world.evict(&operator);
+    not_synced(answer(CONFIRM, &confirm), "another device");
+    world.download(&operator);
+    world.placeholder("operator.2.jsonl");
+    refused(answer(CONFIRM, &confirm), RefusalCode::NotSynced);
+    assert_eq!(world.mobile_lines().len(), 1, "a refusal writes nothing");
+}
+
+#[test]
 fn a_refresh_that_cannot_finish_in_time_is_refused() {
+    const CHILD: &str = "AGENDAR_FFI_REFRESH_TIMEOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "a_refresh_that_cannot_finish_in_time_is_refused"])
+            .env(CHILD, "1")
+            .status()
+            .expect("run isolated refresh test");
+        assert!(status.success());
+        return;
+    }
     let world = World::new();
     let revision = world.revision(EASY);
-    // Another reader of the mobile client's index holds the ingest lock, and the
-    // Vault has a line the mobile client has not read: the refresh must wait.
     let mobile = Service::open(&world.vault(), &world.dir.path().join("mobile")).expect("open");
     let lock = mobile
         .local()
@@ -491,7 +538,6 @@ fn a_refresh_that_cannot_finish_in_time_is_refused() {
 fn the_echoed_label_is_checked_on_every_guard() {
     let world = World::new();
     for ask in ASKS {
-        // The label of another option, and no label at all.
         let detail = core_error(
             world.answer(ask, adapters(), Surface::App, INBOX),
             "E_VALIDATION",
@@ -502,7 +548,6 @@ fn the_echoed_label_is_checked_on_every_guard() {
             "E_VALIDATION",
         );
     }
-    // An option the card does not have.
     let detail = core_error(
         world.answer(
             EASY,
@@ -517,7 +562,6 @@ fn the_echoed_label_is_checked_on_every_guard() {
     assert_eq!(detail, "unknown_option");
     assert!(world.mobile_lines().is_empty());
 
-    // The label as shown passes; surrounding spaces do not matter.
     for ask in ASKS {
         world
             .answer(ask, adapters(), Surface::App, &format!(" {ADAPTERS} "))
@@ -528,7 +572,7 @@ fn the_echoed_label_is_checked_on_every_guard() {
 #[test]
 fn own_words_have_limits_and_are_written_in_the_app_only() {
     let world = World::new();
-    for surface in [Surface::Notification, Surface::Island] {
+    for surface in [Surface::Notification, Surface::Island, Surface::Watch] {
         refused(
             world.answer(EASY, own("Do both."), surface, OWN_LABEL),
             RefusalCode::SurfaceNotAllowed,
@@ -544,14 +588,12 @@ fn own_words_have_limits_and_are_written_in_the_app_only() {
         "E_VALIDATION",
     );
     assert_eq!(detail, "own_answer_too_long");
-    // The echo of an own answer is the reserved option's label.
     core_error(
         world.answer(CHOOSE, own("Do both."), Surface::App, "Do both."),
         "E_VALIDATION",
     );
     assert!(world.mobile_lines().is_empty());
 
-    // 600 characters (not bytes) pass, trimmed.
     let longest = "é".repeat(600);
     let receipt = world
         .answer(
@@ -575,8 +617,6 @@ fn own_words_have_limits_and_are_written_in_the_app_only() {
     assert_eq!(lines[1]["body"]["own_answer"], "Do both.");
 }
 
-/// Every `E_VALIDATION` a mobile client's own input can cause on the writes and
-/// the reads beside them: the detail names the rule and the field the input.
 #[test]
 fn every_invalid_request_names_its_rule_and_its_input() {
     let world = World::new();
@@ -748,7 +788,6 @@ fn every_invalid_request_names_its_rule_and_its_input() {
     }
     assert!(world.mobile_lines().is_empty());
 
-    // What is not there is `E_NOT_FOUND` with its own detail, not bad input.
     for (result, want) in [
         (
             mobile
@@ -791,7 +830,6 @@ fn a_repeated_call_gives_one_answer() {
         )
     };
     let first = call().expect("answer");
-    // The same arguments again, with the revision from before the answer.
     let second = call().expect("the repeat is the same answer");
     assert_eq!(second, first);
     let third = call().expect("and again");
@@ -803,12 +841,10 @@ fn a_repeated_call_gives_one_answer() {
     assert_eq!(lines[0]["refs"]["ask"], CHOOSE);
     assert_eq!(lines[0]["body"]["option"], "inbox");
 
-    // A different choice for the answered question is not a repeat.
     refused(
-        world.answer(CHOOSE, adapters(), Surface::App, ADAPTERS),
+        world.answer(CHOOSE, adapters(), Surface::Notification, ADAPTERS),
         RefusalCode::AlreadyAnswered,
     );
-    // Own words repeat the same way.
     let own_first = world
         .answer(EASY, own("Do both."), Surface::App, OWN_LABEL)
         .expect("own");
@@ -816,11 +852,74 @@ fn a_repeated_call_gives_one_answer() {
         .answer(EASY, own(" Do both. "), Surface::App, OWN_LABEL)
         .expect("repeat");
     assert_eq!(own_again.answer_id, own_first.answer_id);
-    refused(
-        world.answer(EASY, own("Something else."), Surface::App, OWN_LABEL),
-        RefusalCode::AlreadyAnswered,
-    );
     assert_eq!(world.mobile_lines().len(), 2);
+}
+
+#[test]
+fn the_app_changes_an_answer_and_a_pivot_after_the_ack() {
+    let world = World::new();
+    let first = world
+        .answer(EASY, inbox(), Surface::App, INBOX)
+        .expect("answer");
+    let card = world.mobile.card(EASY.to_owned()).expect("card");
+    assert!(matches!(card.status, CardStatus::AnsweredHere { .. }));
+    assert_eq!(card.guard, Guard::Choose);
+    for surface in [Surface::Notification, Surface::Island, Surface::Watch] {
+        refused(
+            world.answer(EASY, adapters(), surface, ADAPTERS),
+            RefusalCode::AlreadyAnswered,
+        );
+    }
+    let changed = world
+        .answer(EASY, adapters(), Surface::App, ADAPTERS)
+        .expect("change before the ack");
+    assert_ne!(changed.answer_id, first.answer_id);
+    assert_eq!(changed.chose_label, ADAPTERS);
+    assert_eq!(changed.step, ReceiptStep::Saved);
+    assert_eq!(changed.agent_still_on, None);
+    assert_eq!(world.mobile_lines().len(), 2);
+
+    let before_ack = world.revision(EASY);
+    world.line(
+        &world.later_id(),
+        &format!("s-{}", session(101)),
+        "decision.ack",
+        json!({"node": "n0", "ask": EASY, "answer": changed.answer_id}),
+        json!({"agent": agent(101), "applied_option": "adapters", "restarted": []}),
+    );
+    world.mobile.refresh(2_000).expect("refresh");
+    let card = world.mobile.card(EASY.to_owned()).expect("card");
+    assert_eq!(card.guard, Guard::Confirm);
+    refused(
+        world.mobile.answer_checked(
+            EASY.to_owned(),
+            inbox(),
+            before_ack,
+            Surface::App,
+            INBOX.to_owned(),
+        ),
+        RefusalCode::StaleRevision,
+    );
+    let pivot = world
+        .answer(EASY, inbox(), Surface::App, INBOX)
+        .expect("pivot after the ack");
+    assert_eq!(pivot.chose_label, INBOX);
+    assert_eq!(pivot.agent_still_on.as_deref(), Some(ADAPTERS));
+    let earlier = world.mobile.receipt(changed.answer_id).expect("receipt");
+    assert_eq!(earlier.agent_still_on, None);
+    let fresh = world
+        .mac
+        .refresh(SystemClock.now(), false)
+        .expect("refresh");
+    let decision =
+        &fresh.state.projects[&World::slug()].decisions[&EventId::parse(EASY).expect("ask")];
+    assert_eq!(decision.lifecycle, DecisionLifecycle::Amended);
+    assert!(decision.pending_pivot);
+    assert_eq!(
+        decision.effective_receipt.as_ref().map(EventId::as_str),
+        Some(pivot.answer_id.as_str())
+    );
+    assert_eq!(world.mobile_lines().len(), 3);
 }
 
 #[test]
@@ -828,8 +927,6 @@ fn the_mac_answers_first() {
     let world = World::new();
     let before = world.revision(CONFIRM);
     let mac_answer = world.mac_answers(CONFIRM, "adapters");
-    // The mobile client still shows the open card; its answer is refused, even the
-    // same choice, because the answer in effect is not the mobile client's.
     for choice in [inbox(), adapters()] {
         let label = if choice == inbox() { INBOX } else { ADAPTERS };
         refused(
@@ -840,11 +937,10 @@ fn the_mac_answers_first() {
                 Surface::App,
                 label.to_owned(),
             ),
-            RefusalCode::AlreadyAnswered,
+            RefusalCode::StaleRevision,
         );
     }
     assert!(world.mobile_lines().is_empty());
-    // The Mac's answer has a receipt on the mobile client too.
     let receipt = world.mobile.receipt(mac_answer.clone()).expect("receipt");
     assert_eq!(receipt.answer_id, mac_answer);
     assert_eq!(receipt.ask_id, CONFIRM);
@@ -872,7 +968,6 @@ fn the_receipt_before_and_after_the_agent_has_the_answer() {
     );
     let written = std::fs::read_to_string(world.vault().join(&saved.writer_file)).expect("file");
     assert!(written.contains(&saved.answer_id));
-    // The next thing that needs the owner is another row, not this question.
     let next = saved.next_need_id.clone().expect("more needs");
     assert!(!next.contains(EASY), "{next}");
     assert_eq!(
@@ -880,7 +975,6 @@ fn the_receipt_before_and_after_the_agent_has_the_answer() {
         Ok(saved.clone())
     );
 
-    // The agent acknowledges; the mobile client sees it at its next refresh.
     world.line(
         &world.later_id(),
         &format!("s-{}", session(101)),
@@ -896,7 +990,7 @@ fn the_receipt_before_and_after_the_agent_has_the_answer() {
             .step,
         ReceiptStep::Saved
     );
-    world.mobile.spike_refresh().expect("refresh");
+    world.mobile.refresh(2_000).expect("refresh");
     let acked = world
         .mobile
         .receipt(saved.answer_id.clone())
@@ -931,8 +1025,6 @@ fn a_rescue_is_paused_once_and_a_stale_one_is_refused() {
         )
     };
 
-    // A revision the row does not have, a row that does not exist, a row that
-    // is a question, a project that does not exist.
     refused(
         rescue(&need, &"0".repeat(64), RescueAction::Pause),
         RefusalCode::StaleRevision,
@@ -975,7 +1067,6 @@ fn a_rescue_is_paused_once_and_a_stale_one_is_refused() {
     assert_eq!(lines[0]["refs"]["node"], "n3");
     assert_eq!(lines[0]["refs"]["causes"], json!([CONTESTED_START]));
     assert_eq!(lines[0]["body"]["paused"], true);
-    // The Mac reads the step as paused.
     let fresh = world
         .mac
         .refresh(SystemClock.now(), false)
@@ -1000,7 +1091,6 @@ fn a_handoff_only_settles_a_contested_step() {
             action,
         )
     };
-    // The cycle row is not a question of who continues.
     let (cycle, cycle_revision) = world.rescue_row("rescue:cycle:");
     let detail = core_error(
         rescue(&cycle, &cycle_revision, RescueAction::Handoff),
@@ -1020,11 +1110,7 @@ fn a_handoff_only_settles_a_contested_step() {
     assert_eq!(again, handed);
     assert_eq!(world.mobile_lines().len(), 1);
 
-    // A rescue waits for the project's files like an answer does.
-    world.evict(&format!(
-        "projects/{PROJECT}/{AGENT_HOST}/s-{}.jsonl",
-        session(103)
-    ));
+    world.evict(&format!("projects/{PROJECT}/{AGENT_HOST}/operator.jsonl"));
     refused(
         rescue(&cycle, &cycle_revision, RescueAction::Pause),
         RefusalCode::NotSynced,
@@ -1034,8 +1120,6 @@ fn a_handoff_only_settles_a_contested_step() {
 
 const ASSUMED: &str = "00000000000000000000000043";
 
-/// One more step with an ask in assume mode, on which the agent went ahead
-/// with the recommended `adapters`: the ask stays open with an assumed receipt.
 fn agent_goes_ahead(world: &World) {
     let writer = format!("s-{}", session(106));
     let mut assume = policy("easy");
@@ -1087,7 +1171,6 @@ fn assumed_lifecycle(world: &World) -> (String, String, bool) {
 
 #[test]
 fn an_ask_the_agent_went_ahead_on_is_still_answered() {
-    // Confirming the agent's choice, and overriding it.
     for (choice, label) in [(adapters(), ADAPTERS), (inbox(), INBOX)] {
         let world = World::new();
         agent_goes_ahead(&world);
@@ -1104,11 +1187,69 @@ fn an_ask_the_agent_went_ahead_on_is_still_answered() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["id"], receipt.answer_id.as_str());
         assert_ne!(assumed_lifecycle(&world).0, "open");
-        // The repeat is still the one answer.
         let again = world
             .answer(ASSUMED, choice, Surface::App, label)
             .expect("repeat");
         assert_eq!(again.answer_id, receipt.answer_id);
         assert_eq!(world.mobile_lines().len(), 1);
     }
+}
+
+#[test]
+fn point_discussion_is_nonblocking_and_only_app_can_request_a_fresh_pause() {
+    use agendar_ffi::PointAction;
+    let w = World::new();
+    let id = w.later_id();
+    let owner = session(101);
+    let writer = format!("s-{owner}");
+    let refs = json!({"node":"n0","attempt":session(11)});
+    w.line(&id, &writer, "decision.point", refs.clone(),
+        json!({"agent":agent(101),"update":{"kind":"report","report":{"choice":"Use blue","consequence":"A new color","next":"Test","costly":false,"reason":"Readability","user_visible":true}}}));
+    w.line(&w.later_id(), &writer, "pulse", refs,
+        json!({"agent":agent(101),"message":"Checking","boundary":true,"evidence":[{"kind":"check","label":"Contrast","passed":false,"summary":"Too light"}]}));
+    let page = || {
+        w.mobile.refresh(5000).expect("refresh");
+        w.mobile.project(PROJECT.into()).expect("page")
+    };
+    let p = page();
+    assert_eq!(p.row.live_points, 1);
+    assert!(!p.points[0].held);
+    assert!(p.activity.iter().any(|a| a.point_id.as_ref() == Some(&id)));
+    assert!(
+        p.activity
+            .iter()
+            .any(|a| a.attempt == Some(session(11))
+                && a.proof.iter().any(|c| c.passed == Some(false)))
+    );
+    let send = |surface, action, message: Option<&str>| {
+        w.mobile.request_point(
+            PROJECT.into(),
+            id.clone(),
+            id.clone(),
+            owner.clone(),
+            action,
+            message.map(String::from),
+            surface,
+        )
+    };
+    refused(
+        send(Surface::Watch, PointAction::Pause, None),
+        RefusalCode::SurfaceNotAllowed,
+    );
+    for text in ["Try a darker shade", "Keep the icon"] {
+        send(Surface::App, PointAction::Discuss, Some(text)).expect("thread");
+    }
+    let p = page();
+    assert_eq!(p.points[0].messages.len(), 2);
+    assert!(!p.points[0].held);
+    let next = send(Surface::App, PointAction::Pause, None).expect("pause");
+    let p = page();
+    assert_eq!(p.points[0].revision, next);
+    assert!(p.points[0].held);
+    assert_eq!(p.points[0].pending, Some(PointAction::Pause));
+    assert_eq!(p.points[0].outcome, None);
+    refused(
+        send(Surface::App, PointAction::Abort, None),
+        RefusalCode::StaleRevision,
+    );
 }

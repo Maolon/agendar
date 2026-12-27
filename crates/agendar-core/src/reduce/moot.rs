@@ -1,19 +1,3 @@
-//! Questions on closed steps.
-//!
-//! An open question whose step was dropped, or is done with the owner's
-//! accept, is still answerable, but nobody is expected to answer it any more.
-//! For [`MOOT_FOLD_S`] after the step closed it stays in the active Needs-you
-//! list, labelled, so its asker can withdraw it; after that, still unanswered
-//! and not withdrawn, it folds into "On closed steps": never notified, and it
-//! no longer holds its session's steps (`reduce::claim`). An answer closes it
-//! as usual; a restart of the step reopens the step, which unfolds it.
-//!
-//! Only a drop or the owner's accept closes a step here: a step the agent only
-//! says is done keeps its questions active, since a question often lands on
-//! the current step and outlives it.
-//!
-//! A function of the events and `as_of`; nothing is written.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::event::WorkStatus;
@@ -21,14 +5,16 @@ use crate::model::ids::{EventId, Mode, NodePath, UtcTime};
 use crate::model::state::{ClosedStep, DecisionLifecycle, DecisionState, MOOT_FOLD_S};
 use crate::reduce::plan::FeatureFold;
 
-/// When each closed step closed: its drop, or the accept (and the agent's own
-/// done, when it came later) of a step whose live deliveries are all accepted.
 pub fn closed_steps(
     features: &BTreeMap<NodePath, FeatureFold>,
     event_ts: &BTreeMap<EventId, UtcTime>,
 ) -> BTreeMap<NodePath, UtcTime> {
     let mut closed = BTreeMap::new();
     for (node, feature) in features {
+        if let Some(act) = &feature.owner_ruling {
+            closed.insert(node.clone(), act.ts);
+            continue;
+        }
         let since = match feature.current() {
             None => feature
                 .unstarted_drop
@@ -56,7 +42,6 @@ pub fn closed_steps(
     closed
 }
 
-/// The open question `decision` on a closed step, with whether it folded.
 pub fn closed_step(
     decision: &DecisionState,
     closed: &BTreeMap<NodePath, UtcTime>,
@@ -72,7 +57,6 @@ pub fn closed_step(
     })
 }
 
-/// The open questions that folded: they no longer hold their session.
 pub fn folded(
     decisions: &BTreeMap<EventId, DecisionState>,
     closed: &BTreeMap<NodePath, UtcTime>,

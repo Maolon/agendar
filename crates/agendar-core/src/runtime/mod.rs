@@ -1,16 +1,18 @@
-//! Local runtime state: data-root paths, host identity, config, session
-//! registrations, operation journals, invalidation watching and the steward.
-
 pub mod checks;
 pub mod identity;
 pub mod install;
 pub mod local_state;
+pub mod osc7501;
 pub mod paths;
 pub mod presence;
+pub(crate) mod runtime_store;
 pub mod sessions;
 pub mod shown;
+pub mod skill;
 pub mod steward;
 pub mod usage;
+pub mod wake;
+pub mod wake_log;
 pub mod watch;
 
 pub use checks::{
@@ -35,5 +37,9 @@ pub use sessions::{
 pub use steward::{
     CLAUDE_RESUME_GRACE_S, SessionRegistration, StewardReport, register_session, steward_tick,
     steward_tick_at,
+};
+pub use wake::{
+    ProcessWakeLauncher, WakeConfig, WakeLauncher, WakeTickReport, wake_due, wake_enabled,
+    wake_tick, wake_tick_now,
 };
 pub use watch::{Changes, RECONCILE_INTERVAL, VaultWatch, WaitOutcome};

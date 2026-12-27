@@ -1,11 +1,8 @@
-//! Stable JSON envelopes and exit codes.
-
 use serde_json::{Value, json};
 
 use agendar_core::error::{AgendarError, ErrorCode};
 use agendar_core::service::Freshness;
 
-/// Print one success envelope on stdout.
 pub fn success(command: &str, data: Value, freshness: Option<Freshness>) -> i32 {
     let envelope = json!({
         "v": 1,
@@ -39,27 +36,11 @@ pub fn success(command: &str, data: Value, freshness: Option<Freshness>) -> i32 
     }
 }
 
-/// Print raw JSON on stdout without the CLI envelope (`state export`).
-pub fn raw_json<T: serde::Serialize>(value: &T) -> i32 {
-    match serde_json::to_string(value) {
-        Ok(line) => {
-            println!("{line}");
-            0
-        }
-        Err(serialize_error) => error(&AgendarError::new(
-            ErrorCode::Io,
-            format!("Cannot serialize the output: {serialize_error}."),
-        )),
-    }
-}
-
-/// Print canonical JSON (recursively sorted keys, no insignificant whitespace).
 pub fn raw_canonical(value: &Value) -> i32 {
     println!("{}", agendar_core::model::canonical_json(value));
     0
 }
 
-/// Print one error envelope on stderr and return its exit code.
 pub fn error(error: &AgendarError) -> i32 {
     let mut body = json!({
         "code": error.code().as_str(),
@@ -85,14 +66,36 @@ pub fn error(error: &AgendarError) -> i32 {
     exit_code(error.code())
 }
 
-/// Stable exit-code mapping
+pub const RATE_LIMITED_HINT: &str = "Fold into the next pulse or pass --boundary.";
+
+pub fn rate_limited(retry_after_s: u64) -> i32 {
+    let envelope = json!({
+        "v": 1,
+        "ok": false,
+        "error": {
+            "code": "E_RATE_LIMITED",
+            "message": format!(
+                "Pulse not recorded: a non-boundary pulse is allowed once per 10 minutes; retry after {retry_after_s}s."
+            ),
+            "hint": RATE_LIMITED_HINT,
+            "retryable": true,
+            "retry_after_s": retry_after_s,
+        },
+    });
+    eprintln!("{envelope}");
+    6
+}
+
 pub const fn exit_code(code: ErrorCode) -> i32 {
     match code {
         ErrorCode::Usage | ErrorCode::Validation => 2,
         ErrorCode::NotFound | ErrorCode::Context => 3,
         ErrorCode::Policy | ErrorCode::Budget => 4,
         ErrorCode::Io | ErrorCode::Index | ErrorCode::BlobCorrupt => 5,
-        ErrorCode::Busy | ErrorCode::WriterFork | ErrorCode::RequestConflict => 6,
+        ErrorCode::Busy
+        | ErrorCode::WriterFork
+        | ErrorCode::RequestConflict
+        | ErrorCode::Conflict => 6,
         ErrorCode::Timeout => 7,
         ErrorCode::StaleAnswer | ErrorCode::Withdrawn => 8,
         ErrorCode::Unsupported | ErrorCode::NotImplemented | ErrorCode::Consent => 9,

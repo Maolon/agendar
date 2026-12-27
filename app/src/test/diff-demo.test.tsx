@@ -110,7 +110,6 @@ describe("diff demo", () => {
       screen.getByText("@@ -1265,4 +1266,5 @@ fn validate_decision_ack(body: &DecisionAck) -> Result<()> {"),
     ).toBeInTheDocument();
 
-    // 50 lines: 20 + 12 visible, 18 behind the button.
     expect(screen.getByText("+added line 20")).toBeInTheDocument();
     expect(screen.queryByText("+added line 21")).not.toBeInTheDocument();
     expect(screen.getByText("+added line 39")).toBeInTheDocument();

@@ -1,5 +1,3 @@
-//! Real-binary CLI envelopes, validation and the ask/inbox/ack loop.
-
 mod support;
 
 use std::fs;
@@ -81,7 +79,6 @@ fn remove_selected_project(env: &CliEnv) {
     .expect("rewrite config");
 }
 
-/// Every directory entry below `root` with its bytes, for no-write assertions.
 fn tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     fn walk(root: &std::path::Path, current: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
         let mut entries: Vec<_> = fs::read_dir(current)
@@ -109,7 +106,6 @@ fn tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Run `project link` for a chosen data root, Vault flag and Vault environment.
 fn link_output(
     env: &CliEnv,
     data_dir: &std::path::Path,
@@ -195,7 +191,6 @@ fn progress_commands_and_pulse_cover_every_status() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
 
-    // A second feature for done, a third for dropped and a fourth for verified.
     for (node, title) in [
         ("core/done", "Done feature"),
         ("core/dropped", "Dropped feature"),
@@ -243,7 +238,8 @@ fn progress_commands_and_pulse_cover_every_status() {
     assert_eq!(first_pulse["data"]["rate_limited"], false);
     assert!(first_pulse["data"]["event_id"].is_string());
 
-    let rate_limited = expect_success(
+    let pulses = env.count_kind("pulse");
+    let rate_limited = expect_error(
         &env.run(&[
             "pulse",
             "--node",
@@ -253,11 +249,16 @@ fn progress_commands_and_pulse_cover_every_status() {
             "--message",
             "a second non-boundary pulse",
         ]),
-        "pulse",
+        "E_RATE_LIMITED",
+        6,
     );
-    assert_eq!(rate_limited["data"]["rate_limited"], true);
-    assert!(rate_limited["data"]["event_id"].is_null());
-    assert!(rate_limited["data"]["retry_after_s"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(rate_limited["error"]["retryable"], true);
+    assert_eq!(
+        rate_limited["error"]["hint"],
+        "Fold into the next pulse or pass --boundary."
+    );
+    assert!(rate_limited["error"]["retry_after_s"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(env.count_kind("pulse"), pulses, "nothing was recorded");
 
     let pulse = expect_success(
         &env.run(&[
@@ -523,8 +524,6 @@ fn irreversible_cards_require_hold_and_never_auto_resolve() {
     assert_eq!(error["error"]["field"], "/on_timeout");
     assert_eq!(env.count_kind("decision.ask"), before);
 
-    // The hard floor escalates an automatic request to ask; it never writes an
-    // auto/assumed choice yet.
     card["on_timeout"] = json!({"kind": "hold"});
     let path = write_json(&env, "irreversible.json", &card);
     let value = expect_success(
@@ -587,7 +586,6 @@ fn inbox_never_acks_and_ack_commits_the_current_answer() {
     assert_eq!(packets[0]["receipt"]["chose"]["id"], "adapters");
     assert_eq!(env.count_kind("decision.ack"), 0);
 
-    // A repeated inbox still delivers the packet; it never acks.
     let repeated = expect_success(&env.run(&["inbox"]), "inbox");
     assert_eq!(repeated["data"]["packets"].as_array().unwrap().len(), 1);
     assert_eq!(env.count_kind("decision.ack"), 0);
@@ -639,7 +637,6 @@ fn ack_rejects_a_stale_or_foreign_answer() {
     let first = human_answer(&env, &ask_id, "inbox");
     let second = human_answer(&env, &ask_id, "adapters");
 
-    // The later answer is the current one before any ack.
     let error = expect_error(&env.run(&["ack", &first]), "E_STALE_ANSWER", 8);
     assert!(error["error"]["hint"].is_string());
     let acked = expect_success(&env.run(&["ack", &second]), "ack");
@@ -651,9 +648,6 @@ fn error_cases_use_the_stable_envelope_and_exit_codes() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
 
-    // Missing project context: the selected project is cleared and the command
-    // runs outside every linked repository, so only the repo link could supply
-    // one.
     remove_selected_project(&env);
     let outside = env.root.path().join("outside");
     fs::create_dir_all(&outside).expect("outside directory");
@@ -673,7 +667,6 @@ fn error_cases_use_the_stable_envelope_and_exit_codes() {
         "the missing-project error names --project and the link command: {missing}"
     );
 
-    // Unknown feature.
     let output = env.run(&[
         "progress",
         "started",
@@ -684,7 +677,6 @@ fn error_cases_use_the_stable_envelope_and_exit_codes() {
     ]);
     expect_error(&output, "E_NOT_FOUND", 3);
 
-    // Malformed JSON input.
     let path = env.root.path().join("broken.json");
     fs::write(&path, b"{not json").expect("write broken json");
     let output = env.run(&[
@@ -698,10 +690,6 @@ fn error_cases_use_the_stable_envelope_and_exit_codes() {
     ]);
     expect_error(&output, "E_VALIDATION", 2);
 
-    // The long-running steward is implemented: it emits one startup line and
-    // then runs until a signal, so this error case no longer applies.
-
-    // Wrong attempt.
     let started = expect_success(
         &env.run(&[
             "progress",
@@ -738,6 +726,17 @@ fn clap_parse_errors_use_the_usage_envelope() {
         .expect("run bad command");
     let error = expect_error(&output, "E_USAGE", 2);
     assert_eq!(error["error"]["field"], "/args");
+}
+
+#[test]
+fn bare_invocation_prints_help_text() {
+    let env = CliEnv::new("demo");
+    let output = env.command().output().expect("run bare agendar");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("Project radar"), "{stderr}");
+    assert!(stderr.contains("Usage: agendar"), "{stderr}");
+    assert!(!stderr.contains("E_USAGE"), "{stderr}");
 }
 
 #[test]
@@ -779,7 +778,6 @@ fn request_id_retries_are_idempotent_and_conflicts_are_rejected() {
     assert_eq!(first["data"]["ask_id"], retry["data"]["ask_id"]);
     assert_eq!(env.count_kind("decision.ask"), before + 1);
 
-    // Same request id with different input is a conflict, not a second event.
     let mut changed = card.clone();
     changed["why_now"] = json!("A different input for the same request id.");
     let changed_path = write_json(&env, "changed.json", &changed);
@@ -802,8 +800,6 @@ fn request_id_retries_are_idempotent_and_conflicts_are_rejected() {
 fn project_link_resolves_the_project_from_the_session_directory() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
-    // The selected config project is not what resolves commands anymore; the
-    // durable repo link is.
     remove_selected_project(&env);
 
     let nested = env.repo.join("crates").join("app");
@@ -819,8 +815,6 @@ fn project_link_resolves_the_project_from_the_session_directory() {
     let output = command.output().expect("run from the linked repo");
     expect_success(&output, "rules");
 
-    // A directory outside every link is a clear context error that names the
-    // link command.
     let outside = env.root.path().join("outside");
     fs::create_dir_all(&outside).expect("outside directory");
     let mut command = env.command();
@@ -838,8 +832,6 @@ fn project_link_resolves_the_project_from_the_session_directory() {
         "the error names the link command"
     );
 
-    // The explicit link command records another repository in local config and
-    // does not need an initialized Vault.
     let other = env.root.path().join("other-repo");
     fs::create_dir_all(&other).expect("other repo");
     let mut command = env.command();
@@ -869,8 +861,6 @@ fn project_link_resolves_the_project_from_the_session_directory() {
         "rules",
     );
 
-    // A nested link wins over the parent link: the CLI resolves `nested`, which
-    // does not exist in the board yet, instead of quietly using `demo`.
     let nested = other.join("nested");
     fs::create_dir_all(&nested).expect("nested repo");
     let mut command = env.command();
@@ -905,7 +895,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
     env.init();
     let vault_before = tree_snapshot(&env.vault);
 
-    // Equality: the data root is the selected Vault itself (the reviewed bug).
     let value = expect_error(
         &link_output(&env, &env.vault, Some(&env.vault), None),
         "E_VALIDATION",
@@ -921,7 +910,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
         "an equal link leaves every Vault byte unchanged"
     );
 
-    // The data root inside the Vault.
     let inside = env.vault.join("link-data");
     let value = expect_error(
         &link_output(&env, &inside, Some(&env.vault), None),
@@ -942,7 +930,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
         "a nested data root leaves every Vault byte unchanged"
     );
 
-    // The same nesting selected through AGENDAR_VAULT instead of --vault.
     let value = expect_error(
         &link_output(&env, &inside, None, Some(&env.vault)),
         "E_VALIDATION",
@@ -952,7 +939,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
     assert!(!inside.exists());
     assert_eq!(tree_snapshot(&env.vault), vault_before);
 
-    // The Vault inside the data root (the flag wins over the config Vault).
     let selected = env.data.join("selected-vault");
     let data_before = tree_snapshot(&env.data);
     let value = expect_error(
@@ -974,7 +960,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
         "a rejected link does not rewrite the local config"
     );
 
-    // The Vault selected only by the local configuration.
     let configured = env.root.path().join("configured-data");
     fs::create_dir_all(&configured).expect("configured data root");
     let selected_by_config = configured.join("vault-inside");
@@ -1002,7 +987,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
         "a rejected link leaves the selecting config untouched"
     );
 
-    // A data root that is itself an existing Vault, with no Vault selected.
     let value = expect_error(
         &link_output(&env, &env.vault, None, None),
         "E_VALIDATION",
@@ -1023,7 +1007,6 @@ fn project_link_rejects_vault_overlap_before_writing_local_state() {
 
 #[test]
 fn skill_print_and_info_work_before_any_vault_exists() {
-    // A fresh machine: temporary HOME, no Vault, no local config.
     let env = CliEnv::new("demo");
     let home_before = tree(&env.home);
     let print = env
@@ -1049,7 +1032,6 @@ fn skill_print_and_info_work_before_any_vault_exists() {
     );
 }
 
-/// Every path under `root`, relative and sorted.
 fn tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in fs::read_dir(dir).expect("read dir").flatten() {
@@ -1072,7 +1054,6 @@ fn project_link_accepts_disjoint_paths_and_no_vault() {
     env.init();
     let vault_before = tree_snapshot(&env.vault);
 
-    // A disjoint data root with the Vault selected explicitly.
     let disjoint = env.root.path().join("disjoint-data");
     let value = expect_success(
         &link_output(&env, &disjoint, Some(&env.vault), None),
@@ -1086,7 +1067,6 @@ fn project_link_accepts_disjoint_paths_and_no_vault() {
         "linking writes no local state in the Vault"
     );
 
-    // No Vault selected at all: linking stays valid before `init`.
     let fresh = env.root.path().join("fresh-data");
     let value = expect_success(&link_output(&env, &fresh, None, None), "project link");
     assert_eq!(value["data"]["project"], "demo");
@@ -1096,7 +1076,6 @@ fn project_link_accepts_disjoint_paths_and_no_vault() {
         "linking does not create a Vault"
     );
 
-    // A selected Vault that does not exist yet: setup runs before `init`.
     let pre_init_data = env.root.path().join("pre-init-data");
     let pre_init_vault = env.root.path().join("pre-init-vault");
     let value = expect_success(
@@ -1117,8 +1096,6 @@ fn init_uses_the_codex_thread_id_from_the_environment() {
     let repo = env.repo.to_string_lossy().into_owned();
     let register = ["init", "--harness", "codex", "--pid", &pid, "--repo", &repo];
 
-    // Without --harness-session and without CODEX_THREAD_ID the registration is
-    // refused with a hint that names the variable.
     let missing = env.run(&register);
     let value = expect_error(&missing, "E_USAGE", 2);
     assert!(
@@ -1129,8 +1106,6 @@ fn init_uses_the_codex_thread_id_from_the_environment() {
         "the hint names CODEX_THREAD_ID: {value}"
     );
 
-    // Codex sets CODEX_THREAD_ID inside every session; `init --harness codex`
-    // uses it as the durable thread id.
     let output = env.run_with_env(&register, &[("CODEX_THREAD_ID", "thread-from-env")]);
     let value = expect_success(&output, "init");
     let session = value["data"]["session"]
@@ -1144,7 +1119,6 @@ fn init_uses_the_codex_thread_id_from_the_environment() {
     assert_eq!(record.harness, Harness::Codex);
     assert_eq!(record.harness_session_id, "thread-from-env");
 
-    // An explicit --harness-session always wins over the environment.
     let explicit = env.run_with_env(
         &[
             "init",
@@ -1179,7 +1153,6 @@ fn init_uses_the_codex_thread_id_from_the_environment() {
         "thread-from-flag"
     );
 
-    // A generic registration still requires an explicit harness session.
     let generic = env.run(&[
         "init",
         "--harness",
@@ -1245,7 +1218,6 @@ fn skill_only_claude_init_returns_a_reusable_context_prefix() {
     let repeated = expect_success(&repeated, "init");
     assert_eq!(repeated["data"]["session"].as_str(), Some(session));
 
-    // Without --pid, Skill-only Claude discovers the real harness ancestry.
     let harness_name = std::env::current_exe()
         .expect("test executable")
         .file_name()
@@ -1391,7 +1363,6 @@ fn board_lists_steps_to_reconcile_and_a_never_started_step_drops_without_an_atte
     assert_eq!(first["node"], "core/wake", "running steps come first");
     assert_eq!(first["owner"], "you");
 
-    // A started step needs its attempt to be dropped.
     let refused = env.run(&["progress", "dropped", "--node", "core/wake"]);
     let refused = expect_error(&refused, "E_VALIDATION", 2);
     assert_eq!(refused["error"]["field"], "/attempt");
@@ -1401,7 +1372,6 @@ fn board_lists_steps_to_reconcile_and_a_never_started_step_drops_without_an_atte
             .is_some_and(|hint| hint.contains(&attempt))
     );
 
-    // A planned step nobody started leaves the plan with no attempt.
     let spare = &board["data"]["reconcile"][1];
     assert_eq!(spare["node"], "core/spare");
     assert_eq!(spare["owner"], "nobody");
@@ -1427,8 +1397,6 @@ fn board_lists_steps_to_reconcile_and_a_never_started_step_drops_without_an_atte
     assert_eq!(open, ["core/wake"], "a dropped step is settled");
 }
 
-/// core/wake (open, no milestone), misc/e (done, no milestone), MVP: a, b
-/// done, c dropped; "Next batch 1": d open (depends on mvp/a).
 fn paged_project(env: &mut CliEnv) {
     prepare(env);
     let declare = |env: &CliEnv, node: &str, milestone: Option<&str>, depends_on: &[&str]| {
@@ -1700,7 +1668,6 @@ fn an_overdue_eta_shows_as_a_nudge_in_inbox_and_board_until_re_estimated() {
     assert_eq!(nudges[0]["attempt"], attempt.as_str());
     assert!(nudges[0]["late_by_s"].as_u64().expect("late") >= 1);
     let board = expect_success(&env.run(&["board"]), "board");
-    // Same nudge; its age may have ticked a second between the two reads.
     for field in ["kind", "node", "attempt", "due_at"] {
         assert_eq!(
             board["data"]["nudges"][0][field], nudges[0][field],
@@ -1747,7 +1714,6 @@ fn schema_prints_the_exact_input_shapes_without_a_vault() {
         .as_array()
         .expect("icons");
     assert!(icons.iter().any(|icon| icon == "radio"));
-    // The example is a card the CLI accepts as is.
     assert!(
         card["data"]["example"]["options"]
             .as_array()
@@ -1787,12 +1753,12 @@ fn a_readable_request_id_replays_on_retry_and_is_scoped_to_its_session() {
     let first = expect_success(&declare(&env, &first_session, "core/a"), "feature declare");
     let retry = expect_success(&declare(&env, &first_session, "core/a"), "feature declare");
     assert_eq!(
-        first["data"], retry["data"],
+        first["data"],
+        unreplayed(retry["data"].clone()),
         "the retry replays the committed result"
     );
     assert_eq!(env.count_kind("plan.feature"), before + 1);
 
-    // Another agent picking the same key is a different request.
     env.init();
     let second_session = env.session.clone();
     assert_ne!(first_session, second_session);
@@ -1814,7 +1780,6 @@ fn an_answered_step_starts_with_applies_before_its_ack() {
     let ask_id = asked["data"]["ask_id"].as_str().expect("ask").to_owned();
     let answer = human_answer(&env, &ask_id, "adapters");
 
-    // Without citing the answer the start is refused, and the hint says how.
     let refused = expect_error(
         &env.run(&[
             "progress",
@@ -1838,7 +1803,6 @@ fn an_answered_step_starts_with_applies_before_its_ack() {
         "{refused}"
     );
 
-    // Citing it starts the work that applies it; the ack follows.
     let started = expect_success(
         &env.run(&[
             "progress",
@@ -1855,7 +1819,6 @@ fn an_answered_step_starts_with_applies_before_its_ack() {
     assert_eq!(started["data"]["progress"], "doing");
     expect_success(&env.run(&["ack", &answer]), "ack");
 
-    // Only a current answer can be cited.
     let bogus = env.run(&[
         "progress",
         "started",
@@ -1937,7 +1900,6 @@ fn a_human_plan_edit_reaches_each_agent_once_through_inbox() {
 fn an_agent_sets_the_project_icon_from_a_png_file() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
-    // A 1x1 PNG.
     let png: [u8; 67] = [
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -1993,6 +1955,8 @@ fn a_report_publishes_its_document_and_a_summary() {
     let published = expect_success(
         &env.run(&[
             "report",
+            "--kind",
+            "finding",
             "--title",
             "Wake options compared",
             "--summary",
@@ -2042,6 +2006,8 @@ fn a_request_record_from_a_newer_agendar_never_blocks_other_commands() {
             "--request-id",
             id,
             "report",
+            "--kind",
+            "finding",
             "--title",
             title,
             "--summary",
@@ -2052,23 +2018,20 @@ fn a_request_record_from_a_newer_agendar_never_blocks_other_commands() {
     };
     expect_success(&report("first", "First"), "report");
 
-    // A newer Agendar on this computer journals a record with a field this
-    // version does not know.
-    let runtime_path = fs::read_dir(env.data.join("vaults"))
-        .expect("vaults")
-        .flatten()
-        .next()
-        .expect("one vault")
-        .path()
-        .join("runtime.json");
-    let mut runtime: serde_json::Value =
-        serde_json::from_slice(&fs::read(&runtime_path).expect("runtime")).expect("json");
+    use agendar_core::runtime::{sessions::OperationEntry, update_runtime};
+    let service = env.service();
     let key = format!("{}/first", env.session);
-    let mut foreign = runtime["operations"][&key].clone();
+    let mut foreign = serde_json::to_value(&service.runtime().unwrap().operations[&key]).unwrap();
     foreign["draft"]["payload"]["body"]["from_the_future"] = json!(true);
     let foreign_key = format!("{}/newer", env.session);
-    runtime["operations"][&foreign_key] = foreign.clone();
-    fs::write(&runtime_path, serde_json::to_vec(&runtime).expect("json")).expect("write");
+    update_runtime(service.local(), service.vault(), |runtime| {
+        runtime.operations.insert(
+            foreign_key.clone(),
+            OperationEntry::Foreign(foreign.clone()),
+        );
+        Ok(())
+    })
+    .unwrap();
 
     expect_success(&report("second", "Second"), "report");
     let refused = report("newer", "Retry of the newer one");
@@ -2076,10 +2039,10 @@ fn a_request_record_from_a_newer_agendar_never_blocks_other_commands() {
     let refusal = String::from_utf8_lossy(&refused.stderr);
     assert!(refusal.contains("newer Agendar"), "{refusal}");
 
-    let after: serde_json::Value =
-        serde_json::from_slice(&fs::read(&runtime_path).expect("runtime")).expect("json");
+    let after = service.runtime().expect("runtime");
     assert_eq!(
-        after["operations"][&foreign_key], foreign,
+        serde_json::to_value(&after.operations[&foreign_key]).unwrap(),
+        foreign,
         "the newer record stays exactly as it was written"
     );
 }
@@ -2091,7 +2054,7 @@ fn a_report_carries_its_kind_and_domain_and_older_reports_have_none() {
     let doc = env.root.path().join("audit.md");
     fs::write(&doc, "# Retry audit\n\nNo path exceeds the limit.\n").expect("md");
     let doc = doc.to_string_lossy().into_owned();
-    expect_success(
+    expect_error(
         &env.run(&[
             "report",
             "--title",
@@ -2101,7 +2064,8 @@ fn a_report_carries_its_kind_and_domain_and_older_reports_have_none() {
             "--file",
             &doc,
         ]),
-        "report",
+        "E_USAGE",
+        2,
     );
     expect_success(
         &env.run(&[
@@ -2138,6 +2102,26 @@ fn a_report_carries_its_kind_and_domain_and_older_reports_have_none() {
 
     let service = env.service();
     let now = agendar_core::model::UtcTime::parse("2099-01-01T00:00:00.000Z").expect("time");
+    let slug = ProjectSlug::parse("demo").expect("slug");
+    let document = service.export_state(now).expect("state").projects[&slug].reports[0]
+        .report
+        .clone();
+    service
+        .publish_report(
+            &slug,
+            &agendar_core::model::SessionId::parse(&env.session).expect("session"),
+            None,
+            agendar_core::service::ReportDraft {
+                title: "Plain note".to_owned(),
+                summary: "No kind given.".to_owned(),
+                report: document,
+                kind: None,
+                domain: None,
+                assets: Vec::new(),
+            },
+            None,
+        )
+        .expect("an older report without a kind");
     let state = service.export_state(now).expect("state");
     let project = &state.projects[&ProjectSlug::parse("demo").expect("slug")];
     let by_title = |title: &str| {
@@ -2153,7 +2137,6 @@ fn a_report_carries_its_kind_and_domain_and_older_reports_have_none() {
     let plain = by_title("Plain note");
     assert_eq!(plain.kind, None);
     assert_eq!(plain.domain, None);
-    // The projection leaves absent fields out, so older readers see the same shape.
     let json = serde_json::to_value(plain).expect("json");
     assert!(json.get("kind").is_none() && json.get("domain").is_none());
 }
@@ -2181,7 +2164,6 @@ fn wait_rides_out_a_briefly_held_lock_instead_of_failing_busy() {
         .open(vault_dir.join("locks").join("runtime.lock"))
         .expect("runtime lock file");
     lock.lock_exclusive().expect("hold runtime lock");
-    // Held past the 5 s lock wait, then released.
     let holder = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(6500));
         fs2::FileExt::unlock(&lock).expect("unlock");
@@ -2191,8 +2173,6 @@ fn wait_rides_out_a_briefly_held_lock_instead_of_failing_busy() {
     assert_eq!(waited["data"]["packet"]["answer"], answer.as_str());
 }
 
-/// Hold the named lock files (a `writer-` prefix holds every writer lock) from
-/// this test process for `held`, as another Agendar process would.
 fn hold_locks(
     env: &CliEnv,
     names: &[&str],
@@ -2239,9 +2219,6 @@ fn agent_commands_wait_out_locks_held_past_five_seconds() {
     let ask_id = asked["data"]["ask_id"].as_str().expect("ask").to_owned();
     let answer = human_answer(&env, &ask_id, "adapters");
 
-    // The app gives up after five seconds; a queue of refreshing processes on a
-    // loaded machine can last longer. An ack (a write) and an inbox read both
-    // wait instead of failing E_BUSY.
     let held = std::time::Duration::from_millis(7_000);
     let holder = hold_locks(&env, &["ingest.lock", "writer-"], held);
     let started = std::time::Instant::now();
@@ -2268,9 +2245,6 @@ fn a_wait_whose_timeout_passes_on_a_held_lock_times_out_instead_of_failing_busy(
     let asked = expect_success(&ask(&env, "core/wake", &ask_card(), &[]), "ask");
     let ask_id = asked["data"]["ask_id"].as_str().expect("ask").to_owned();
 
-    // The index lock: every look at the answer is refused until the timeout.
-    // The runtime lock: the wait cannot even take its lease. Either way the
-    // agent hears "no answer yet, call wait again", on time.
     for lock in ["ingest.lock", "runtime.lock"] {
         let holder = hold_locks(&env, &[lock], std::time::Duration::from_millis(4_000));
         let started = std::time::Instant::now();
@@ -2321,7 +2295,7 @@ fn an_svg_is_accepted_as_a_project_icon_and_nowhere_else() {
 }
 
 #[test]
-fn an_answer_applied_elsewhere_leaves_unrelated_inboxes() {
+fn an_answer_reaches_the_asker_and_no_other_inbox() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
     let pid = std::process::id().to_string();
@@ -2351,7 +2325,8 @@ fn an_answer_applied_elsewhere_leaves_unrelated_inboxes() {
         let value = expect_success(&env.run_as(session, &["inbox"]), "inbox");
         value["data"]["packets"].as_array().map_or(0, Vec::len)
     };
-    assert_eq!(packets(&other), 1, "unapplied, any session may pick it up");
+    assert_eq!(packets(&env.session), 1, "the asker applies it");
+    assert_eq!(packets(&other), 0, "the asker is on it");
     expect_success(&env.run(&["ack", &answer]), "ack");
     assert_eq!(packets(&env.session), 0, "applied by the asker");
     assert_eq!(
@@ -2391,7 +2366,6 @@ fn the_mcp_server_speaks_mcp_and_runs_tools_as_its_own_session() {
         let mut stdin = child.stdin.take().expect("stdin");
         for message in &messages {
             writeln!(stdin, "{message}").expect("write");
-            // Let the start call finish before the next one reads the board.
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
@@ -2471,7 +2445,6 @@ fn the_mcp_server_speaks_mcp_and_runs_tools_as_its_own_session() {
 fn a_quick_ask_reaches_the_human_from_one_line() {
     let mut env = CliEnv::new("demo");
     prepare(&mut env);
-    // No step in progress and no --node: a clear usage error.
     let orphan = env.run(&[
         "ask",
         "--question",
@@ -2528,4 +2501,577 @@ fn a_quick_ask_reaches_the_human_from_one_line() {
         "readable and diffable"
     );
     assert_eq!(decision.card.recommended.option.as_str(), "b");
+}
+
+#[test]
+fn a_pulse_carries_quick_evidence_and_an_image_file() {
+    let mut env = CliEnv::new("demo");
+    prepare(&mut env);
+    let started = expect_success(
+        &env.run(&[
+            "progress",
+            "started",
+            "--node",
+            "core/wake",
+            "--eta",
+            "10m..20m",
+        ]),
+        "progress",
+    );
+    let attempt = started["data"]["attempt"]
+        .as_str()
+        .expect("attempt")
+        .to_owned();
+    let png: [u8; 67] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let image = env.root.path().join("page.png");
+    fs::write(&image, png).expect("png");
+    let image = image.to_string_lossy().into_owned();
+    let pulse = expect_success(
+        &env.run(&[
+            "pulse",
+            "--node",
+            "core/wake",
+            "--attempt",
+            &attempt,
+            "--message",
+            "Tests pass",
+            "--boundary",
+            "--evidence-check",
+            "cargo test:pass:all green",
+            "--evidence-ref",
+            "commit:2d71f756f",
+            "--evidence-image",
+            &image,
+        ]),
+        "pulse",
+    );
+    let id = pulse["data"]["event_id"].as_str().expect("event id");
+    let service = env.service();
+    let events = service
+        .refresh(
+            agendar_core::vault::Clock::now(&agendar_core::vault::SystemClock),
+            false,
+        )
+        .expect("refresh")
+        .events;
+    let event = events
+        .iter()
+        .find(|event| event.id.as_str() == id)
+        .expect("written");
+    let body = serde_json::to_value(event).expect("event")["body"].clone();
+    assert_eq!(
+        body["evidence"][0],
+        json!({"kind": "check", "label": "cargo test", "passed": true, "summary": "all green"})
+    );
+    assert_eq!(
+        body["evidence"][1],
+        json!({"kind": "ref", "ref_kind": "commit", "value": "2d71f756f"})
+    );
+    assert_eq!(body["evidence"][2]["kind"], "image");
+    assert_eq!(body["evidence"][2]["alt"], "page.png");
+    assert_eq!(body["evidence"][2]["blob"]["ext"], "png");
+
+    let snippets = write_json(
+        &env,
+        "evidence.json",
+        &json!([{"kind": "snippet", "text": "one"}, {"kind": "snippet", "text": "two"}]),
+    );
+    let too_many = env.run(&[
+        "pulse",
+        "--node",
+        "core/wake",
+        "--attempt",
+        &attempt,
+        "--message",
+        "More",
+        "--boundary",
+        "--evidence-json",
+        &snippets,
+        "--evidence-check",
+        "a:pass",
+        "--evidence-check",
+        "b:fail",
+    ]);
+    assert_ne!(too_many.status.code(), Some(0));
+    let bad = env.run(&[
+        "pulse",
+        "--node",
+        "core/wake",
+        "--attempt",
+        &attempt,
+        "--message",
+        "More",
+        "--boundary",
+        "--evidence-check",
+        "no verdict",
+    ]);
+    assert_ne!(bad.status.code(), Some(0));
+}
+
+const TINY_PNG: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+const TINY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#f80"/></svg>"##;
+
+fn demo_summary(env: &CliEnv) -> agendar_core::model::state::ProjectSummary {
+    let now = agendar_core::model::UtcTime::parse("2099-01-01T00:00:00.000Z").expect("time");
+    let state = env.service().export_state(now).expect("state");
+    state.projects[&ProjectSlug::parse("demo").expect("slug")]
+        .summary
+        .clone()
+}
+
+#[test]
+fn the_board_says_whether_the_project_has_an_icon() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let board = expect_success(&env.run(&["board"]), "board");
+    assert_eq!(board["data"]["project"]["declared"], false);
+    assert_eq!(board["data"]["project"]["has_icon"], false);
+
+    prepare_declared(&mut env);
+    let board = expect_success(&env.run(&["board"]), "board");
+    assert_eq!(board["data"]["project"]["declared"], true);
+    assert_eq!(board["data"]["project"]["has_icon"], false);
+    assert_eq!(board["data"]["project"]["glyph"], "radar");
+
+    let svg = env.root.path().join("Logo.SVG");
+    fs::write(&svg, TINY_SVG).expect("svg");
+    expect_success(
+        &env.run(&[
+            "project",
+            "declare",
+            "--icon",
+            &svg.to_string_lossy(),
+            "--glyph",
+            "server",
+        ]),
+        "project declare",
+    );
+    let board = expect_success(&env.run(&["board"]), "board");
+    assert_eq!(board["data"]["project"]["has_icon"], true);
+    assert_eq!(board["data"]["project"]["glyph"], "server");
+    let summary = demo_summary(&env);
+    assert_eq!(summary.icon.as_ref().expect("icon").ext.as_str(), "svg");
+    assert_eq!(summary.title, "Scratch project", "the title is untouched");
+}
+
+fn prepare_declared(env: &mut CliEnv) {
+    let project = write_json(env, "project.json", &project_patch());
+    expect_success(
+        &env.run(&["project", "declare", "--json", &project]),
+        "project declare",
+    );
+}
+
+#[test]
+fn project_declare_takes_direct_flags() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let png = env.root.path().join("icon.png");
+    fs::write(&png, TINY_PNG).expect("png");
+    expect_success(
+        &env.run(&[
+            "project",
+            "declare",
+            "--title",
+            "Flags",
+            "--brief",
+            "Declared with flags.",
+            "--goal",
+            "No JSON file needed.",
+            "--glyph",
+            "server",
+            "--icon",
+            &png.to_string_lossy(),
+        ]),
+        "project declare",
+    );
+    let summary = demo_summary(&env);
+    assert_eq!(summary.title, "Flags");
+    assert_eq!(summary.brief, "Declared with flags.");
+    assert_eq!(summary.goal, "No JSON file needed.");
+    assert_eq!(summary.glyph, "server");
+    assert_eq!(summary.icon.as_ref().expect("png icon").ext.as_str(), "png");
+
+    expect_success(
+        &env.run(&["project", "declare", "--glyph", "cloud"]),
+        "project declare",
+    );
+    let summary = demo_summary(&env);
+    assert_eq!(summary.glyph, "cloud");
+    assert_eq!(summary.title, "Flags", "a glyph patch keeps the rest");
+    assert!(summary.icon.is_some(), "and the icon");
+
+    expect_success(
+        &env.run(&["project", "declare", "--archived", "true"]),
+        "project declare",
+    );
+    assert!(demo_summary(&env).archived);
+    expect_success(
+        &env.run(&["project", "declare", "--archived", "false"]),
+        "project declare",
+    );
+    assert!(!demo_summary(&env).archived);
+}
+
+#[test]
+fn project_declare_json_takes_a_path_string_icon_and_flags_override_it() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let svg = env.root.path().join("logo.svg");
+    fs::write(&svg, TINY_SVG).expect("svg");
+    let png = env.root.path().join("logo.jpeg.png");
+    fs::write(&png, TINY_PNG).expect("png");
+
+    let mut patch = project_patch();
+    patch["icon"] = json!(svg.to_string_lossy());
+    let file = write_json(&env, "string.json", &patch);
+    expect_success(
+        &env.run(&["project", "declare", "--json", &file]),
+        "project declare",
+    );
+    assert_eq!(demo_summary(&env).icon.expect("icon").ext.as_str(), "svg");
+
+    let file = write_json(
+        &env,
+        "file.json",
+        &json!({"icon": {"file": png.to_string_lossy()}}),
+    );
+    expect_success(
+        &env.run(&["project", "declare", "--json", &file]),
+        "project declare",
+    );
+    assert_eq!(demo_summary(&env).icon.expect("icon").ext.as_str(), "png");
+
+    let mut patch = project_patch();
+    patch["icon"] = json!(png.to_string_lossy());
+    let file = write_json(&env, "merge.json", &patch);
+    expect_success(
+        &env.run(&[
+            "project",
+            "declare",
+            "--json",
+            &file,
+            "--icon",
+            &svg.to_string_lossy(),
+            "--glyph",
+            "server",
+        ]),
+        "project declare",
+    );
+    let summary = demo_summary(&env);
+    assert_eq!(summary.icon.expect("icon").ext.as_str(), "svg");
+    assert_eq!(summary.glyph, "server");
+    expect_error(
+        &env.run(&["project", "declare", "--title", "Merged"]),
+        "E_POLICY",
+        4,
+    );
+    assert_eq!(summary.goal, "Prove ask, inbox and ack.", "from the json");
+}
+
+#[test]
+fn project_declare_rejects_an_unknown_icon_type_and_no_input() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let gif = env.root.path().join("logo.gif");
+    fs::write(&gif, b"GIF89a").expect("gif");
+    let error = expect_error(
+        &env.run(&["project", "declare", "--icon", &gif.to_string_lossy()]),
+        "E_VALIDATION",
+        2,
+    );
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(message.contains("png, jpg, webp, svg"), "{message}");
+
+    let bare = env.root.path().join("logo");
+    fs::write(&bare, TINY_PNG).expect("bare");
+    let error = expect_error(
+        &env.run(&["project", "declare", "--icon", &bare.to_string_lossy()]),
+        "E_VALIDATION",
+        2,
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("png, jpg, webp, svg"))
+    );
+
+    let file = write_json(
+        &env,
+        "ext.json",
+        &json!({"icon": {"file": gif.to_string_lossy(), "ext": "gif"}}),
+    );
+    expect_error(
+        &env.run(&["project", "declare", "--json", &file]),
+        "E_VALIDATION",
+        2,
+    );
+
+    let error = expect_error(&env.run(&["project", "declare"]), "E_USAGE", 2);
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("--json") && message.contains("--icon"),
+        "{message}"
+    );
+    assert!(demo_summary_missing(&env), "nothing was declared");
+}
+
+fn demo_summary_missing(env: &CliEnv) -> bool {
+    let now = agendar_core::model::UtcTime::parse("2099-01-01T00:00:00.000Z").expect("time");
+    let state = env.service().export_state(now).expect("state");
+    state
+        .projects
+        .get(&ProjectSlug::parse("demo").expect("slug"))
+        .is_none_or(|project| project.summary.icon.is_none())
+}
+
+#[test]
+fn the_project_schema_documents_the_icon_shorthands() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let schema = expect_success(&env.run(&["schema", "project"]), "schema");
+    let notes = schema["data"]["notes"].to_string();
+    assert!(notes.contains("/abs/path/logo.svg"), "{notes}");
+    assert!(notes.contains("--icon"), "{notes}");
+    assert!(notes.contains("has_icon"), "{notes}");
+}
+
+fn unreplayed(mut value: serde_json::Value) -> serde_json::Value {
+    assert_eq!(value["replayed"], true, "a replay says so: {value}");
+    value.as_object_mut().expect("object").remove("replayed");
+    value
+}
+
+#[test]
+fn a_changed_answer_reaches_the_agent_before_and_after_its_ack() {
+    let mut env = CliEnv::new("demo");
+    prepare(&mut env);
+    let card = ask_card();
+
+    let asked = expect_success(&ask(&env, "core/wake", &card, &[]), "ask");
+    let ask_id = asked["data"]["ask_id"].as_str().unwrap().to_owned();
+    let first = human_answer(&env, &ask_id, "adapters");
+    let changed = human_answer(&env, &ask_id, "inbox");
+    let inbox = expect_success(&env.run(&["inbox"]), "inbox");
+    let packets = inbox["data"]["packets"].as_array().expect("packets");
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    assert_eq!(packets[0]["kind"], "answer");
+    assert_eq!(packets[0]["answer"], changed);
+    assert_eq!(packets[0]["receipt"]["chose"]["id"], "inbox");
+    let waited = expect_success(&env.run(&["wait", &ask_id, "--timeout", "1s"]), "wait");
+    assert_eq!(waited["data"]["packet"]["answer"], changed);
+    expect_error(&env.run(&["ack", &first]), "E_STALE_ANSWER", 8);
+    assert_eq!(env.count_kind("decision.ack"), 0);
+    let acked = expect_success(&env.run(&["ack", &changed]), "ack");
+    assert_eq!(acked["data"]["answer_id"], changed);
+    assert_eq!(acked["data"]["lifecycle"], "acked");
+    expect_error(&env.run(&["ack", &first]), "E_STALE_ANSWER", 8);
+    assert_eq!(env.count_kind("decision.ack"), 1);
+    let after = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(after["data"]["packets"], json!([]));
+
+    let pivot = human_answer(&env, &ask_id, "adapters");
+    let inbox = expect_success(&env.run(&["inbox"]), "inbox");
+    let packets = inbox["data"]["packets"].as_array().expect("packets");
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    assert_eq!(packets[0]["kind"], "pivot");
+    assert_eq!(packets[0]["answer"], pivot);
+    assert_eq!(packets[0]["receipt"]["chose"]["id"], "adapters");
+    let service = env.service();
+    let project = ProjectSlug::parse(&env.project).expect("project");
+    let ask_event = EventId::parse(&ask_id).expect("ask");
+    let decision = |service: &agendar_core::service::Service| {
+        let fresh = service
+            .refresh(
+                agendar_core::vault::Clock::now(&agendar_core::vault::SystemClock),
+                false,
+            )
+            .expect("refresh");
+        fresh.state.projects[&project].decisions[&ask_event].clone()
+    };
+    let amended = decision(&service);
+    assert_eq!(amended.lifecycle.as_str(), "amended");
+    assert!(amended.pending_pivot);
+    let waited = expect_success(&env.run(&["wait", &ask_id, "--timeout", "1s"]), "wait");
+    assert_eq!(waited["data"]["packet"]["answer"], pivot);
+    assert_eq!(waited["data"]["packet"]["kind"], "pivot");
+    expect_error(&env.run(&["ack", &changed]), "E_STALE_ANSWER", 8);
+    let acked = expect_success(&env.run(&["ack", &pivot]), "ack");
+    assert_eq!(acked["data"]["answer_id"], pivot);
+    assert_eq!(acked["data"]["lifecycle"], "acked");
+    let settled = decision(&service);
+    assert_eq!(settled.lifecycle.as_str(), "acked");
+    assert!(!settled.pending_pivot);
+    let after = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(after["data"]["packets"], json!([]));
+}
+
+fn human_change(env: &CliEnv, ask_id: &str, option: &str, own: Option<&str>) -> String {
+    let service = env.service();
+    let project = ProjectSlug::parse(&env.project).expect("project");
+    let ask = EventId::parse(ask_id).expect("ask id");
+    let option = OptionId::parse(option).expect("option");
+    service
+        .answer_decision_event(&project, &ask, &option, None, None, own.map(str::to_owned))
+        .expect("append human answer")
+        .id
+        .as_str()
+        .to_owned()
+}
+
+fn one_packet(env: &CliEnv, kind: &str, answer: &str) {
+    let inbox = expect_success(&env.run(&["inbox"]), "inbox");
+    let packets = inbox["data"]["packets"].as_array().expect("packets");
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    assert_eq!(packets[0]["kind"], kind);
+    assert_eq!(packets[0]["answer"], answer);
+}
+
+#[test]
+fn a_change_back_to_the_acked_option_or_to_other_own_words_is_a_pivot() {
+    let mut env = CliEnv::new("demo");
+    prepare(&mut env);
+    let card = ask_card();
+
+    let asked = expect_success(&ask(&env, "core/wake", &card, &[]), "ask");
+    let ask_id = asked["data"]["ask_id"].as_str().unwrap().to_owned();
+    let a1 = human_answer(&env, &ask_id, "adapters");
+    expect_success(&env.run(&["ack", &a1]), "ack");
+    let b = human_change(&env, &ask_id, "inbox", None);
+    one_packet(&env, "pivot", &b);
+    let a2 = human_change(&env, &ask_id, "adapters", None);
+    one_packet(&env, "pivot", &a2);
+    let waited = expect_success(&env.run(&["wait", &ask_id, "--timeout", "1s"]), "wait");
+    assert_eq!(waited["data"]["packet"]["answer"], a2);
+    assert_eq!(waited["data"]["packet"]["kind"], "pivot");
+    for stale in [&a1, &b] {
+        expect_error(&env.run(&["ack", stale]), "E_STALE_ANSWER", 8);
+    }
+    let acked = expect_success(&env.run(&["ack", &a2]), "ack");
+    assert_eq!(acked["data"]["lifecycle"], "acked");
+    let after = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(after["data"]["packets"], json!([]));
+
+    let mut card = ask_card();
+    card["question"] = json!("Which wording should the release note use?");
+    let asked = expect_success(&ask(&env, "core/wake", &card, &[]), "ask");
+    let ask_id = asked["data"]["ask_id"].as_str().unwrap().to_owned();
+    let x = human_change(&env, &ask_id, "own", Some("Say it ships Friday"));
+    expect_success(&env.run(&["ack", &x]), "ack");
+    let y = human_change(&env, &ask_id, "own", Some("Say it ships Monday"));
+    one_packet(&env, "pivot", &y);
+    expect_error(&env.run(&["ack", &x]), "E_STALE_ANSWER", 8);
+    let acked = expect_success(&env.run(&["ack", &y]), "ack");
+    assert_eq!(acked["data"]["lifecycle"], "acked");
+    let after = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(after["data"]["packets"], json!([]));
+}
+
+#[test]
+fn an_offline_change_away_and_back_reaches_the_agent_as_one_pivot() {
+    let mut env = CliEnv::new("demo");
+    prepare(&mut env);
+    let asked = expect_success(&ask(&env, "core/wake", &ask_card(), &[]), "ask");
+    let ask_id = asked["data"]["ask_id"].as_str().unwrap().to_owned();
+    let a1 = human_answer(&env, &ask_id, "adapters");
+    expect_success(&env.run(&["ack", &a1]), "ack");
+
+    let host = "h-00000000000000000000000009";
+    let now = chrono::Utc::now();
+    let line = |id: &str, seq: u64, offset: i64, option: &str, cause: &str| {
+        json!({
+            "v": 1, "id": id, "seq": seq, "writer": format!("{host}/operator"),
+            "ts": (now + chrono::Duration::seconds(offset))
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
+            "project": env.project, "kind": "decision.answer",
+            "refs": {"ask": ask_id, "node": "core/wake", "causes": [cause]},
+            "body": {
+                "option": option,
+                "done_when": [{"id": "continues", "text": "The agent reads the receipt and acknowledges."}],
+            },
+        })
+        .to_string()
+    };
+    let b = "7ZZZZZZZZZZZZZZZZZZZZZZZZA";
+    let a2 = "7ZZZZZZZZZZZZZZZZZZZZZZZZB";
+    let dir = env.vault.join("projects").join(&env.project).join(host);
+    fs::create_dir_all(&dir).expect("host dir");
+    fs::write(
+        dir.join("operator.jsonl"),
+        format!(
+            "{}\n{}\n",
+            line(b, 1, 1, "inbox", &a1),
+            line(a2, 2, 2, "adapters", b)
+        ),
+    )
+    .expect("offline answers");
+
+    one_packet(&env, "pivot", a2);
+    let waited = expect_success(&env.run(&["wait", &ask_id, "--timeout", "1s"]), "wait");
+    assert_eq!(waited["data"]["packet"]["kind"], "pivot");
+    expect_error(&env.run(&["ack", &a1]), "E_STALE_ANSWER", 8);
+    let acked = expect_success(&env.run(&["ack", a2]), "ack");
+    assert_eq!(acked["data"]["lifecycle"], "acked");
+    let after = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(after["data"]["packets"], json!([]));
+}
+
+#[test]
+fn resource_owner_agent_roundtrip() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut env = CliEnv::new("meter");
+    prepare(&mut env);
+    let mut child = env
+        .command()
+        .arg("--vault")
+        .arg(&env.vault)
+        .arg("--data-dir")
+        .arg(&env.data)
+        .args([
+            "--project",
+            "meter",
+            "--session",
+            &env.session,
+            "resource",
+            "--xml",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"<resource meter="cu" kind="declare" reason="training" label="Colab" unit="CU" window="lifetime" access="CLI" capability="train"/>"#).unwrap();
+    let declared = expect_success(&child.wait_with_output().unwrap(), "resource");
+    let p = ProjectSlug::parse("meter").unwrap();
+    let service = env.service();
+    let grant = json!({"meter":"cu","base":declared["data"]["revision"],"reason":"quota","action":{"kind":"grant","mode":"adaptive","limit":40000,"session":env.session}});
+    let file = write_json(&env, "forged.json", &grant);
+    assert!(!env.run(&["resource", "--json", &file]).status.success());
+    let saved = service
+        .adjust_resource(&p, serde_json::from_value(grant).unwrap())
+        .unwrap();
+    let inbox = expect_success(&env.run(&["inbox"]), "inbox");
+    assert_eq!(inbox["data"]["resources"]["cu"]["adjustment"], "saved");
+    let file = write_json(
+        &env,
+        "receipt.json",
+        &json!({"meter":"cu","base":saved["revision"],"reason":"confirmed","action":{"kind":"receipt","status":"applied"}}),
+    );
+    expect_success(&env.run(&["resource", "--json", &file]), "resource");
+    let board = expect_success(&env.run(&["board"]), "board");
+    assert_eq!(board["data"]["resources"]["cu"]["adjustment"], "applied");
 }

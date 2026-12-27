@@ -33,12 +33,6 @@ interface Failure {
   hint?: string;
 }
 
-/**
- * Per-project policy editor: preset buttons, the reversibility ×
- * reach matrix with irreversible locked to `ask`, and the speculation budget
- * numbers. Saving replaces the whole `PolicySet` with the revision that was
- * rendered.
- */
 export function PolicyPanel({ project, canMutate, onRefresh }: PolicyPanelProps) {
   const client = useClient();
   const [draft, setDraft] = useState<PolicySet>(project.policy.value);
@@ -52,9 +46,6 @@ export function PolicyPanel({ project, canMutate, onRefresh }: PolicyPanelProps)
     setBudget(budgetDraft(project.policy.value));
     setFailure(null);
     setSaved(false);
-    // A new revision means a saved policy replaced the draft; unrelated
-    // snapshot refreshes keep whatever the human is editing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.policy.revision]);
 
   function chooseCell(key: CellKey, mode: Mode): void {

@@ -1,7 +1,3 @@
-//! A review verdict travels the answer road: one `review` packet addressed to
-//! the session holding the delivered step, `wait --delivery` returns it, and
-//! two hosts that receive the same events in any order agree on it.
-
 mod support;
 
 use std::fs;
@@ -38,6 +34,7 @@ fn register(service: &Service, repo: &Path, id: &str) -> SessionId {
             pid,
             process_start: process_identity(pid).expect("process identity"),
             repo_root: repo.to_path_buf(),
+            terminal_id: None,
         },
     )
     .expect("register")
@@ -159,7 +156,6 @@ fn files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Copy every Vault event file from one copy to another in the given order.
 fn sync(from: &Path, to: &Path, reverse: bool) {
     let mut paths = Vec::new();
     files(from, &from.join("projects"), &mut paths);
@@ -181,7 +177,6 @@ fn a_verdict_written_on_another_host_reaches_only_the_delivering_session_in_any_
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("repo");
     let (vault_b, data_b) = (root.join("vault-b"), root.join("data-b"));
-    // Host B runs the agents.
     let (agent_host, _) = Service::init(&vault_b, &data_b).expect("init B");
     let mine = register(&agent_host, &repo, "agent-one");
     let other = register(&agent_host, &repo, "agent-two");
@@ -200,7 +195,6 @@ fn a_verdict_written_on_another_host_reaches_only_the_delivering_session_in_any_
     let error = wait(&agent_host, &mine, &other_delivery, 300).expect_err("not mine");
     assert_eq!(error.code(), ErrorCode::Context);
 
-    // Host A (the human's computer) gets B's events and writes the verdicts.
     let (vault_a, data_a) = (root.join("vault-a"), root.join("data-a"));
     fs::create_dir_all(vault_a.join("projects")).expect("projects A");
     fs::copy(vault_b.join("vault.json"), vault_a.join("vault.json")).expect("manifest");
@@ -219,7 +213,6 @@ fn a_verdict_written_on_another_host_reaches_only_the_delivering_session_in_any_
         )
         .expect("send back");
 
-    // A third copy receives every file in the reverse order.
     let (vault_c, data_c) = (root.join("vault-c"), root.join("data-c"));
     fs::create_dir_all(vault_c.join("projects")).expect("projects C");
     fs::copy(vault_b.join("vault.json"), vault_c.join("vault.json")).expect("manifest");
@@ -253,11 +246,9 @@ fn a_verdict_written_on_another_host_reaches_only_the_delivering_session_in_any_
         "the other delivery still waits"
     );
 
-    // `wait --delivery` returns the same packet the inbox carries.
     let waited = wait(&agent_host, &mine, &delivery, 5_000).expect("verdict");
     assert_eq!(&waited, packet);
 
-    // Same events, any arrival order: the same packet on every copy.
     let state_b = agent_host.export_state(SystemClock.now()).expect("B");
     let state_c = third_host.export_state(SystemClock.now()).expect("C");
     let verdict_b = agendar_core::verdict::review_packet(
@@ -285,7 +276,6 @@ fn a_verdict_written_on_another_host_reaches_only_the_delivering_session_in_any_
     assert_eq!(verdict_b, verdict_c);
     assert_eq!(verdict_b.as_ref(), Some(packet));
 
-    // Rework leaves the inbox once the agent starts it again.
     start(&agent_host, &mine, &node());
     assert!(
         reviews(&agent_host, &mine).is_empty(),
@@ -353,7 +343,6 @@ fn a_superseded_delivery_names_its_replacement() {
     assert_eq!(error.code(), ErrorCode::Withdrawn);
 }
 
-/// Codex has no hooks: the steward queues the verdict to the thread once.
 #[cfg(unix)]
 #[test]
 fn the_steward_queues_a_verdict_to_the_codex_thread_once() {
@@ -373,6 +362,7 @@ fn the_steward_queues_a_verdict_to_the_codex_thread_once() {
             pid,
             process_start: process_identity(pid).expect("process identity"),
             repo_root: repo.clone(),
+            terminal_id: None,
         },
     )
     .expect("register codex");

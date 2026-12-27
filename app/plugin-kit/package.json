@@ -1,0 +1,18 @@
+{
+  "name": "@agendar/plugin-kit",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Standalone Agendar agendar-plugin/1 conformance runner for native headless WKWebView",
+  "type": "module",
+  "bin": {
+    "agendar-plugin-check": "./run.mjs"
+  },
+  "scripts": {
+    "check": "node run.mjs",
+    "test": "node run.mjs --all-fixtures"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

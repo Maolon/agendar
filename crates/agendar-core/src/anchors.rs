@@ -1,46 +1,26 @@
-//! Anchored send-back comments, checked against the delivery they point into.
-//!
-//! Every host that writes a review calls [`resolve_comments`] before the
-//! write: it checks each comment's place against the delivery's demos and
-//! replaces each line quote with the line's real text, read from the demo
-//! file. A quote sent by a frontend is never trusted. Hosts map an
-//! [`AnchorError`] to their own errors.
-
 use crate::error::AgendarError;
 use crate::model::{
     BlobRef, Demo, DiffSide, MAX_REVIEW_QUOTE, ProjectSlug, ReviewAnchor, ReviewComment,
 };
 use crate::vault::{Vault, read_blob};
 
-/// Why a comment's place does not fit the delivery.
 #[derive(Debug)]
 pub enum AnchorDenial {
-    /// The delivery has no demo at the comment's index.
     NoDemo,
-    /// The comment's kind is not the demo's (a region on a diff, a line on a
-    /// screenshot, any comment on a preview or a recording).
     KindMismatch,
-    /// The line is not in the diff excerpt.
     LineNotInDiff,
-    /// The line is not in the transcript.
     LineNotInTranscript,
-    /// The demo file is not UTF-8 text.
     NotText,
-    /// The demo file could not be read. `ErrorCode::NotFound` means it is not
-    /// on this device (missing, or not whole yet).
     Blob(AgendarError),
 }
 
-/// One refused comment: which one, and why.
 #[derive(Debug)]
 pub struct AnchorError {
-    /// 0-based index of the comment in the review.
     pub index: usize,
     pub denial: AnchorDenial,
 }
 
 impl AnchorError {
-    /// JSON pointer of the offending field in the review request.
     pub fn field(&self) -> String {
         let anchor = format!("/comments/{}/anchor", self.index);
         match self.denial {
@@ -53,7 +33,6 @@ impl AnchorError {
         }
     }
 
-    /// Stable machine code of the denial.
     pub fn detail(&self) -> &str {
         match &self.denial {
             AnchorDenial::NoDemo => "no_such_demo",
@@ -65,7 +44,6 @@ impl AnchorError {
         }
     }
 
-    /// One sentence for the owner.
     pub fn message(&self) -> &str {
         match &self.denial {
             AnchorDenial::NoDemo => "This delivery has no demo at that index.",
@@ -78,8 +56,6 @@ impl AnchorError {
     }
 }
 
-/// Check every comment against the delivery's demos and replace each line
-/// quote with the line's real text.
 pub fn resolve_comments(
     vault: &Vault,
     project: &ProjectSlug,
@@ -128,7 +104,6 @@ fn blob_text(vault: &Vault, project: &ProjectSlug, blob: &BlobRef) -> Result<Str
     String::from_utf8(bytes).map_err(|_| AnchorDenial::NotText)
 }
 
-/// Line `line` (1-based) of a transcript, split the way the app renders it.
 pub fn transcript_line(text: &str, line: u32) -> Option<String> {
     let index = usize::try_from(line).ok()?.checked_sub(1)?;
     let mut lines: Vec<&str> = text.split('\n').collect();
@@ -140,8 +115,6 @@ pub fn transcript_line(text: &str, line: u32) -> Option<String> {
         .map(|found| found.strip_suffix('\r').unwrap_or(found).to_owned())
 }
 
-/// The text of `line` on `side` of `file` in a diff excerpt. Hunk `i` of the
-/// excerpt belongs to `paths[i]` (the demo's `shown` order), as in the app.
 pub fn excerpt_line(
     text: &str,
     paths: &[&str],
@@ -153,7 +126,6 @@ pub fn excerpt_line(
     let mut active = false;
     let mut old = 0u32;
     let mut new = 0u32;
-    // As the app does: a final newline does not start another line.
     let text = text.strip_suffix('\n').unwrap_or(text);
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -201,7 +173,6 @@ pub fn excerpt_line(
     None
 }
 
-/// `@@ -a,b +c,d @@` → `(a, c)`; `(0, 0)` when the header does not parse.
 fn hunk_start(header: &str) -> (u32, u32) {
     let mut parts = header.split(' ').skip(1);
     let number = |part: Option<&str>, sign: char| -> Option<u32> {
@@ -215,8 +186,6 @@ fn hunk_start(header: &str) -> (u32, u32) {
     }
 }
 
-/// One line of at most `MAX_REVIEW_QUOTE` characters, ANSI escape sequences
-/// and other control characters dropped, cut with "…" when longer.
 pub fn clip_quote(line: &str) -> String {
     let mut clean = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -224,7 +193,6 @@ pub fn clip_quote(line: &str) -> String {
         if c == '\u{1b}' {
             if chars.peek() == Some(&'[') {
                 chars.next();
-                // CSI: parameters, then one final byte in @..~.
                 for next in chars.by_ref() {
                     if ('@'..='~').contains(&next) {
                         break;

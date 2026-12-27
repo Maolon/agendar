@@ -1,5 +1,3 @@
-//! Validated identifiers, scalar wire primitives and shared enums.
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -9,6 +7,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::{AgendarError, Result};
 
 pub const MAX_BLOB_BYTES: u64 = 52_428_800;
+pub const MAX_GIF_BYTES: u64 = 10 * 1024 * 1024;
+pub const RECOMMENDED_GIF_BYTES: u64 = 3 * 1024 * 1024;
+pub const RECOMMENDED_GIF_SECONDS: u32 = 10;
+pub const MAX_VIDEO_BYTES: u64 = 25 * 1024 * 1024;
+pub const RECOMMENDED_VIDEO_BYTES: u64 = 8 * 1024 * 1024;
+pub const RECOMMENDED_VIDEO_SECONDS: u32 = 15;
 pub const MAX_SECONDS: u32 = 2_592_000;
 
 macro_rules! string_id {
@@ -223,7 +227,6 @@ impl Sha256 {
         Self(hex::encode(digest))
     }
 
-    /// Encode an already finalized SHA-256 digest (no second hashing pass).
     pub fn from_digest(digest: &[u8; 32]) -> Self {
         Self(hex::encode(digest))
     }
@@ -239,13 +242,9 @@ pub enum Harness {
     Herdr,
     #[serde(rename = "opencode")]
     OpenCode,
-    /// Cursor's agent CLI.
     Cursor,
-    /// DeepSeek Harness.
     Dsh,
-    /// Google Antigravity CLI.
     Agy,
-    /// Gemini CLI.
     Gemini,
 }
 
@@ -264,8 +263,6 @@ pub enum Reach {
     Wide,
 }
 
-/// Declaration order is the canonical wire-string order (`arch`, `code`, `ux`),
-/// so derived `Ord` and every `BTreeMap<Domain, _>` follow the wire order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Domain {
@@ -274,9 +271,6 @@ pub enum Domain {
     Ux,
 }
 
-/// What a report asks of its reader: a proposal is read before choosing (its
-/// questions link it), a finding is read to know (an experiment, an audit, an
-/// investigation). Finished work is a delivery, not a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportKind {
@@ -303,31 +297,42 @@ pub enum Confidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlobExt {
+    Bin,
     Txt,
     Md,
     Html,
     Png,
     Jpg,
     Webp,
+    Gif,
     Mp4,
     Webm,
-    /// Only as a project icon, served under a sandbox CSP.
     Svg,
 }
 
 impl BlobExt {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Bin => "bin",
             Self::Txt => "txt",
             Self::Md => "md",
             Self::Html => "html",
             Self::Png => "png",
             Self::Jpg => "jpg",
             Self::Webp => "webp",
+            Self::Gif => "gif",
             Self::Mp4 => "mp4",
             Self::Webm => "webm",
             Self::Svg => "svg",
         }
+    }
+
+    pub const fn is_image(self) -> bool {
+        matches!(self, Self::Png | Self::Jpg | Self::Webp | Self::Gif)
+    }
+
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Webm)
     }
 }
 
@@ -465,12 +470,10 @@ impl UtcTime {
         self.0.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 
-    /// Milliseconds since the Unix epoch (never floats).
     pub fn millis(&self) -> i64 {
         self.0.timestamp_millis()
     }
 
-    /// Saturating millisecond addition, clamped to the supported year range.
     pub fn add_millis(&self, millis: i64) -> Self {
         let shifted = self.0 + chrono::TimeDelta::milliseconds(millis);
         let minimum = chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00.000Z")
@@ -482,7 +485,6 @@ impl UtcTime {
         Self(shifted.clamp(minimum, maximum))
     }
 
-    /// Saturating second addition.
     pub fn add_seconds(&self, seconds: i64) -> Self {
         self.add_millis(seconds.saturating_mul(1000))
     }

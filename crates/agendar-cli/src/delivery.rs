@@ -1,6 +1,3 @@
-//! CLI delivery input: upload demo/evidence files first, then append one
-//! `delivery` event with BlobRefs only.
-
 use std::fs;
 use std::path::Path;
 
@@ -9,15 +6,16 @@ use serde_json::{Value, json};
 
 use agendar_core::error::{AgendarError, ErrorCode, Result};
 use agendar_core::model::{
-    Agent, BlobExt, BlobRef, CheckResult, Claim, CliTranscriptDemo, CriterionId, CriterionResult,
-    Delivery, Demo, DemoCheck, DemoKind, Disclosure, EventId, ProjectSlug, Reply, ScreenshotDemo,
+    Agent, BlobExt, BlobRef, CardMedia, CheckResult, Claim, CliTranscriptDemo, CriterionId,
+    CriterionResult, Delivery, Demo, DemoCheck, DemoKind, Disclosure, EventId, MAX_GIF_BYTES,
+    MAX_VIDEO_BYTES, ProjectSlug, RECOMMENDED_GIF_BYTES, RECOMMENDED_GIF_SECONDS,
+    RECOMMENDED_VIDEO_BYTES, RECOMMENDED_VIDEO_SECONDS, Reply, ReportAsset, ScreenshotDemo,
     SessionId,
 };
 use agendar_core::runtime::checks::{CheckProfile, NormalizedProfile, profile_digest};
 use agendar_core::service::Service;
 use agendar_core::vault::blobs::{put_blob, read_blob};
 
-/// Parse the supported attachment extension subset.
 pub fn parse_blob_ext(value: &str) -> Result<BlobExt> {
     match value {
         "txt" => Ok(BlobExt::Txt),
@@ -26,24 +24,24 @@ pub fn parse_blob_ext(value: &str) -> Result<BlobExt> {
         "png" => Ok(BlobExt::Png),
         "jpg" => Ok(BlobExt::Jpg),
         "webp" => Ok(BlobExt::Webp),
+        "gif" => Ok(BlobExt::Gif),
+        "mp4" => Ok(BlobExt::Mp4),
         "svg" => Ok(BlobExt::Svg),
-        "mp4" | "webm" => Err(AgendarError::new(
+        "webm" => Err(AgendarError::new(
             ErrorCode::Unsupported,
-            "Video attachments are not supported in this version.",
+            "WebM video uploads are not supported on cross-platform surfaces; use .mp4 (H.264/AAC) for macOS and iOS playback.",
         )
         .with_detail("blob_ext_video_unsupported")
-        .with_hint("Use png, jpg, webp, txt, md or html.")),
+        .with_hint("Convert with ffmpeg: ffmpeg -i in.webm -c:v libx264 -pix_fmt yuv420p -movflags +faststart out.mp4")),
         other => Err(AgendarError::validation_at(
             "/ext",
             "blob_ext",
             format!("Unknown attachment extension `{other}`."),
         )
-        .with_hint("Use png, jpg, webp, txt, md or html.")),
+        .with_hint("Use png, jpg, webp, gif, mp4, txt, md or html.")),
     }
 }
 
-/// Disclosure input. The wire body uses `not_proven_yet`/`faked_for_now`; the
-/// short `not_proven`/`faked` spellings are accepted as input aliases.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisclosureInput {
@@ -94,7 +92,6 @@ impl DisclosureInput {
     }
 }
 
-/// One attachment input: a local file to upload or an existing Vault blob.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlobInput {
@@ -123,8 +120,6 @@ impl BlobInput {
     }
 }
 
-/// One demo input. The body shape depends on the kind: a `diff` takes
-/// [`crate::diff::DiffInput`], every other kind a [`BlobInput`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DemoInput {
@@ -181,24 +176,20 @@ impl CheckProposalInput {
     }
 }
 
-/// The complete `--json DeliveryInput` object.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryInput {
     pub name: String,
     pub demos: Vec<DemoInput>,
-    /// The receipt's done_when results; empty for a delivery without a receipt.
     #[serde(default)]
     pub criteria: Vec<CriterionInput>,
     pub disclosure: DisclosureInput,
     #[serde(default)]
     pub checks: Vec<CheckProposalInput>,
-    /// With `--supersedes`: replies to the send-back's reason and comments.
     #[serde(default)]
     pub replies: Vec<Reply>,
 }
 
-/// Publish one local file or verify one existing blob.
 pub fn upload_blob(
     service: &Service,
     project: &ProjectSlug,
@@ -223,8 +214,6 @@ pub fn upload_blob(
                 ),
             ));
         }
-        // Referencing an already published blob is valid only when this host
-        // can verify the exact bytes; a bare digest is not evidence.
         read_blob(service.vault(), project, blob)?;
         return Ok(blob.clone());
     }
@@ -282,6 +271,7 @@ fn upload_file(
             "An attachment must be a regular file.",
         ));
     }
+    check_media_size(ext, metadata.len(), "/file")?;
     let mut handle = fs::File::open(&canonical)?;
     put_blob(
         service.vault(),
@@ -293,11 +283,159 @@ fn upload_file(
     )
 }
 
-const IMAGE_EXTS: [BlobExt; 3] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp];
+pub fn check_media_size(ext: BlobExt, bytes: u64, field: &str) -> Result<()> {
+    match ext {
+        BlobExt::Gif => {
+            if bytes > MAX_GIF_BYTES {
+                return Err(AgendarError::validation_at(
+                    field,
+                    "gif_size",
+                    format!(
+                        "Animated GIF is {:.1} MiB, exceeding the 10 MiB hard limit.",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                )
+                .with_hint(format!(
+                    "Keep GIFs small (recommended <= 3 MiB, <= {RECOMMENDED_GIF_SECONDS}s). Compress with gifsicle -O3 or convert to animated .webp / short .mp4."
+                )));
+            }
+            if bytes > RECOMMENDED_GIF_BYTES {
+                eprintln!(
+                    "agendar: note: GIF is {:.1} MiB (recommended <= 3 MiB, <= {RECOMMENDED_GIF_SECONDS}s; hard limit 10 MiB).",
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        BlobExt::Mp4 => {
+            if bytes > MAX_VIDEO_BYTES {
+                return Err(AgendarError::validation_at(
+                    field,
+                    "video_size",
+                    format!(
+                        "MP4 video is {:.1} MiB, exceeding the 25 MiB hard limit.",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                )
+                .with_hint(format!(
+                    "Keep screen recordings short (recommended <= 8 MiB, <= {RECOMMENDED_VIDEO_SECONDS}s). Compress with: ffmpeg -i in.mp4 -c:v libx264 -pix_fmt yuv420p -crf 28 -movflags +faststart out.mp4"
+                )));
+            }
+            if bytes > RECOMMENDED_VIDEO_BYTES {
+                eprintln!(
+                    "agendar: note: MP4 video is {:.1} MiB (recommended <= 8 MiB, <= {RECOMMENDED_VIDEO_SECONDS}s; hard limit 25 MiB).",
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn media_ext_from_path(file: &str, field: &str) -> Result<BlobExt> {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => Ok(BlobExt::Png),
+        Some("jpg" | "jpeg") => Ok(BlobExt::Jpg),
+        Some("webp") => Ok(BlobExt::Webp),
+        Some("gif") => Ok(BlobExt::Gif),
+        Some("mp4") => Ok(BlobExt::Mp4),
+        Some("webm") => Err(AgendarError::new(
+            ErrorCode::Unsupported,
+            "Use .mp4 (H.264/AAC) instead of .webm so both macOS and iOS can play it natively.",
+        )
+        .with_field(field)
+        .with_detail("video_mp4_only")),
+        _ => Err(AgendarError::validation_at(
+            field,
+            "media_ext",
+            "Media assets must be .png, .jpg, .webp, .gif or .mp4 files.",
+        )),
+    }
+}
+
+pub fn upload_report_asset(
+    service: &Service,
+    project: &ProjectSlug,
+    spec: &str,
+) -> Result<ReportAsset> {
+    let (explicit_name, file) = match spec.split_once('=') {
+        Some((name, path)) if !name.is_empty() && !path.is_empty() => (Some(name.trim()), path),
+        _ => (None, spec),
+    };
+    let name = match explicit_name {
+        Some(name) => name.to_owned(),
+        None => Path::new(file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                AgendarError::validation_at(
+                    "/asset",
+                    "report_asset_name",
+                    "Cannot derive an asset name from that file path; pass NAME=FILE.",
+                )
+            })?
+            .to_owned(),
+    };
+    let ext = media_ext_from_path(file, "/asset")?;
+    let allowed = if ext == BlobExt::Mp4 {
+        &[BlobExt::Mp4][..]
+    } else {
+        &IMAGE_EXTS[..]
+    };
+    let input = BlobInput {
+        file: Some(file.to_owned()),
+        ext: Some(ext),
+        blob: None,
+        alt: None,
+        check: None,
+    };
+    let blob = upload_blob(service, project, &input, "/asset", allowed)?;
+    Ok(ReportAsset {
+        name,
+        blob,
+        poster: None,
+        caption: None,
+        duration_ms: None,
+    })
+}
+
+pub fn upload_card_media(
+    service: &Service,
+    project: &ProjectSlug,
+    file: &str,
+) -> Result<CardMedia> {
+    let ext = media_ext_from_path(file, "/media")?;
+    let allowed = if ext == BlobExt::Mp4 {
+        &[BlobExt::Mp4][..]
+    } else {
+        &IMAGE_EXTS[..]
+    };
+    let input = BlobInput {
+        file: Some(file.to_owned()),
+        ext: Some(ext),
+        blob: None,
+        alt: None,
+        check: None,
+    };
+    let blob = upload_blob(service, project, &input, "/media", allowed)?;
+    Ok(CardMedia {
+        blob,
+        poster: None,
+        caption: None,
+        duration_ms: None,
+    })
+}
+
+const IMAGE_EXTS: [BlobExt; 4] = [BlobExt::Png, BlobExt::Jpg, BlobExt::Webp, BlobExt::Gif];
 const TEXT_EXTS: [BlobExt; 3] = [BlobExt::Txt, BlobExt::Md, BlobExt::Html];
 const TRANSCRIPT_EXTS: [BlobExt; 3] = [BlobExt::Txt, BlobExt::Md, BlobExt::Html];
 
-/// Build the immutable event body after every input file was published.
 pub fn build_body(
     service: &Service,
     project: &ProjectSlug,
@@ -398,7 +536,6 @@ pub fn build_body(
             }
         }
     }
-    // Empty criteria are checked against the receipt before this runs.
     if input.criteria.len() > 8 {
         return Err(AgendarError::validation_at(
             "/criteria",
@@ -459,9 +596,6 @@ pub fn build_body(
     Ok((body, uploaded))
 }
 
-/// Validate proposed checks without running anything, and optionally persist
-/// them once the delivery event id exists. The CLI never executes a check; the
-/// app requires a separate human approval of the exact profile.
 pub fn validate_proposals(
     service: &Service,
     project: &ProjectSlug,
@@ -500,8 +634,6 @@ pub fn validate_proposals(
     Ok(())
 }
 
-/// Canonicalize a proposed check's cwd and validate that it is inside a linked
-/// repository for this project. Nothing is executed.
 fn canonical_demo_check(
     service: &Service,
     project: &ProjectSlug,
@@ -553,13 +685,10 @@ fn canonical_demo_check(
     })
 }
 
-/// The `blob put` JSON result.
 pub fn blob_put_result(blob: &BlobRef) -> serde_json::Value {
     json!({"blob": blob})
 }
 
-/// One `options[].image` input on an ask card: a local file to publish or a
-/// blob already published with `agendar blob put`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageInput {
@@ -571,8 +700,6 @@ struct ImageInput {
     blob: Option<BlobRef>,
 }
 
-/// The card without its option images, for validating everything else before
-/// any file is published.
 pub fn without_option_images(card: &Value) -> Value {
     let mut bare = card.clone();
     if let Some(options) = bare.get_mut("options").and_then(Value::as_array_mut) {
@@ -585,7 +712,6 @@ pub fn without_option_images(card: &Value) -> Value {
     bare
 }
 
-/// Publish each option image and replace its input with the BlobRef.
 pub fn resolve_option_images(
     service: &Service,
     project: &ProjectSlug,
@@ -629,8 +755,76 @@ pub fn resolve_option_images(
     Ok(())
 }
 
-/// Publish a project declaration's `icon` input (`{"file", "ext"}` or a
-/// `{"blob"}` from `blob put`) and replace it with the BlobRef.
+const ICON_EXT_LIST: &str = "png, jpg, webp, svg";
+
+fn icon_ext_from_name(name: &str) -> Option<BlobExt> {
+    match name.to_ascii_lowercase().as_str() {
+        "png" => Some(BlobExt::Png),
+        "jpg" | "jpeg" => Some(BlobExt::Jpg),
+        "webp" => Some(BlobExt::Webp),
+        "svg" => Some(BlobExt::Svg),
+        _ => None,
+    }
+}
+
+fn normalize_icon_input(slot: &Value) -> Result<Value> {
+    let mut object = match slot {
+        Value::String(path) => {
+            let mut object = serde_json::Map::new();
+            object.insert("file".to_owned(), Value::from(path.as_str()));
+            object
+        }
+        Value::Object(object) => object.clone(),
+        _ => {
+            return Err(AgendarError::validation_at(
+                "/icon",
+                "project_icon_input",
+                format!(
+                    "A project icon is a file path (\"/abs/logo.svg\"), {{\"file\": \"<path>\", \"ext\": \"svg\"}} or {{\"blob\": ...}} from blob put; allowed types: {ICON_EXT_LIST}."
+                ),
+            ));
+        }
+    };
+    if object.contains_key("blob") {
+        return Ok(Value::Object(object));
+    }
+    let explicit = match object.get("ext") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(ext)) => Some(ext.trim().trim_start_matches('.').to_owned()),
+        Some(other) => Some(other.to_string()),
+    };
+    let ext = match explicit {
+        Some(ext) => icon_ext_from_name(&ext).ok_or_else(|| {
+            AgendarError::validation_at(
+                "/icon/ext",
+                "blob_ext_not_allowed",
+                format!("A project icon must be one of {ICON_EXT_LIST}; got {ext:?}."),
+            )
+        })?,
+        None => {
+            let file = object
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Path::new(file)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .and_then(icon_ext_from_name)
+                .ok_or_else(|| {
+                    AgendarError::validation_at(
+                        "/icon/ext",
+                        "blob_input_ext",
+                        format!(
+                            "Cannot tell the icon type of {file:?}: use a file ending in .png, .jpg/.jpeg, .webp or .svg, or give \"ext\" (one of {ICON_EXT_LIST})."
+                        ),
+                    )
+                })?
+        }
+    };
+    object.insert("ext".to_owned(), Value::from(ext.as_str()));
+    Ok(Value::Object(object))
+}
+
 pub fn resolve_project_icon(
     service: &Service,
     project: &ProjectSlug,
@@ -642,12 +836,13 @@ pub fn resolve_project_icon(
     else {
         return Ok(());
     };
-    let input: ImageInput = serde_json::from_value(slot.clone()).map_err(|error| {
+    let normalized = normalize_icon_input(slot)?;
+    let input: ImageInput = serde_json::from_value(normalized).map_err(|error| {
         AgendarError::validation_at(
             "/icon",
             "project_icon_input",
             format!(
-                "A project icon is {{\"file\": \"<path>\", \"ext\": \"png\"}} or {{\"blob\": ...}} from blob put: {error}."
+                "A project icon is a file path, {{\"file\": \"<path>\", \"ext\": \"png\"}} or {{\"blob\": ...}} from blob put (types: {ICON_EXT_LIST}): {error}."
             ),
         )
     })?;

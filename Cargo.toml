@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/agendar-core", "crates/agendar-cli", "crates/agendar-notify", "crates/agendar-chrome", "crates/agendar-materialize", "crates/agendar-ffi", "app/src-tauri"]
+members = ["crates/agendar-core", "crates/agendar-peer", "crates/agendar-cli", "crates/agendar-notify", "crates/agendar-chrome", "crates/agendar-materialize", "crates/agendar-icloud", "crates/agendar-ffi", "app/src-tauri"]
 
 [workspace.package]
 version = "0.2.0"
@@ -32,7 +32,14 @@ ctrlc = { version = "=3.5.2", features = ["termination"] }
 # Update detection: one HTTPS GET to the GitHub releases API. rustls with
 # bundled webpki roots (no OpenSSL, same build on every desktop platform).
 ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "=1.15.1"
+socket2 = { version = "=0.6.5", features = ["all"] }
 semver = "=1.0.28"
 tauri = { version = "=2.12.5", features = ["tray-icon", "image-png"] }
 tauri-build = "=2.7.4"
+# Pure-Rust SVG rasterizer for project icons on mobile (agendar-ffi). No
+# default features: no text/system fonts, no raster image decoding, no svgz.
+resvg = { version = "=0.50.0", default-features = false }
 tauri-plugin-positioner = { version = "=2.4.0", features = ["tray-icon"] }

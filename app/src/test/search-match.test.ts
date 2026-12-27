@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FeatureState, Snapshot } from "../api/types";
-import { buildSearchIndex, fold, queryTokens, runSearch } from "../state/search";
+import { buildSearchIndex, fold, HIT_KINDS, parseSearchQuery, queryTokens, runSearch } from "../state/search";
 import { makeProject, makeSnapshot, textBlob } from "./fixtures";
 
 function step(node: string, title: string, progress: FeatureState["progress"], extra: Partial<FeatureState> = {}): FeatureState {
@@ -26,7 +26,6 @@ describe("search matching", () => {
     const folded = fold("Café ＡＢＣ");
     expect(folded.text).toBe("cafe abc");
     expect(queryTokens("  CAFÉ   abc ")).toEqual(["cafe", "abc"]);
-    // "é" folds to "e": the span still covers the original character.
     expect(folded.starts[3]).toBe(3);
     expect(folded.ends[3]).toBe(4);
   });
@@ -37,7 +36,6 @@ describe("search matching", () => {
       step("docs/write", "Write copy", "doing"),
     ]);
     expect(titles(snapshot, "review copy")).toEqual(["Review copy"]);
-    // "docs" is only in the node path; "write" is in the title.
     expect(titles(snapshot, "docs write")).toEqual(["Write copy"]);
     expect(titles(snapshot, "REVIEW")).toEqual(["Review copy"]);
     expect(titles(snapshot, "review missing")).toEqual([]);
@@ -117,5 +115,30 @@ describe("search matching", () => {
     const index = buildSearchIndex(snapshot);
     for (const query of ["r", "re", "rev", "revi", "review", "review 12"]) runSearch(index, query);
     expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  it("groups threads after steps, and a tag:-only query is not empty", () => {
+    expect(HIT_KINDS).toEqual(["need", "project", "step", "thread", "decision", "report", "delivery"]);
+    const snapshot = makeSnapshot();
+    const alpha = snapshot.state.projects.alpha!;
+    alpha.mail = {
+      t1: {
+        id: "t1",
+        subject: "Popover clips",
+        status: "open",
+        created_at: "2026-02-10T14:00:00.000Z",
+        updated_at: "2026-02-10T14:00:00.000Z",
+        messages: [{ id: "t1", author: { role: "human" }, body: "Cut off", created_at: "2026-02-10T14:00:00.000Z" }],
+        needs_agent_ack: true,
+        needs_human_read: false,
+        tags: ["ui"],
+        tags_by: "agent",
+        tagged_at: "2026-02-10T14:01:00.000Z",
+      },
+    };
+    expect(parseSearchQuery("tag:ui").tokens).toEqual([]);
+    expect(titles(snapshot, "tag:ui", "thread")).toEqual(["Popover clips"]);
+    expect(titles(snapshot, "#ui", "thread")).toEqual([]);
+    expect(titles(snapshot, "ui", "thread")).toEqual(["Popover clips"]);
   });
 });

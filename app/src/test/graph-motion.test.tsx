@@ -9,7 +9,6 @@ import {
   animatablePulses,
   isMotionEligible,
   motionAllowed,
-  packetDelays,
   playableUnblock,
   pruneSeen,
   pulsePacketPlan,
@@ -95,7 +94,6 @@ describe("motion eligibility", () => {
   });
 
   it("keeps an assumed but firm-less feature still, and an assumed basis moving", () => {
-    // `assumed` keeps the plan honest with a dashed outline; only a taint stops motion.
     expect(isMotionEligible(liveFeature({ basis: "assumed" }), ANCHOR)).toBe(true);
   });
 });
@@ -122,7 +120,6 @@ describe("pulse batches", () => {
     const seen = new Set<string>();
     expect(animatablePulses(changed({ batch: "time" }), seen, () => true).pulses).toEqual([]);
     expect(animatablePulses(changed({ batch: "rebuild" }), seen, () => true).pulses).toEqual([]);
-    // Those batches did not consume the ids either; only eligible motion does.
     expect(animatablePulses(changed({ batch: "sync" }), seen, () => true).pulses).toHaveLength(2);
   });
 
@@ -158,10 +155,6 @@ describe("pulse batches", () => {
     expect(seen.size).toBe(PULSE_MEMORY);
   });
 
-  it("staggers outgoing edges 90 ms apart", () => {
-    expect(packetDelays(3)).toEqual([0, PACKET_STAGGER_MS, PACKET_STAGGER_MS * 2]);
-    expect(packetDelays(0)).toEqual([]);
-  });
 });
 
 describe("packet plans", () => {
@@ -183,8 +176,6 @@ describe("packet plans", () => {
     expect(unblockPacketPlan(edges, "feature:ipc", ["feature:wake"])).toEqual([
       { from: "feature:ipc", to: "feature:wake", path: "M0 0", delay: 0 },
     ]);
-    // The pending decision node vanished from the refreshed graph: fall back to
-    // the edges that actually enter a released feature.
     expect(unblockPacketPlan(edges, "decision:ask", ["feature:wake"])).toEqual([
       { from: "feature:ipc", to: "feature:wake", path: "M0 0", delay: 0 },
       { from: "feature:other", to: "feature:wake", path: "M0 2", delay: PACKET_STAGGER_MS },

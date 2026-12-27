@@ -1,39 +1,28 @@
-/**
- * The demo budget, said in full: how long work has been in flight with no
- * delivered demo, which step that is, and what clears it. The clock itself is
- * the core's (`summary.budget.demo_gap_s`), and so is the step it runs for
- * (`summary.budget.demo_gap_node`).
- */
-
 import { tx } from "../i18n";
 import type { FeatureState, ProjectState } from "../api/types";
 import { lateText } from "./now";
-import { reviewWaiting } from "./project";
+import { isStale, reviewWaiting } from "./project";
 
-/** What an agent runs to deliver a demo. */
 export const DELIVER_COMMAND = "agendar deliver";
 
 export interface DemoGap {
   gapS: number;
   limitS: number;
-  /** At or past the limit: the project shows "No demo". */
   over: boolean;
-  /** The step the clock runs for, as the core names it, then the others like it by title. */
   steps: FeatureState[];
-  /** Nothing is in progress: the steps are delivered and wait for a review. */
   review: boolean;
 }
 
-/** Null while no work is in flight (the clock reads zero). */
 export function demoGap(project: ProjectState): DemoGap | null {
   const gapS = project.summary.budget.demo_gap_s;
   const limitS = project.policy.value.budget.max_demo_gap_s;
   if (gapS <= 0 || limitS <= 0) return null;
   const features = Object.values(project.features);
   const byTitle = (list: FeatureState[]) => [...list].sort((a, b) => a.title.localeCompare(b.title));
-  const doing = features.filter((feature) => feature.progress === "doing");
+  const doing = features.filter((feature) => feature.progress === "doing" && !isStale(feature));
   const node = project.summary.budget.demo_gap_node;
-  const named = node ? project.features[node] : undefined;
+  const core = node ? project.features[node] : undefined;
+  const named = core && !isStale(core) ? core : undefined;
   const review = !named && doing.length === 0;
   let steps: FeatureState[] = [];
   if (named) {
@@ -41,16 +30,15 @@ export function demoGap(project: ProjectState): DemoGap | null {
   } else if (review) {
     const waiting = reviewWaiting(project);
     steps = byTitle(features.filter((feature) => feature.progress === "done" && waiting.has(feature.node)));
+    if (!steps.length) return null;
   }
   return { gapS, limitS, over: gapS >= limitS, steps, review };
 }
 
-/** "No demo for 5h (limit 4h)". */
 export function demoGapWhat(gap: DemoGap): string {
   return tx("gap.what", { d: lateText(gap.gapS), limit: lateText(gap.limitS) });
 }
 
-/** A step title short enough for one line. */
 const TITLE_MAX = 40;
 
 function shortTitle(title: string): string {
@@ -58,7 +46,6 @@ function shortTitle(title: string): string {
   return chars.length <= TITLE_MAX ? title : `${chars.slice(0, TITLE_MAX - 1).join("").trimEnd()}…`;
 }
 
-/** "Search index is started, not delivered"; empty when the board names no step. */
 export function demoGapWho(gap: DemoGap): string {
   const first = gap.steps[0];
   if (!first) return "";
@@ -68,12 +55,14 @@ export function demoGapWho(gap: DemoGap): string {
   return more > 0 ? tx(`gap.${kind}.other`, { x, n: more }) : tx(`gap.${kind}.one`, { x });
 }
 
-/** "Clears when the agent runs agendar deliver." */
 export function demoGapClear(gap: DemoGap): string {
-  return gap.review ? tx("gap.clear.review") : tx("gap.clear.deliver", { cmd: DELIVER_COMMAND });
+  return gap.review ? tx("gap.clear.review") : tx("gap.clear.deliver");
 }
 
-/** The whole line, for a tooltip or a description. */
+export function demoGapHint(gap: DemoGap): string | undefined {
+  return gap.review ? undefined : tx("gap.hint", { cmd: DELIVER_COMMAND });
+}
+
 export function demoGapLine(gap: DemoGap): string {
   const who = demoGapWho(gap);
   const clear = demoGapClear(gap);

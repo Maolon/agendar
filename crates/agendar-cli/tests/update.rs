@@ -1,6 +1,3 @@
-//! `agendar update --check` against a loopback stand-in for the GitHub API, and
-//! `agendar status` reading only the cache. No test reaches the network.
-
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
@@ -15,11 +12,8 @@ use support::{CliEnv, expect_error, expect_success};
 const FIXTURE: &str = include_str!("../../agendar-core/tests/fixtures/github-release-latest.json");
 const ETAG: &str = "W/\"fixture-1\"";
 
-/// The header lines of every request a stand-in server answered.
 type Seen = Arc<Mutex<Vec<Vec<String>>>>;
 
-/// Serve `connections` requests: the fixture with an ETag, or 304 when the
-/// request sends that ETag back. Every request's header lines are recorded.
 fn serve(connections: usize) -> (String, Seen, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let url = format!(
@@ -66,7 +60,6 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Vec<String>>>) {
     stream.write_all(response.as_bytes()).expect("respond");
 }
 
-/// Run with the endpoint override and no proxy, so loopback stays loopback.
 fn run(env: &CliEnv, args: &[&str], vars: &[(&str, &str)]) -> std::process::Output {
     let mut command = env.command();
     for key in [
@@ -123,7 +116,6 @@ fn update_check_reports_the_latest_release_and_revalidates_with_its_etag() {
     assert_eq!(data["notes"], "## Features\n\n* update detection");
     let release = Channel::of_build() == Channel::Release;
     assert_eq!(data["channel"], if release { "release" } else { "dev" });
-    // A test build is a dev build: never told to update, whatever the version.
     assert_eq!(
         data["available"],
         release
@@ -164,7 +156,6 @@ fn status_reads_the_cached_check_and_never_the_network() {
     );
     server.join().expect("server");
 
-    // A listener that fails the test if anything connects to it.
     let trap = TcpListener::bind("127.0.0.1:0").expect("bind trap");
     let trap_url = format!(
         "http://127.0.0.1:{}/latest",
@@ -185,7 +176,6 @@ fn status_reads_the_cached_check_and_never_the_network() {
 #[test]
 fn an_unreachable_server_is_a_retryable_io_error_and_keeps_no_cache() {
     let env = CliEnv::new("demo");
-    // Bind then drop: nothing listens on this port any more.
     let port = TcpListener::bind("127.0.0.1:0")
         .expect("bind")
         .local_addr()

@@ -1,3 +1,4 @@
+import { Skeleton } from "./Skeleton";
 import { tx } from "../i18n";
 import { useState } from "react";
 import type { Demo, DiffDemoBody } from "../api/types";
@@ -6,15 +7,10 @@ import { diffBody, parseHunks, shortSha, splitPath, type DiffHunk, type DiffLine
 import { clipQuote, diffLineLabel, diffPins, type DemoComments } from "../state/comments";
 import { CommentBox, PastNotes, Pins } from "./Comments";
 
-/** A hunk longer than this collapses its middle. */
 const COLLAPSE_OVER = 40;
 const HEAD = 20;
 const TAIL = 12;
 
-/**
- * The core of a commit's diff: only the hunks the agent picked, cut verbatim by
- * the CLI, each with the agent's reason. Lines are escaped text children.
- */
 export function DiffDemoView({
   project,
   demo,
@@ -43,7 +39,7 @@ export function DiffDemoView({
         <span className="diff-chip">{tx("demo.diff.verbatim")}</span>
       </div>
       {view.phase === "loading" ? (
-        <p className="muted-note">{tx("demo.diff.reading")}</p>
+        <Skeleton shape="text" label={tx("demo.diff.reading")} />
       ) : view.phase === "error" || view.text === undefined ? (
         <p className="muted-note" role="note">
           {view.message ?? tx("demo.diff.failed")}
@@ -65,7 +61,6 @@ function Hunks({
   hunks: DiffHunk[];
   comments?: DemoComments;
 }) {
-  // One open comment box per diff: "<hunk>:<row>".
   const [draft, setDraft] = useState<string | null>(null);
   return (
     <>
@@ -98,7 +93,6 @@ function Hunks({
 
 interface LineComments {
   path: string;
-  /** This hunk's key in the diff's draft id. */
   id: string;
   comments?: DemoComments;
   draft: string | null;
@@ -107,7 +101,6 @@ interface LineComments {
 
 function HunkLines({ hunk, ...line }: { hunk: DiffHunk } & LineComments) {
   const [open, setOpen] = useState(false);
-  // A sent-back version never folds a line that carries a comment.
   const commented =
     line.comments?.past !== undefined &&
     hunk.lines.slice(HEAD, hunk.lines.length - TAIL).some((row) => {
@@ -143,7 +136,6 @@ function HunkLines({ hunk, ...line }: { hunk: DiffHunk } & LineComments) {
 
 const MARK: Record<DiffLine["kind"], string> = { add: "+", del: "-", ctx: " ", note: "" };
 
-/** The side and number a comment on this row points at; a context line counts as new. */
 function rowAnchor(line: DiffLine): { side: "old" | "new"; number: number } | null {
   if (line.kind === "del" && line.old !== undefined) return { side: "old", number: line.old };
   if ((line.kind === "add" || line.kind === "ctx") && line.new !== undefined) {

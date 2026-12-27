@@ -15,11 +15,6 @@ interface CorrectionsProps {
   onRefresh?: (() => void) | undefined;
 }
 
-/**
- * One line per project when the board corrected any step: "3 corrected",
- * opening the list with each one's reason and the owner's actions (open an
- * abandoned step's details, send an accepted delivery back).
- */
 export function Corrections({ project, anchor, canMutate, onOpenNeed, onRefresh }: CorrectionsProps) {
   const steps = correctedSteps(project, project.needs_you);
   if (!steps.length) return null;
@@ -70,7 +65,6 @@ function SendBackInline({ delivery, onRefresh }: { delivery: DeliveryState; onRe
   );
 }
 
-/** The reason and one Send back: a later send-back outranks the accept. */
 function SendBackForm({ delivery, onDone }: { delivery: DeliveryState; onDone: () => void }) {
   const client = useClient();
   const [note, setNote] = useState("");

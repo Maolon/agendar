@@ -1,12 +1,19 @@
+import { formatDurationCompact } from "../state/agentsAnalytics";
+import { amount } from "../api/resources";
+import { word as w } from "../components/DecisionPoints";
+import { crossfade } from "../motion/crossfade";
 import { tx } from "../i18n";
 import { shortcut } from "../state/shortcut";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStageEntry } from "../motion/ViewStage";
+import { PresenceSurface } from "../motion";
 import { errorCode } from "../api/client";
 import { formatAgo, newRequestId } from "../api/format";
 import { useClient } from "../api/store";
 import type {
   BlobRef,
   DeliveryState,
+  Demo,
   NeedsYouItem,
   ProjectState,
   ReviewAnchor,
@@ -14,19 +21,22 @@ import type {
 } from "../api/types";
 import { featureNodeId, indexGraph, reviewNodeId, reviewUnblockText } from "../graph/traversal";
 import { CheckPanel } from "../components/Checks";
-import { DemoView } from "../components/Demo";
-import { DisclosureView } from "../components/Disclosure";
+import { CommentList } from "../components/Comments";
+import { DemoTabs, DemoView, demoTabIds, useScreenshotGallery } from "../components/Demo";
+import { DisclosureCaveats, DisclosureProven } from "../components/Disclosure";
 import { Icon } from "../components/Icon";
 import { NeedSnooze } from "../components/NeedSnooze";
 import { ProjectAvatar } from "../components/ProjectAvatar";
-import { ReportPanel } from "../components/Report";
+import { ReportPanel, isMarkdownBlob } from "../components/Report";
 import { SendBack, sendBackLabel } from "../components/SendBack";
 import { NewTag, PreviousVersion, SameDemo, SinceSendBack } from "../components/SinceSendBack";
 import { MAX_COMMENTS, type DemoComments } from "../state/comments";
 import {
   checkProposals,
-  criterionFor,
+  demoBlob,
   dependents,
+  disclosureCounts,
+  isHtmlBlob,
   provenanceIcon,
   provenanceLabel,
   proposalKey,
@@ -35,7 +45,7 @@ import {
   ruleIdFrom,
 } from "../state/delivery";
 import { useProjectGraphs } from "../state/graph";
-import { compareDemos, compareDisclosure, redeliveryOf } from "../state/redelivery";
+import { compareDemos, compareDisclosure, demoLabel, redeliveryOf } from "../state/redelivery";
 import { ruleRevision } from "../state/hash";
 
 interface DeliveryProps {
@@ -48,7 +58,6 @@ interface DeliveryProps {
   onSendBackOpen: (open: boolean) => void;
   onResolved: (message: string) => void;
   onRefresh: () => void;
-  /** Cmd/Ctrl-Enter target owned by this view. */
   primaryRef?: { current: (() => void) | null };
 }
 
@@ -57,13 +66,22 @@ interface DeliveryError {
   hint?: string;
 }
 
-/**
- * Delivery review. Read-only evidence first: the demo,
- * each receipt criterion with its provenance, and the three disclosure columns.
- * Accept and Send back commit exactly one `review_delivery` against the delivery
- * revision this view rendered; a stale revision shows a refreshed contradiction
- * and requires another deliberate click.
- */
+function titleParts(key: "dl.title" | "dl.title_review"): { before: string; lead: string; trail: string; after: string } {
+  const mark = "\u0001";
+  const [head = "", tail = ""] = tx(key, { x: mark }).split(mark);
+  const before = head.trimEnd();
+  const after = tail.trimStart();
+  return { before, lead: head.slice(before.length), trail: tail.slice(0, tail.length - after.length), after };
+}
+
+function tabLabel(demo: Demo): string {
+  if (demo.kind !== "cli_transcript") return demoLabel(demo);
+  const blob = demoBlob(demo);
+  if (isHtmlBlob(blob)) return tx("demo.html.label");
+  if (isMarkdownBlob(blob)) return tx("demo.md.label");
+  return demoLabel(demo);
+}
+
 export function Delivery({
   project,
   delivery,
@@ -80,13 +98,9 @@ export function Delivery({
   const [pending, setPending] = useState<"accept" | "send_back" | null>(null);
   const [error, setError] = useState<DeliveryError | null>(null);
   const [report, setReport] = useState<{ blob: BlobRef; title: string } | null>(null);
-  // The previous version, open; `open` is the send-back comment it opened on.
   const [previous, setPrevious] = useState<{ open: number | null } | null>(null);
-  // Comments pinned to lines and areas of the demos, in the order placed.
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const acceptRequest = useRef<string | null>(null);
-  // The review is durable once the command resolves; the snapshot that moves
-  // this page on may arrive later. Until then the reviewed revision stays shut.
   const [reviewed, setReviewed] = useState<string | null>(null);
   const live = canMutate && reviewed !== delivery.revision;
   const sendBackRequest = useRef<string | null>(null);
@@ -99,12 +113,38 @@ export function Delivery({
     ? project.decisions[receipt.ask]?.card.report
     : undefined;
   const proposals = checkProposals(delivery);
-  // A redelivery after a send-back opens on what changed since.
+  const disclosed = disclosureCounts(delivery.disclosure);
+  const caveats = [
+    disclosed.unproven ? tx("dl.caveat.unproven", { n: disclosed.unproven }) : "",
+    disclosed.faked ? tx("dl.caveat.faked", { n: disclosed.faked }) : "",
+  ].filter(Boolean);
+  const guarded = caveats.length > 0;
+  const caveatsRef = useRef<HTMLElement | null>(null);
+  const [flash, setFlash] = useState(false);
+  const showCaveats = () => {
+    caveatsRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    setFlash(true);
+  };
+  useEffect(() => {
+    if (!flash) return;
+    const timer = window.setTimeout(() => setFlash(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [flash]);
   const redelivery = redeliveryOf(project, delivery);
   const demoDelta = redelivery ? compareDemos(delivery.demos, redelivery.previous.demos) : null;
   const disclosureDelta = redelivery
     ? compareDisclosure(delivery.disclosure, redelivery.previous.disclosure)
     : undefined;
+  const firstChanged = (): number => {
+    const at = demoDelta ? demoDelta.marks.findIndex((mark) => mark !== "same") : 0;
+    return at > 0 ? at : 0;
+  };
+  const [shown, setShown] = useState(firstChanged);
+  const active = shown < delivery.demos.length ? shown : 0;
+  const tabbed = delivery.demos.length > 1;
+  const activePanel = useRef<HTMLDivElement>(null);
+  useStageEntry(activePanel, String(active), "tab");
+  const tabBase = `dl-${delivery.id}`;
   const graphs = useProjectGraphs(client, [slug], anchor);
   const graph = graphs[slug];
   const graphIndex = useMemo(() => (graph ? indexGraph(graph) : null), [graph]);
@@ -122,16 +162,10 @@ export function Delivery({
       (node) => project.features[node]?.title ?? node,
     );
 
-  useEffect(() => {
-    setComments([]);
-    setPrevious(null);
-  }, [delivery.id]);
-
   const addComment = useCallback((anchor: ReviewAnchor, text: string): void => {
     setComments((list) => (list.length >= MAX_COMMENTS ? list : [...list, { anchor, text }]));
   }, []);
 
-  // A changed list is a new send-back request.
   const removeComment = useCallback((index: number): void => {
     sendBackRequest.current = null;
     setComments((list) => list.filter((_, at) => at !== index));
@@ -141,6 +175,16 @@ export function Delivery({
     sendBackRequest.current = null;
     setComments((list) => list.map((comment, at) => (at === index ? { ...comment, text } : comment)));
   }, []);
+
+  const shots = useScreenshotGallery(slug, delivery.demos, demoComments);
+  const closeShots = shots.close;
+
+  useEffect(() => {
+    setComments([]);
+    setPrevious(null);
+    setShown(firstChanged());
+    closeShots();
+  }, [delivery.id]);
 
   function demoComments(index: number): DemoComments {
     return {
@@ -165,7 +209,6 @@ export function Delivery({
 
   const commented = comments.length > 0;
   const accept = useCallback((): void => {
-    // Accepting would drop the comments: remove them first.
     if (!live || pending || commented) return;
     void (async () => {
       setPending("accept");
@@ -192,8 +235,6 @@ export function Delivery({
     })();
   }, [live, client, commented, delivery.id, delivery.name, delivery.revision, onRefresh, onResolved, pending]);
 
-  // Cmd/Ctrl-Enter runs the primary action from anywhere in this view: accept,
-  // or with comments open the send-back form.
   useEffect(() => {
     if (!primaryRef) return;
     primaryRef.current = commented ? () => onSendBackOpen(true) : accept;
@@ -227,8 +268,6 @@ export function Delivery({
         sendBackRequest.current = null;
         setReviewed(delivery.revision);
         setComments([]);
-        // The house rule is a separate `set_rule` event after the review
-        // (the brief's path); the review itself already recorded the note.
         let ruleSaved = false;
         let ruleProblem: string | null = null;
         if (saveRule) {
@@ -268,256 +307,353 @@ export function Delivery({
     })();
   }
 
+  const title = titleParts(delivery.receipt ? "dl.title" : "dl.title_review");
+  const usage = project.stats?.delivery_usage?.[delivery.id];
+  const canEdit = live && pending === null;
+
   return (
-    <div className="view">
-      <div className="crumb">
-        <ProjectAvatar glyph={project.summary.glyph} size="sm" project={project.summary} />
-        <span>{slug}</span>
-        <span className="sep">›</span>
-        <Icon name="flag" className="c3" />
-        <span>{slice}</span>
-        <NeedSnooze id={need.id} />
-      </div>
-      <h1 className="h">
-        {delivery.receipt
-          ? tx("dl.title", { x: delivery.name })
-          : tx("dl.title_review", { x: delivery.name })}
-      </h1>
-      <div className="strip">
-        <div className="l">
-          <Icon name="package" className="c2" />
-          <span>
-            <b>{reviewLabel(delivery.review)}</b>
-            {need.since ? ` · ${formatAgo(need.since, anchor)}` : ""}
-          </span>
-        </div>
-        {delivery.criteria.length ? (
-          <div className="r">
-            <span>
-              {delivery.criteria.length === 1
-                ? tx("dl.criterion.one")
-                : tx("dl.criterion.other", { n: delivery.criteria.length })}
-            </span>
-          </div>
-        ) : null}
-      </div>
-      {unblocks.length ? (
-        <div className="unblocks">
-          <Icon name="git-branch" />
-          <span>{tx("dl.unblocks", { list: unblocks.join(", ") })}</span>
-        </div>
-      ) : null}
-      {receipt ? (
-        <p className="lede">
-          {tx("dl.asked_pre")}<b>{receipt.chose.label}</b>
-          {tx("dl.asked_post")}
-        </p>
-      ) : null}
-
-      {redelivery ? (
-        <SinceSendBack
-          delivery={delivery}
-          redelivery={redelivery}
-          anchor={anchor}
-          onOpenPrevious={(comment) => setPrevious({ open: comment ?? null })}
-        />
-      ) : null}
-
-      {delivery.demos.map((demo, index) => {
-        const view = (
-          <DemoView
-            key={`${delivery.id}-demo-${index}`}
-            project={slug}
-            demo={demo}
-            comments={demoComments(index)}
-          />
-        );
-        const mark = demoDelta?.marks[index];
-        if (mark === "same") {
-          return (
-            <SameDemo key={`${delivery.id}-same-${index}`} demo={demo}>
-              {view}
-            </SameDemo>
-          );
-        }
-        if (mark === "new") {
-          return (
-            <div className="rd-demo-new" key={`${delivery.id}-new-${index}`}>
-              <NewTag />
-              {view}
-            </div>
-          );
-        }
-        return view;
-      })}
-      {demoDelta?.dropped ? (
-        <p className="muted-note">
-          {demoDelta.dropped === 1
-            ? tx("rd.dropped.one")
-            : tx("rd.dropped.other", { n: demoDelta.dropped })}
-        </p>
-      ) : null}
-
-      {delivery.criteria.length ? (
-        <div className="crit" role="list" aria-label={tx("dl.criteria_label")}>
-          {delivery.criteria.map((entry) => {
-            const icon = provenanceIcon(entry.provenance);
-            return (
-              <div className="crit-row" role="listitem" key={entry.criterion.id}>
-                <span className={icon === "eye" ? "crit-ic" : "crit-ic c2"}>
-                  <Icon name={icon} />
+    <div className="view dl-view">
+      <div className="dl-desk">
+        <div className="dl-main">
+          <header className="dl-head">
+            <div className="crumb dl-crumb">
+              <ProjectAvatar glyph={project.summary.glyph} size="sm" project={project.summary} />
+              <span className="dl-crumb-t">{slug}</span>
+              <span className="sep">›</span>
+              <Icon name="flag" className="c3" />
+              <span className="dl-crumb-t">{slice}</span>
+              <span className="dl-crumb-end">
+                <span className="dl-status">
+                  <Icon name="package" />
+                  <b>{reviewLabel(delivery.review)}</b>
+                  {need.since ? ` · ${formatAgo(need.since, anchor)}` : ""}
                 </span>
-                <span className="crit-text">
-                  <span className={entry.provenance === "not_proven_yet" ? "muted" : undefined}>
-                    {entry.criterion.text}
-                  </span>
-                  <span className="crit-meta">
-                    {provenanceLabel(entry.provenance)}
-                    {entry.agent_result === "passed"
-                      ? tx("dl.agent_passed")
-                      : entry.agent_result === "failed"
-                        ? tx("dl.agent_failed")
-                        : tx("dl.agent_unproven")}
-                    {entry.seen_result ? tx("dl.app_observed", { r: entry.seen_result }) : ""}
-                  </span>
-                  {entry.conflict ? (
-                    <span className="crit-conflict">
-                      <Icon name="alert-triangle" className="c2" />
-                      {tx("dl.conflict")}
+                <NeedSnooze id={need.id} />
+              </span>
+            </div>
+            <h1 className="h dl-h">
+              {title.before ? <span className="dl-tail">{title.before}</span> : null}
+              {title.lead}
+              <span className="dl-name">{delivery.name}</span>
+              {title.trail}
+              {title.after ? <span className="dl-tail">{title.after}</span> : null}
+            </h1>
+            {usage && <details className="res-delivery">
+              <summary>{w("Attempt elapsed and reported use","本次执行耗时和已报告用量","本次執行耗時和已報告用量")}</summary>
+              <p>{w("First delivery","首次交付")} · {formatDurationCompact(usage.first_ms)}
+                {usage.accepted_ms != null && <> · {w("Accepted","验收","驗收")} · {formatDurationCompact(usage.accepted_ms)}</>}
+              </p>
+              {Object.entries(usage.actual).map(([key,value])=>{
+                const r=project.resources?.[key];
+                return r && <p key={key}>{r.label} · {key} · {amount(value,usage.units?.[key] ?? r.unit)}</p>;
+              })}
+              <small>{w("Includes waits. Only explicitly attributed use is shown. Coverage may be partial.","含等待。只显示明确归因的用量，覆盖可能不完整。","含等待。只顯示明確歸因的用量，涵蓋範圍可能不完整。")}</small>
+            </details>}
+            {unblocks.length ? (
+              <div className="unblocks">
+                <Icon name="git-branch" />
+                <span>{tx("dl.unblocks", { list: unblocks.join(", ") })}</span>
+              </div>
+            ) : null}
+          </header>
+
+          {redelivery ? (
+            <SinceSendBack
+              delivery={delivery}
+              redelivery={redelivery}
+              anchor={anchor}
+              onOpenPrevious={(comment) => setPrevious({ open: comment ?? null })}
+            />
+          ) : null}
+
+          {delivery.demos.length || demoDelta?.dropped ? (
+            <div className="dl-canvas" data-tabs={tabbed ? "" : undefined}>
+              {tabbed ? (
+                <DemoTabs
+                  base={tabBase}
+                  demos={delivery.demos}
+                  active={active}
+                  onSelect={(index) => index !== active && crossfade("demo", () => setShown(index))}
+                  label={tabLabel}
+                  tag={(index) => (demoDelta?.marks[index] === "new" ? <NewTag /> : null)}
+                />
+              ) : null}
+              {delivery.demos.map((demo, index) => {
+                const view = (
+                  <DemoView
+                    project={slug}
+                    demo={demo}
+                    comments={demoComments(index)}
+                    onOpenScreenshot={shots.open(index)}
+                    fill
+                  />
+                );
+                const mark = demoDelta?.marks[index];
+                const ids = demoTabIds(tabBase, index);
+                return (
+                  <div
+                    key={`${delivery.id}-demo-${index}`}
+                    className="dl-panel"
+                    ref={index === active ? activePanel : undefined}
+                    data-active={index === active ? "" : undefined}
+                    {...(tabbed ? { role: "tabpanel", id: ids.panel, "aria-labelledby": ids.tab } : {})}
+                  >
+                    {mark === "same" ? (
+                      <SameDemo demo={demo}>{view}</SameDemo>
+                    ) : mark === "new" ? (
+                      <div className="rd-demo-new">
+                        <NewTag />
+                        {view}
+                      </div>
+                    ) : (
+                      view
+                    )}
+                  </div>
+                );
+              })}
+              {demoDelta?.dropped ? (
+                <p className="muted-note">
+                  {demoDelta.dropped === 1
+                    ? tx("rd.dropped.one")
+                    : tx("rd.dropped.other", { n: demoDelta.dropped })}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <aside className="dl-rail" aria-label={tx("dl.rail")}>
+          <div className="dl-rail-body">
+            {receipt || delivery.criteria.length || cardReport ? (
+              <section className="rc">
+                <div className="rc-h">
+                  <span>{receipt ? tx("dl.asked_h") : tx("dl.criteria_label")}</span>
+                  {delivery.criteria.length ? (
+                    <span className="rc-n">
+                      {delivery.criteria.length === 1
+                        ? tx("dl.criterion.one")
+                        : tx("dl.criterion.other", { n: delivery.criteria.length })}
                     </span>
                   ) : null}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
+                </div>
+                <div className="rc-card">
+                  {receipt ? <div className="rc-chose">{receipt.chose.label}</div> : null}
+                  {delivery.criteria.length ? (
+                    <div className="crit" role="list" aria-label={tx("dl.criteria_label")}>
+                      {delivery.criteria.map((entry) => {
+                        const icon = provenanceIcon(entry.provenance);
+                        const checks = proposals.filter((proposal) => proposal.criterion === entry.criterion.id);
+                        return (
+                          <div className="crit-item" role="listitem" key={entry.criterion.id}>
+                            <div className="crit-row">
+                              <span className={icon === "eye" ? "crit-ic" : "crit-ic c2"}>
+                                <Icon name={icon} />
+                              </span>
+                              <span className="crit-text">
+                                <span className={entry.provenance === "not_proven_yet" ? "muted" : undefined}>
+                                  {entry.criterion.text}
+                                </span>
+                                <span className="crit-meta">
+                                  {provenanceLabel(entry.provenance)}
+                                  {entry.agent_result === "passed"
+                                    ? tx("dl.agent_passed")
+                                    : entry.agent_result === "failed"
+                                      ? tx("dl.agent_failed")
+                                      : tx("dl.agent_unproven")}
+                                  {entry.seen_result ? tx("dl.app_observed", { r: entry.seen_result }) : ""}
+                                </span>
+                                {entry.conflict ? (
+                                  <span className="crit-conflict">
+                                    <Icon name="alert-triangle" className="c2" />
+                                    {tx("dl.conflict")}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </div>
+                            {checks.map((proposal) => (
+                              <CheckPanel
+                                key={`${delivery.id}:${proposalKey(proposal)}`}
+                                project={slug}
+                                delivery={delivery}
+                                criterion={entry}
+                                proposal={proposal}
+                                canMutate={canMutate}
+                                onRefresh={onRefresh}
+                              />
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  {cardReport ? (
+                    <div className="rc-foot">
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setReport({ blob: cardReport, title: tx("dl.report_title", { x: delivery.name }) })}
+                      >
+                        <Icon name="file-text" />
+                        {tx("dl.read_report")}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            ) : null}
 
-      {proposals.map((proposal) => {
-        const criterion = criterionFor(delivery, proposal.criterion);
-        if (!criterion) return null;
-        return (
-          <CheckPanel
-            key={`${delivery.id}:${proposalKey(proposal)}`}
-            project={slug}
-            delivery={delivery}
-            criterion={criterion}
-            proposal={proposal}
-            canMutate={canMutate}
-            onRefresh={onRefresh}
-          />
-        );
-      })}
+            <DisclosureCaveats
+              disclosure={delivery.disclosure}
+              delta={disclosureDelta}
+              innerRef={caveatsRef}
+              flash={flash}
+            />
+            <DisclosureProven disclosure={delivery.disclosure} delta={disclosureDelta} collapsible />
+          </div>
 
-      <DisclosureView disclosure={delivery.disclosure} delta={disclosureDelta} />
-
-      {cardReport ? (
-        <div className="acts" style={{ justifyContent: "flex-start" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setReport({ blob: cardReport, title: tx("dl.report_title", { x: delivery.name }) })}
-          >
-            <Icon name="file-text" />
-            {tx("dl.read_report")}
-          </button>
-        </div>
-      ) : null}
-
-      {error ? (
-        <div className="alert" role="alert">
-          <Icon name="alert-triangle" />
-          <span className="body">
-            <span>{error.message}</span>
-            {error.hint ? <span className="hint">{error.hint}</span> : null}
-          </span>
-        </div>
-      ) : null}
-
-      {sendBackOpen ? (
-        <SendBack
-          project={slug}
-          pending={pending === "send_back"}
-          error={error}
-          comments={comments}
-          demos={delivery.demos}
-          onRemoveComment={removeComment}
-          onSubmit={sendBack}
-          onCancel={() => onSendBackOpen(false)}
-        />
-      ) : (
-        // Pinned to the bottom like a decision's answer: Accept and Send back
-        // stay in reach below long demos and disclosures.
-        <div className="acts dc-acts">
-          {commented ? (
-            <>
-              {/* A disabled button shows no tooltip of its own in every engine. */}
-              <span className="btn-wrap" title={tx("cm.accept_blocked")}>
-                <button type="button" className="btn" disabled aria-describedby={`accept-blocked-${delivery.id}`}>
-                  <Icon name="check" />
-                  {tx("dl.accept_x", { x: delivery.name })}
-                </button>
-                <span id={`accept-blocked-${delivery.id}`} className="sr-only">
-                  {tx("cm.accept_blocked")}
-                </span>
+          <div className={sendBackOpen ? "dl-rail-foot sending" : "dl-rail-foot"}>
+            {sendBackOpen ? (
+              <SendBack
+                project={slug}
+                pending={pending === "send_back"}
+                error={error}
+                comments={comments}
+                demos={delivery.demos}
+                onRemoveComment={removeComment}
+                onSubmit={sendBack}
+                onCancel={() => onSendBackOpen(false)}
+              />
+            ) : (
+              <>
+                {commented ? (
+                  <section className="dl-mine">
+                    <div className="rc-h">
+                      <span>{tx("cm.mine")}</span>
+                      <span className="rc-n">{comments.length}</span>
+                    </div>
+                    <CommentList
+                      comments={comments}
+                      demos={delivery.demos}
+                      disabled={!canEdit}
+                      onRemove={removeComment}
+                    />
+                  </section>
+                ) : null}
+                {error ? (
+                  <div className="alert" role="alert">
+                    <Icon name="alert-triangle" />
+                    <span className="body">
+                      <span>{error.message}</span>
+                      {error.hint ? <span className="hint">{error.hint}</span> : null}
+                    </span>
+                  </div>
+                ) : null}
+                {guarded ? (
+                  <button
+                    type="button"
+                    className="dl-caveat"
+                    data-testid="accept-caveat"
+                    title={tx("dl.caveat.title")}
+                    onClick={showCaveats}
+                  >
+                    <Icon name="alert-triangle" />
+                    {caveats.join(" · ")}
+                  </button>
+                ) : null}
+                <div className={commented ? "dl-verdict stack" : "dl-verdict"}>
+                  {commented ? (
+                    <>
+                      <span className="btn-wrap" title={tx("cm.accept_blocked")}>
+                        <button
+                          type="button"
+                          className="btn"
+                          data-accept
+                          disabled
+                          aria-label={tx("dl.accept_x", { x: delivery.name })}
+                          aria-describedby={`accept-blocked-${delivery.id}`}
+                        >
+                          <Icon name="check" />
+                          {tx("dl.accept")}
+                        </button>
+                        <span id={`accept-blocked-${delivery.id}`} className="sr-only">
+                          {tx("cm.accept_blocked")}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => onSendBackOpen(true)}
+                        disabled={!canEdit}
+                      >
+                        <Icon name="refresh-cw" />
+                        {sendBackLabel(comments.length)}
+                        <kbd>{shortcut("mod+enter")}</kbd>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onSendBackOpen(true)}
+                        disabled={!canEdit}
+                      >
+                        {tx("dl.send_back_open")}
+                      </button>
+                      <button
+                        type="button"
+                        className={guarded ? "btn" : "btn primary"}
+                        data-accept
+                        aria-label={tx("dl.accept_x", { x: delivery.name })}
+                        aria-describedby={guarded ? `accept-caveat-${delivery.id}` : undefined}
+                        aria-busy={pending === "accept" || undefined}
+                        onClick={accept}
+                        disabled={!canEdit}
+                      >
+                        <Icon name="check" />
+                        <span className="dl-accept-label" data-busy-label={tx("dl.accepting")}>
+                          <span>{pending === "accept" ? tx("dl.accepting") : tx("dl.accept")}</span>
+                        </span>
+                        <kbd>{shortcut("mod+enter")}</kbd>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+            {guarded ? (
+              <span id={`accept-caveat-${delivery.id}`} className="sr-only">
+                {`${caveats.join(" · ")}. ${tx("dl.caveat.title")}`}
               </span>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => onSendBackOpen(true)}
-                disabled={!live || pending !== null}
-              >
-                <Icon name="refresh-cw" />
-                {sendBackLabel(comments.length)}
-                <kbd>{shortcut("mod+enter")}</kbd>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onSendBackOpen(true)}
-                disabled={!live || pending !== null}
-              >
-                {tx("dl.send_back_open")}
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={accept}
-                disabled={!live || pending !== null}
-              >
-                <Icon name="check" />
-                {pending === "accept" ? tx("dl.accepting") : tx("dl.accept_x", { x: delivery.name })}
-                <kbd>{shortcut("mod+enter")}</kbd>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      {!canMutate ? (
-        <p className="muted-note">{tx("dl.disabled")}</p>
-      ) : null}
+            ) : null}
+            {!canMutate ? <p className="muted-note dl-hint">{tx("dl.disabled")}</p> : null}
+          </div>
+        </aside>
+      </div>
 
-      {previous && redelivery ? (
-        <PreviousVersion
-          project={slug}
-          previous={redelivery.previous}
-          note={redelivery.note}
-          open={previous.open}
-          onClose={() => setPrevious(null)}
-        />
-      ) : null}
+      <PresenceSurface open={Boolean(previous && redelivery)} preset="modal" panelSelector=".rd-prev" portal>
+        {previous && redelivery ? (
+          <PreviousVersion
+            project={slug}
+            previous={redelivery.previous}
+            note={redelivery.note}
+            open={previous.open}
+            onClose={() => setPrevious(null)}
+          />
+        ) : null}
+      </PresenceSurface>
 
-      {report ? (
-        <ReportPanel
-          project={slug}
-          blob={report.blob}
-          title={report.title}
-          onClose={() => setReport(null)}
-        />
-      ) : null}
+      <PresenceSurface open={report !== null} preset="panel" panelSelector=".report" portal>
+        {report ? (
+          <ReportPanel
+            project={slug}
+            blob={report.blob}
+            title={report.title}
+            onClose={() => setReport(null)}
+          />
+        ) : null}
+      </PresenceSurface>
+      {shots.viewer}
     </div>
   );
 }

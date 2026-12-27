@@ -1,0 +1,16 @@
+{
+  "format": "agendar-plugin-pack/1",
+  "plugin": {
+    "id": "fixture.standalone",
+    "version": "1.0.0",
+    "api": 1,
+    "slots": { "studio.actors": 1 },
+    "entry": "plugin/main.mjs",
+    "files": {
+      "plugin/main.mjs": "269f89a1ea9777f7f29bcfcd26ca70349c43159f9d715f19198da7cf022d9946"
+    },
+    "capabilities": ["webgl2"],
+    "name": "Standalone checker",
+    "built_by": "agendar-plugin-kit 1.0.0"
+  }
+}

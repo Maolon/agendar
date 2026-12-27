@@ -1,4 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
+import { DisclosureMotion } from "../motion";
 import { Icon } from "./Icon";
 
 interface FoldProps {
@@ -6,11 +7,6 @@ interface FoldProps {
   children: ReactNode;
 }
 
-/**
- * Collapsed-by-default disclosure. The toggle is a real button that reports
- * `aria-expanded` and controls its panel; the panel is `hidden` until opened so
- * screen readers and keyboard focus skip it while it is closed.
- */
 export function Fold({ title, children }: FoldProps) {
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -27,9 +23,9 @@ export function Fold({ title, children }: FoldProps) {
         <Icon name="chevron-right" className="fold-chevron" />
         <span>{title}</span>
       </button>
-      <div id={panelId} className="fold-panel" hidden={!open}>
+      <DisclosureMotion open={open} id={panelId} className="fold-panel m-disclosure">
         {children}
-      </div>
+      </DisclosureMotion>
     </div>
   );
 }

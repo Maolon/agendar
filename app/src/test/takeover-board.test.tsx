@@ -36,7 +36,7 @@ function snapshotWith(project: ProjectState, needs: Snapshot["needs"]): Snapshot
 }
 
 describe("a free step is open to any agent", () => {
-  it("keeps its row out of Needs you but openable from the stalled step", () => {
+  it("keeps its row out of Needs you but openable from the unattended step", () => {
     const project = makeProject("alpha", { features: { free: freeStep("free") } });
     const silent = makeNeed({ id: `rescue:silent:${ulid(1)}`, kind: "rescue", node: "free", unblocks: [] });
     const lost = makeNeed({ id: `rescue:lost:${ulid(2)}`, kind: "rescue", node: "other", unblocks: [] });
@@ -48,7 +48,8 @@ describe("a free step is open to any agent", () => {
     expect(activeNeeds(snapshot).map((need) => need.id)).toEqual([conflict.id]);
     const board = nowBoard(snapshot);
     expect(board.needs.map((row) => row.need.id)).toEqual([conflict.id]);
-    const step = board.stalled[0]!.steps.find((item) => item.feature.node === "free")!;
+    expect(board.stalled).toHaveLength(0);
+    const step = board.unattended[0]!.steps.find((item) => item.feature.node === "free")!;
     expect(step.agent).toBe("abandoned");
     expect(step.needId).toBe(silent.id);
   });

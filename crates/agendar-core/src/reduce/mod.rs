@@ -1,10 +1,3 @@
-//! Deterministic reducer orchestration: event-set resolution, the causal fold,
-//! and the final derived projections.
-//!
-//! `reduce` is pure: no clock reads, RNG, filesystem, database, host-specific pid
-//! facts or writes. The same event multiset and the same `as_of` produce
-//! byte-identical canonical state.
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,43 +8,52 @@ use crate::model::state::{
     ProjectState, ProjectSummary, Receipt, RuleState, SessionState, State, UNTOUCHED_AFTER_S,
     Variance, policy_revision, rule_revision,
 };
+use crate::model::state::{Lease, Phase};
 
 pub mod activity;
 pub mod assumptions;
 pub mod attention;
+pub mod audience;
 pub mod brief;
 pub mod budget;
 pub mod calibration;
 pub mod claim;
 pub mod decisions;
+mod delivery_usage;
 pub mod eta;
 pub mod evidence;
 pub mod forecast;
 pub mod graph;
+pub mod links;
+pub mod mail;
+pub mod mail_links;
 pub mod moot;
 pub mod motion;
 pub mod nudges;
+pub mod observed;
 pub mod order;
 pub mod ordering;
 pub mod plan;
+pub mod points;
 pub mod policy;
+pub mod resources;
 pub mod settle;
 pub mod snooze;
 pub mod stats;
 pub mod usage;
+pub mod usage_rollup;
+pub mod usage_sessions;
 pub mod waits;
+pub mod wake;
 
 pub use decisions::{AckFold, AskFold};
 pub use order::{
     CausalIndex, Resolution, VariantState, VariantStatus, resolve, resolve_with_quarantine,
 };
 
-/// Outcome of one replicated semantic check performed while folding.
 #[derive(Debug, Clone)]
 pub enum FoldNote {
-    /// The event is rejected: it must not fold and its descendants stay pending.
     Invalid(String),
-    /// The event is a legitimate historical fact without projection effect.
     History(String),
 }
 
@@ -65,13 +67,11 @@ impl FoldNote {
     }
 }
 
-/// Evaluation context: the only source of "now" for the reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReduceContext {
     pub as_of: UtcTime,
 }
 
-/// Read-only causal view used by fold helpers.
 pub struct CausalView<'a> {
     pub order_index: &'a BTreeMap<EventId, usize>,
     pub ancestors: &'a CausalIndex,
@@ -87,7 +87,6 @@ impl CausalView<'_> {
     }
 }
 
-/// Fold state of one project while events are applied in `O` order.
 #[derive(Debug)]
 pub struct ProjectFold {
     pub slug: ProjectSlug,
@@ -104,12 +103,18 @@ pub struct ProjectFold {
     pub last_event_ts: Option<UtcTime>,
     pub host_as_of: BTreeMap<HostId, UtcTime>,
     pub declaration_event: Option<EventId>,
-    /// Assumption receipts consumed by a choice that cited the attempt.
     pub assumed_by_attempt: BTreeMap<EventId, BTreeSet<EventId>>,
-    /// Published reports in O-order.
     pub reports: Vec<crate::model::state::ReportState>,
-    /// The latest event on each step and whether the owner wrote any.
     pub touches: BTreeMap<NodePath, plan::Touch>,
+    pub marks: Vec<claim::WorkMark>,
+    pub last_evidence_pulse: Option<UtcTime>,
+    pub observed: observed::ObservedFold,
+    pub resources: crate::model::Resources,
+    pub points: BTreeMap<EventId, crate::model::PointState>,
+    point_waits: BTreeMap<EventId, Vec<eta::WaitAsk>>,
+    pub mail: mail::MailFold,
+    pub wake: wake::WakeFold,
+    pub links: links::LinkFold,
 }
 
 impl ProjectFold {
@@ -132,6 +137,15 @@ impl ProjectFold {
             assumed_by_attempt: BTreeMap::new(),
             reports: Vec::new(),
             touches: BTreeMap::new(),
+            marks: Vec::new(),
+            last_evidence_pulse: None,
+            observed: observed::ObservedFold::default(),
+            resources: BTreeMap::new(),
+            points: BTreeMap::new(),
+            point_waits: BTreeMap::new(),
+            mail: mail::MailFold::default(),
+            wake: wake::WakeFold::default(),
+            links: links::LinkFold::default(),
         }
     }
 
@@ -162,9 +176,6 @@ impl ProjectFold {
         ));
     }
 
-    /// Record a replicated semantic outcome. Invalid events are reported to the
-    /// caller so eligibility can be recomputed; historical-only events keep
-    /// their diagnostic without changing projections.
     fn note(
         &mut self,
         event: &Event,
@@ -184,28 +195,21 @@ impl ProjectFold {
     }
 }
 
-/// Reduce one event multiset at one evaluation time.
 pub fn reduce(events: &[Event], ctx: &ReduceContext) -> State {
     reduce_with_resolution(events, ctx, None).state
 }
 
-/// A converged reduction plus the resolution that produced it.
 #[derive(Debug, Clone)]
 pub struct ReduceOutput {
     pub state: State,
     pub resolution: Resolution,
 }
 
-/// Calibration evidence gathered while folding one event set. It is not part of
-/// the convergent `State`; the reducer exposes it for tests and analytics that
-/// must see attempt samples even while a project is still ineligible.
 #[derive(Debug, Clone, Default)]
 pub struct ReduceReport {
     pub calibration: BTreeMap<ProjectSlug, calibration::Report>,
 }
 
-/// Reduce and also return the final resolution (the index persists its variant
-/// statuses, so it must observe the same semantic quarantine the state used).
 pub fn reduce_with_resolution(
     events: &[Event],
     ctx: &ReduceContext,
@@ -218,28 +222,19 @@ pub fn reduce_with_resolution(
     }
 }
 
-/// One reduction that keeps both resolutions of its event set.
 #[derive(Debug, Clone)]
 pub struct ReduceKept {
     pub state: State,
-    /// `resolve(events)`: what [`reduce_resolved`] starts from when a reader
-    /// reloads the same event set.
     pub resolved: Resolution,
-    /// The final resolution after semantic quarantine, when it differs from
-    /// `resolved` (the index persists its variant statuses).
     pub quarantined: Option<Resolution>,
 }
 
 impl ReduceKept {
-    /// The resolution the state was folded with.
     pub fn last(&self) -> &Resolution {
         self.quarantined.as_ref().unwrap_or(&self.resolved)
     }
 }
 
-/// [`reduce_with_resolution`] with no initial resolution, also keeping the
-/// plain resolution: the state equals `reduce_resolved(&resolved, events, ctx)`
-/// because that is exactly the call made here.
 pub fn reduce_keeping_resolution(events: &[Event], ctx: &ReduceContext) -> ReduceKept {
     let resolved = resolve(events);
     let (state, last, _) = reduce_impl(events, ctx, Some(&resolved));
@@ -254,7 +249,6 @@ pub fn reduce_keeping_resolution(events: &[Event], ctx: &ReduceContext) -> Reduc
     }
 }
 
-/// Reduce and also return the calibration report of every project.
 pub fn reduce_with_report(events: &[Event], ctx: &ReduceContext) -> (State, ReduceReport) {
     let (state, _, report) = reduce_impl(events, ctx, None);
     (state, report)
@@ -265,16 +259,12 @@ fn reduce_impl<'a>(
     ctx: &ReduceContext,
     initial: Option<&'a Resolution>,
 ) -> (State, Cow<'a, Resolution>, ReduceReport) {
+    crate::probe::reduction();
     let mut quarantine: BTreeMap<EventId, String> = BTreeMap::new();
-    // A caller's resolution is only borrowed: it is copied only if a semantic
-    // rejection forces a new one or the caller asks for it back.
     let mut resolution = match initial {
         Some(resolution) => Cow::Borrowed(resolution),
         None => Cow::Owned(resolve(events)),
     };
-    // Replicated semantic rejections feed back into eligibility: a rejected fact
-    // must not fold, and its causal descendants stay pending. Each pass is a
-    // deterministic function of the event set, and the seed set only grows.
     for _ in 0..=events.len() {
         let (state, rejected, report) = fold(&resolution, events, ctx);
         let mut changed = false;
@@ -293,7 +283,6 @@ fn reduce_impl<'a>(
     (state, resolution, report)
 }
 
-/// Reduce an already resolved event set (the index reuses its resolution).
 pub fn reduce_resolved(
     resolution: &Resolution,
     all_events: &[Event],
@@ -322,29 +311,53 @@ fn fold(
     };
 
     let mut folds: BTreeMap<ProjectSlug, ProjectFold> = BTreeMap::new();
-    // A snooze is display only: it is read once, here, and skipped by the
-    // fold below (see `snooze`).
+    let mut handoff_actions: Vec<mail_links::HandoffRecord> = Vec::new();
     let snoozes = snooze::latest(&resolution.ordered);
-    for event in all_events.iter().filter(|event| !snooze::is_snooze(event)) {
+    for event in all_events.iter().filter(|event| {
+        !snooze::is_snooze(event)
+            && !observed::is_observation(event)
+            && !usage_rollup::is_usage(event)
+            && !wake::is_wake(event)
+    }) {
         folds
             .entry(event.project.clone())
             .or_insert_with(|| ProjectFold::new(event.project.clone()));
     }
 
-    // The owner's drops are known before any event folds, so whether a drop
-    // closes an attempt never depends on where the two fall in `O`.
     for event in &resolution.ordered {
-        if let (EventPayload::PlanDropped(_), Some(node)) = (&event.payload, &event.refs.node) {
+        let owner_act = matches!(
+            event.payload,
+            EventPayload::PlanDropped(_)
+                | EventPayload::PlanClosed(_)
+                | EventPayload::PlanReopened(_)
+        );
+        if let (true, Some(node)) = (owner_act, &event.refs.node) {
             folds
                 .entry(event.project.clone())
                 .or_insert_with(|| ProjectFold::new(event.project.clone()))
                 .feature(node)
-                .record_owner_drop(event);
+                .record_owner_act(event);
         }
     }
 
     for (order, event) in resolution.ordered.iter().enumerate() {
         if snooze::is_snooze(event) {
+            continue;
+        }
+        if observed::is_observation(event) {
+            if let Some(fold) = folds.get_mut(&event.project) {
+                fold.observed.apply(event);
+            }
+            continue;
+        }
+        if usage_rollup::is_usage(event) {
+            continue;
+        }
+        if wake::is_wake(event) {
+            if let Some(fold) = folds.get_mut(&event.project) {
+                let note = fold.wake.apply(event);
+                fold.note(event, note, &mut rejected);
+            }
             continue;
         }
         let fold = folds
@@ -375,25 +388,52 @@ fn fold(
                     fold.feature(&node).apply(event, order);
                 }
             }
-            // Recorded before the fold and applied after it.
-            EventPayload::PlanDropped(_) => {}
-            // Skipped above.
+            EventPayload::PlanDropped(_)
+            | EventPayload::PlanClosed(_)
+            | EventPayload::PlanReopened(_) => {}
             EventPayload::NeedSnoozed(_) => {}
-            EventPayload::WorkProgress(_) => {
+            EventPayload::WorkProgress(body) => {
                 let node = event.refs.node.clone();
                 if let Some(node) = node {
+                    let is_reconcile = event
+                        .refs
+                        .attempt
+                        .as_ref()
+                        .and_then(|id| fold.features.get(&node)?.attempts.get(id))
+                        .is_some_and(|attempt| !attempt.sessions.contains(&body.agent.session));
+                    let is_watch = fold
+                        .features
+                        .get(&node)
+                        .is_some_and(plan::FeatureFold::is_watch);
+                    if body.status != WorkStatus::Dropped && !is_reconcile && !is_watch {
+                        fold.marks.push(claim::WorkMark {
+                            session: event.writer.session().cloned(),
+                            node: node.clone(),
+                            ts: event.ts,
+                            status: body.status,
+                        });
+                    }
                     let note = fold.feature(&node).apply_progress(event, order, &causal);
                     fold.note(event, note, &mut rejected);
                 }
             }
-            EventPayload::Pulse(_) => {
+            EventPayload::Resource(body) => {
+                let _ = resources::apply(&mut fold.resources, body, &event.id, event.ts, true);
+            }
+            EventPayload::Point(body) => points::apply(fold, event, &body.update),
+            EventPayload::Pulse(body) => {
+                if !body.evidence.is_empty() {
+                    fold.last_evidence_pulse = Some(
+                        fold.last_evidence_pulse
+                            .map_or(event.ts, |current| current.max(event.ts)),
+                    );
+                }
                 let node = event.refs.node.clone();
                 if let Some(node) = node {
                     fold.feature(&node).apply_pulse(event, order);
                 }
             }
             EventPayload::DecisionAsk(body) => {
-                // A question on the step is a word on its attempt.
                 if let Some(feature) = event
                     .refs
                     .node
@@ -402,9 +442,6 @@ fn fold(
                 {
                     feature.heard(event);
                 }
-                // Revalidate against the declared causal policy snapshot (that
-                // event, or balanced when absent), never a concurrent policy the
-                // author could not have observed.
                 let declared = declared_policy(&by_id, body.policy.policy_event.as_ref());
                 let note = match declared {
                     Ok((value, source)) => {
@@ -460,6 +497,7 @@ fn fold(
                     report: body.report.clone(),
                     kind: body.kind,
                     domain: body.domain,
+                    assets: body.assets.clone(),
                     ts: event.ts,
                     session: body.agent.session.clone(),
                     harness: body.agent.harness,
@@ -495,8 +533,15 @@ fn fold(
                 plan::apply_session_lost(&mut fold.sessions, event, order);
             }
             EventPayload::SessionContinued(_) => {
-                plan::apply_session_continued(&fold.sessions, &mut fold.features, event);
+                plan::apply_session_continued(&mut fold.sessions, &mut fold.features, event);
             }
+            EventPayload::SessionLinked(_) => fold.links.apply(event),
+            EventPayload::SessionObserved(_)
+            | EventPayload::UsageReported(_)
+            | EventPayload::UsageBySession(_)
+            | EventPayload::HostWakeReady(_)
+            | EventPayload::WakeRequested(_)
+            | EventPayload::WakeLifecycle(_) => {}
             EventPayload::Delivery(_) => {
                 if let Some(feature) = event
                     .refs
@@ -512,6 +557,26 @@ fn fold(
                 fold.evidence.apply(event)
             }
             EventPayload::Delivered(_) => {}
+            EventPayload::MailPosted(_)
+            | EventPayload::MailEdited(_)
+            | EventPayload::MailReacted(_)
+            | EventPayload::MailStatusChanged(_)
+            | EventPayload::MailRead(_)
+            | EventPayload::MailArchived(_)
+            | EventPayload::MailDeleted(_)
+            | EventPayload::MailTagged(_)
+            | EventPayload::MailTagMerged(_) => {
+                let note = fold.mail.apply(event);
+                fold.note(event, note, &mut rejected);
+            }
+            EventPayload::MailHandoff(body) => {
+                handoff_actions.push(mail_links::HandoffRecord {
+                    ts: event.ts,
+                    id: event.id.clone(),
+                    project: event.project.clone(),
+                    body: body.clone(),
+                });
+            }
         }
     }
 
@@ -523,14 +588,66 @@ fn fold(
 
     let mut projects: BTreeMap<ProjectSlug, ProjectState> = BTreeMap::new();
     let mut diagnostics = resolution.diagnostics.clone();
+    let mut project_diagnostics: BTreeMap<ProjectSlug, Vec<Diagnostic>> = BTreeMap::new();
     let mut report = ReduceReport::default();
+    let no_peer_holds = claim::PeerHandoffHolds::default();
     for (slug, fold) in &mut folds {
-        let (mut project, project_diagnostics, calibration) =
-            finalize_project(fold, ctx.as_of, &event_ts, &resolution.order_index, &causal);
+        let (mut project, per_project, calibration) = finalize_project(
+            fold,
+            ctx.as_of,
+            &event_ts,
+            &resolution.order_index,
+            &causal,
+            &no_peer_holds,
+        );
         snooze::apply(&mut project, &snoozes, ctx.as_of);
-        diagnostics.extend(project_diagnostics);
+        project_diagnostics.insert(slug.clone(), per_project);
         projects.insert(slug.clone(), project);
         report.calibration.insert(slug.clone(), calibration);
+    }
+    mail_links::project_cross_thread(&mut projects, &handoff_actions);
+
+    let mut applied_holds: BTreeMap<ProjectSlug, claim::PeerHandoffHolds> = BTreeMap::new();
+    for _ in 0..=usize::from(crate::model::handoff::MAX_HANDOFF_MAX_HOPS) {
+        let to_update: Vec<(ProjectSlug, claim::PeerHandoffHolds)> = projects
+            .keys()
+            .filter_map(|slug| {
+                let holds = claim::PeerHandoffHolds::build(slug, &projects, ctx.as_of);
+                if holds.is_empty() && !applied_holds.contains_key(slug) {
+                    return None;
+                }
+                if applied_holds.get(slug) == Some(&holds) {
+                    return None;
+                }
+                Some((slug.clone(), holds))
+            })
+            .collect();
+        if to_update.is_empty() {
+            break;
+        }
+        for (slug, holds) in to_update {
+            if let Some(fold) = folds.get_mut(&slug) {
+                let (mut project, per_project, calibration) = finalize_project(
+                    fold,
+                    ctx.as_of,
+                    &event_ts,
+                    &resolution.order_index,
+                    &causal,
+                    &holds,
+                );
+                snooze::apply(&mut project, &snoozes, ctx.as_of);
+                project_diagnostics.insert(slug.clone(), per_project);
+                projects.insert(slug.clone(), project);
+                report.calibration.insert(slug.clone(), calibration);
+            }
+            applied_holds.insert(slug, holds);
+        }
+        mail_links::project_cross_thread(&mut projects, &handoff_actions);
+    }
+
+    resources::availability(&mut projects, ctx.as_of);
+    for per_project in project_diagnostics.into_values() {
+        diagnostics.extend(per_project);
     }
     diagnostics.sort_by(|left, right| left.id.cmp(&right.id));
     diagnostics.dedup_by(|left, right| left.id == right.id);
@@ -547,10 +664,6 @@ fn fold(
     )
 }
 
-/// Resolve the policy a replicated event declares as its causal snapshot.
-///
-/// `None` means the initial balanced default; a present source must be an
-/// eligible, valid `policy.set` the author could actually have observed.
 fn declared_policy(
     eligible: &BTreeMap<EventId, Event>,
     source: Option<&EventId>,
@@ -576,6 +689,7 @@ fn finalize_project(
     event_ts: &BTreeMap<EventId, UtcTime>,
     order_index: &BTreeMap<EventId, usize>,
     causal: &CausalView<'_>,
+    peer_holds: &claim::PeerHandoffHolds,
 ) -> (ProjectState, Vec<Diagnostic>, calibration::Report) {
     let mut diagnostics = fold.diagnostics.clone();
     let policy_value = fold.policy_value();
@@ -585,7 +699,6 @@ fn finalize_project(
         revision: policy_revision(&fold.slug, policy_source.as_ref()),
     };
 
-    // 1. Resolve plan fields and declared dependencies.
     let mut field_views: BTreeMap<NodePath, plan::FeatureFields> = BTreeMap::new();
     let mut declared_deps: Vec<graph::DeclaredDeps> = Vec::new();
     for (node, feature) in &fold.features {
@@ -634,12 +747,10 @@ fn finalize_project(
         ));
     }
 
-    // 2. Decisions: receipts, effective answers and lifecycles.
     let mut decision_states: BTreeMap<EventId, DecisionState> =
         decisions::finalize(&mut fold.asks, &fold.acks, &fold.receipts, causal);
     applied_sessions(fold, &mut decision_states);
 
-    // 2a. Assumption consumption per current attempt, then `built_on`.
     let effective_by_ask: BTreeMap<EventId, Option<EventId>> = decision_states
         .iter()
         .map(|(ask, state)| (ask.clone(), state.effective_receipt.clone()))
@@ -662,7 +773,6 @@ fn finalize_project(
         state.built_on = built_on.remove(ask).unwrap_or_default();
     }
 
-    // 2b. Deliveries, Seen observations and reviews.
     let delivery_states = evidence::finalize(
         &fold.evidence,
         &decision_states,
@@ -670,10 +780,17 @@ fn finalize_project(
         causal,
         order_index,
     );
-    let (review_pending, review_accepted) = evidence::review_gates(&delivery_states);
+    let (mut review_pending, mut review_accepted) = evidence::review_gates(&delivery_states);
+    for (node, feature) in &fold.features {
+        if feature
+            .owner_close()
+            .is_some_and(|close| close.kind == plan::OwnerActKind::Complete)
+        {
+            review_pending.remove(node);
+            review_accepted.insert(node.clone());
+        }
+    }
 
-    // 2c. Derived settle per attempt: in review, sent back or done from its own
-    // live deliveries' reviews. A drop ordered after the accept is history.
     for (node, dropped) in
         settle::apply(&mut fold.features, &delivery_states, order_index, event_ts)
     {
@@ -689,14 +806,16 @@ fn finalize_project(
         ));
     }
 
-    // 3. Session liveness.
     let mut session_states: BTreeMap<SessionId, SessionState> = BTreeMap::new();
     for (session, session_fold) in &fold.sessions {
-        let liveness = plan::session_liveness(
-            session_fold.lost_event.is_some(),
-            session_fold.last_event_ts,
-            as_of,
-        );
+        let last_event_ts = fold
+            .observed
+            .working_at(session, &session_fold.host)
+            .map_or(session_fold.last_event_ts, |seen| {
+                seen.max(session_fold.last_event_ts)
+            });
+        let liveness =
+            plan::session_liveness(session_fold.lost_event.is_some(), last_event_ts, as_of);
         session_states.insert(
             session.clone(),
             SessionState {
@@ -704,20 +823,24 @@ fn finalize_project(
                 host: session_fold.host.clone(),
                 harness: session_fold.harness,
                 last_event: session_fold.last_event.clone(),
-                last_event_ts: session_fold.last_event_ts,
+                last_event_ts,
                 current_node: session_fold.current_node.clone(),
                 liveness,
                 lost_event: session_fold.lost_event.clone(),
+                continued_by: session_fold.continued_by.clone(),
                 stalled_on: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+                role: crate::model::state::SessionRole::Solo,
+                model: None,
+                effort: None,
             },
         );
     }
+    diagnostics.extend(fold.links.resolve(&mut session_states));
 
-    // 4. ETAs and claims, then the shown progress, then gates (upstream
-    // progress is known once every step is shown).
     let waits_by_attempt = waits_by_attempt(fold, &mut diagnostics);
     let calibration_report = calibration::report(&fold.features, &waits_by_attempt, as_of);
-    // Open mandatory decisions per feature, in decision order.
     let mut open_by_node: BTreeMap<NodePath, Vec<EventId>> = BTreeMap::new();
     for (ask, decision) in &decision_states {
         if decision.lifecycle == crate::model::state::DecisionLifecycle::Open
@@ -729,10 +852,10 @@ fn finalize_project(
                 .push(ask.clone());
         }
     }
-    // Questions on steps dropped or accepted a day ago fold and stop holding.
     let closed_steps = moot::closed_steps(&fold.features, event_ts);
     let folded = moot::folded(&decision_states, &closed_steps, as_of);
     let holds = claim::SessionHolds::build(&fold.asks, &decision_states, &folded);
+    let fallback_step_s = median_step_s(fold).unwrap_or(claim::DEFAULT_STEP_S);
     let mut upstream_adjacency: BTreeMap<NodePath, BTreeSet<NodePath>> = BTreeMap::new();
     for edge in &plan_edges.accepted {
         upstream_adjacency
@@ -740,7 +863,19 @@ fn finalize_project(
             .or_default()
             .insert(edge.downstream.clone());
     }
-    // An attempt with a delivery waiting for review is the owner's.
+    let mut point_blocks = BTreeMap::new();
+    for point in fold
+        .points
+        .values()
+        .filter(|point| point.held && points::active(fold, point))
+    {
+        point_blocks.insert(point.node.clone(), point.id.clone());
+        for child in graph::descendants(&upstream_adjacency, &point.node) {
+            point_blocks
+                .entry(child)
+                .or_insert_with(|| point.id.clone());
+        }
+    }
     let reviewing: BTreeSet<&EventId> = delivery_states
         .values()
         .filter(|delivery| {
@@ -751,19 +886,25 @@ fn finalize_project(
         .collect();
     let mut etas: BTreeMap<NodePath, crate::model::state::EtaState> = BTreeMap::new();
     let mut shown_map: BTreeMap<NodePath, plan::Shown> = BTreeMap::new();
+    let mut grace_by_node: BTreeMap<NodePath, i64> = BTreeMap::new();
     for (node, feature) in &fold.features {
-        let eta = feature
-            .current()
-            .filter(|attempt| attempt.status != WorkStatus::Dropped)
-            .map(|attempt| {
-                let pauses = waits_by_attempt
-                    .get(&attempt.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let ratio = calibration_report.ratio_for(attempt.harness);
-                plan::attempt_eta(attempt, pauses, as_of, ratio)
-            });
         let fields = &field_views[node];
+        let eta = if fields.kind.is_watch() {
+            None
+        } else {
+            feature
+                .current()
+                .filter(|attempt| attempt.status != WorkStatus::Dropped)
+                .filter(|_| feature.owner_ruling.is_none())
+                .and_then(|attempt| {
+                    let pauses = waits_by_attempt
+                        .get(&attempt.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let ratio = calibration_report.ratio_for(attempt.harness);
+                    plan::attempt_eta(attempt, pauses, as_of, ratio)
+                })
+        };
         let outcome = feature
             .current()
             .filter(|attempt| attempt.status == WorkStatus::Started)
@@ -779,9 +920,8 @@ fn finalize_project(
                 let decision = open_by_node
                     .get(node)
                     .and_then(|asks| asks.first().cloned())
+                    .or_else(|| point_blocks.get(node).cloned())
                     .or_else(|| {
-                        // Only an ETA held by a human wait can rest on an
-                        // upstream question.
                         eta.as_ref().filter(|eta| eta.paused)?;
                         graph::ancestors(&upstream_adjacency, node)
                             .iter()
@@ -793,6 +933,16 @@ fn finalize_project(
                                     .cloned()
                             })
                     });
+                let host = session_states.get(&attempt.session).and_then(|session| {
+                    let own = *fold.host_as_of.get(&session.host)?;
+                    let others = fold
+                        .host_as_of
+                        .iter()
+                        .filter(|(host, _)| *host != &session.host)
+                        .map(|(_, at)| *at)
+                        .max();
+                    Some(claim::HostSync { own, others })
+                });
                 claim::claim(
                     attempt,
                     &claim::ClaimInputs {
@@ -800,10 +950,20 @@ fn finalize_project(
                         eta: eta.as_ref(),
                         decision,
                         holds: &holds,
+                        peer_holds,
                         as_of,
+                        node,
+                        marks: &fold.marks,
+                        fallback_step_s,
+                        host,
+                        kind: fields.kind,
+                        heartbeat_s: fields.heartbeat_s,
                     },
                 )
             });
+        if let Some(outcome) = &outcome {
+            grace_by_node.insert(node.clone(), outcome.grace_s);
+        }
         shown_map.insert(
             node.clone(),
             plan::shown(feature, policy_value.require_human_review, outcome),
@@ -839,12 +999,6 @@ fn finalize_project(
             .insert(edge.upstream.clone());
     }
     let mut unblocks_by_node = graph::all_descendants(&known, &plan_edges.accepted);
-    // Human waits are replayed from causal transitions: accepted dependency
-    // edges, upstream restarts and completions, and ask answers decide when a
-    // hold opens and closes. A later agenda edit therefore cannot rewrite a
-    // wait that was already spent, and calibration measures
-    // active duration against the ETA the agent declared at start.
-    // Accepted upstreams per feature, in accepted-edge order.
     let mut accepted_by_downstream: BTreeMap<NodePath, Vec<NodePath>> = BTreeMap::new();
     for edge in &plan_edges.accepted {
         accepted_by_downstream
@@ -903,13 +1057,16 @@ fn finalize_project(
         let consumption = consumption_by_node.get(node).cloned().unwrap_or_default();
         let assumptions = consumption.unconfirmed.clone();
         let taints = consumption.tainted.clone();
-        // Untouched: only agents wrote it, nobody started it, no question on
-        // it, no event on it for UNTOUCHED_AFTER_S. Event time only.
         let untouched = progress == Progress::Planned
             && pending_decisions.is_empty()
             && !human_decided.contains(node)
             && fold.touches.get(node).is_some_and(|touch| {
-                !touch.owner && touch.last.add_seconds(UNTOUCHED_AFTER_S) <= as_of
+                !touch.owner
+                    && (touch.last.add_seconds(UNTOUCHED_AFTER_S) <= as_of
+                        || (touch.last.add_seconds(UNTOUCHED_PASSED_S) <= as_of
+                            && claim::advances(&fold.marks, node, touch.last, as_of, |mark| {
+                                matches!(mark.status, WorkStatus::Done | WorkStatus::Verified)
+                            }) >= UNTOUCHED_PASSED_BY))
             });
         let state = plan::build_feature(
             feature,
@@ -927,8 +1084,7 @@ fn finalize_project(
             untouched,
         );
         let mut state = state;
-        // The owner's takeover answers on this step: the one the current
-        // start applied, and the current ones that let another agent start.
+        state.dormant = dormant(&state, grace_by_node.get(node).copied(), &fold.marks, as_of);
         if let Some(answers) = takeover_answers.get(node)
             && let Some(current) = feature.current()
         {
@@ -940,9 +1096,6 @@ fn finalize_project(
                     .find(|answer| answer.lets(current, replaced, causal))
                     .map(|answer| answer.answer.clone());
             }
-            // Shown only while the step can be taken by it: in progress and
-            // under no hold of the owner (a pause, an open question, an old
-            // hand-off, a delivery in review).
             if current.status == WorkStatus::Started
                 && state.progress == Progress::Doing
                 && state.gate != crate::model::state::Gate::AwaitingDecision
@@ -962,7 +1115,8 @@ fn finalize_project(
         feature_states.insert(node.clone(), state);
     }
 
-    // 5. Rules, policy wrappers and the speculation budget.
+    points::gate(&fold.points, &mut feature_states);
+
     let mut rules: Vec<RuleState> = fold
         .rules
         .iter()
@@ -984,7 +1138,8 @@ fn finalize_project(
         .values()
         .map(|event| event.ts)
         .max();
-    let demo_gap_s = budget::demo_gap(as_of, last_demo, earliest_active_start, demo_active);
+    let last_checkpoint = last_demo.max(fold.last_evidence_pulse);
+    let demo_gap_s = budget::demo_gap(as_of, last_checkpoint, earliest_active_start, demo_active);
     let activity = budget::Activity {
         speculative_features,
         pending_slices,
@@ -993,7 +1148,6 @@ fn finalize_project(
     };
     let budget_usage = budget::usage(&policy_value.budget, activity);
 
-    // 6. Summary placeholders, then attention rows, then final summary.
     let undeclared = fold.declaration.title.is_none();
     if undeclared {
         diagnostics.push(Diagnostic::new(
@@ -1021,6 +1175,8 @@ fn finalize_project(
         &summary_inputs,
     );
     let mut provisional = ProjectState {
+        resources: fold.resources.clone(),
+        points: fold.points.clone(),
         summary,
         features: feature_states,
         decisions: decision_states,
@@ -1037,7 +1193,14 @@ fn finalize_project(
             .take(crate::model::state::MAX_REPORTS)
             .cloned()
             .collect(),
+        observed_agents: Vec::new(),
+        mail: fold.mail.finish(causal.ancestors),
+        mail_deleted: fold.mail.deleted(),
+        mail_tags: Vec::new(),
+        mail_tag_aliases: fold.mail.aliases(),
+        wake: fold.wake.finish(&fold.slug),
     };
+    provisional.mail_tags = mail::tag_counts(&provisional.mail);
 
     let start_conflicts = start_conflicts(fold, causal, &provisional.decisions);
     let lost_sessions: Vec<attention::LostSession> = provisional
@@ -1092,6 +1255,7 @@ fn finalize_project(
         rows.dedup();
         session.stalled_on = rows;
     }
+    let mail_counts = mail::counts(&provisional.mail);
     provisional.summary = build_summary(
         fold,
         as_of,
@@ -1102,17 +1266,19 @@ fn finalize_project(
         &provisional.deliveries,
         &summary_inputs,
     );
+    (
+        provisional.summary.mail_open,
+        provisional.summary.mail_unacked,
+        provisional.summary.mail_unread_replies,
+    ) = mail_counts;
     provisional.needs_you = needs;
+    provisional.observed_agents = fold.observed.shown(&provisional.features, as_of);
 
     diagnostics.sort_by(|left, right| left.id.cmp(&right.id));
     diagnostics.dedup_by(|left, right| left.id == right.id);
     (provisional, diagnostics, calibration_report)
 }
 
-/// Sessions that applied each decision's effective receipt: by an ack of that
-/// answer, or by any eligible own attempt or progress event that carries it,
-/// not only an attempt on the ask's target: a descendant start with the
-/// receipt in basis counts.
 fn applied_sessions(fold: &ProjectFold, decisions: &mut BTreeMap<EventId, DecisionState>) {
     let mut by_ack: BTreeMap<(&EventId, &EventId), BTreeSet<&SessionId>> = BTreeMap::new();
     for ack in fold.acks.values() {
@@ -1148,10 +1314,6 @@ fn applied_sessions(fold: &ProjectFold, decisions: &mut BTreeMap<EventId, Decisi
     }
 }
 
-/// "Who should continue?" rows: concurrent starts, and contested takeovers
-/// (a start that replaced another session's attempt it had not heard the last
-/// of). One row per step: a contested takeover on a step that already has a
-/// start conflict adds nothing.
 fn start_conflicts(
     fold: &ProjectFold,
     causal: &CausalView<'_>,
@@ -1161,9 +1323,7 @@ fn start_conflicts(
     let takeover_answers = plan::takeover_answers(&fold.asks, &fold.receipts, decisions);
     for (node, feature) in &fold.features {
         let before = conflicts.len();
-        // The owner's drop settles who continues: no row on a step it
-        // closed, nor for an attempt it ended.
-        if feature.owner_drop().is_some() {
+        if feature.owner_ruling.is_some() || feature.reopened.is_some() {
             continue;
         }
         let owners = |id: &EventId| {
@@ -1199,15 +1359,6 @@ fn start_conflicts(
     conflicts
 }
 
-/// Reconstruct the human-wait intervals of every attempt in this project.
-///
-/// Each ask contributes `[ask.ts, first clearing event)`; withdrawal, a human
-/// answer or supersession closes it, so a later amendment never extends an ended
-/// wait. A prerequisite's ask also holds dependent attempts, but only while the
-/// accepted dependency edge was live and that prerequisite attempt was still
-/// pending: a restart reopens the hold and a later agenda edit cannot erase it.
-/// Negative (clock-skewed) intervals clamp to zero and are
-/// diagnosed once per ask.
 fn waits_by_attempt(
     fold: &ProjectFold,
     diagnostics: &mut Vec<Diagnostic>,
@@ -1238,12 +1389,12 @@ fn waits_by_attempt(
             end,
         });
     }
+    asks.extend(points::waits(fold));
     let by_node = waits::by_node(&fold.features, &asks);
     let mut waits: BTreeMap<EventId, Vec<(UtcTime, Option<UtcTime>)>> = BTreeMap::new();
     for (node, feature) in &fold.features {
         let intervals = &by_node[node];
         for attempt in feature.attempts.values() {
-            // A pending review is a human wait on the attempt that delivered.
             let mut own = intervals.clone();
             own.extend(attempt.settle.waits.iter().copied());
             waits.insert(attempt.id.clone(), own);
@@ -1252,10 +1403,6 @@ fn waits_by_attempt(
     waits
 }
 
-/// Whether the project has current doing or done-awaiting-review work, the
-/// earliest start of that work for the demo-gap clock, and the step the clock
-/// runs for: the doing step started first (the first node on a tie). A step
-/// that waits for a review is delivered, so it is never that step.
 fn demo_activity<'a>(
     fold: &ProjectFold,
     features: &'a BTreeMap<NodePath, FeatureState>,
@@ -1284,7 +1431,58 @@ fn demo_activity<'a>(
     (active, earliest, undelivered.map(|(_, node)| node))
 }
 
-/// Values the summary needs that are derived outside it.
+const UNTOUCHED_PASSED_BY: usize = 3;
+const UNTOUCHED_PASSED_S: i64 = 24 * 60 * 60;
+
+fn median_step_s(fold: &ProjectFold) -> Option<i64> {
+    let mut durations: Vec<i64> = fold
+        .features
+        .values()
+        .filter(|feature| !feature.is_watch())
+        .flat_map(|feature| feature.attempts.values())
+        .filter(|attempt| attempt.status != WorkStatus::Dropped)
+        .filter_map(|attempt| {
+            let (_, done) = attempt.completion()?;
+            let elapsed = done.millis() - attempt.started_at.millis();
+            (u64::try_from(elapsed).is_ok_and(|ms| ms >= calibration::MIN_SAMPLE_MS))
+                .then_some(elapsed / 1000)
+        })
+        .collect();
+    if durations.len() < claim::MIN_MEDIAN_STEPS {
+        return None;
+    }
+    durations.sort_unstable();
+    let n = durations.len();
+    Some(if n % 2 == 1 {
+        durations[n / 2]
+    } else {
+        (durations[n / 2 - 1] + durations[n / 2]) / 2
+    })
+}
+
+fn dormant(
+    feature: &FeatureState,
+    grace_s: Option<i64>,
+    marks: &[claim::WorkMark],
+    as_of: UtcTime,
+) -> bool {
+    let Some(claim) = feature.claim.as_ref() else {
+        return false;
+    };
+    if feature.progress.is_terminal()
+        || claim.state != Lease::Free
+        || feature.paused
+        || feature.gate == crate::model::state::Gate::AwaitingDecision
+        || feature.phase == Some(Phase::InReview)
+    {
+        return false;
+    }
+    let grace_s = grace_s.unwrap_or(claim::LOST_GRACE_S);
+    let after = claim::DORMANT_AFTER_S.min(2 * grace_s);
+    claim.since.add_seconds(after) <= as_of
+        || claim::wavefront(marks, &feature.node, claim.since, as_of) >= claim::DORMANT_WAVEFRONT
+}
+
 struct SummaryInputs<'a> {
     budget: &'a BudgetUsage,
     calibration: &'a [Calibration],
@@ -1329,33 +1527,45 @@ fn build_summary(
     {
         variance = Variance::Rework;
     }
-    // A stopped step marks the whole project stopped only when nothing on the
-    // project is live: no step that is doing under a holder that is not lost,
-    // and no live agent. With live work the project keeps its other state and
-    // the summary carries the count of stopped steps.
+    let unattended = |feature: &FeatureState| {
+        !feature.progress.is_terminal()
+            && !feature.paused
+            && (feature.liveness == Liveness::Lost
+                || feature
+                    .claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.state == Lease::Free))
+    };
     let stopped_steps = features
         .values()
-        .filter(|feature| !feature.progress.is_terminal() && feature.liveness == Liveness::Lost)
+        .filter(|feature| unattended(feature) && !feature.dormant)
         .count() as u32;
-    let live_work = active_agents > 0
-        || features.values().any(|feature| {
-            feature.progress == Progress::Doing && feature.liveness != Liveness::Lost
-        });
+    let stale_steps = features
+        .values()
+        .filter(|feature| {
+            feature.phase != Some(Phase::InReview)
+                && (unattended(feature)
+                    || (feature.dormant && !feature.progress.is_terminal() && !feature.paused))
+        })
+        .count() as u32;
+    let watching_count = features
+        .values()
+        .filter(|feature| motion::is_watching(feature))
+        .count() as u32;
+    let live_work = active_agents > 0 || features.values().any(motion::is_moving);
     if stopped_steps > 0 && !live_work {
         variance = Variance::Stopped;
     }
     if variance == Variance::Quiet
-        && (active_agents > 0
-            || features
-                .values()
-                .any(|feature| feature.progress == Progress::Doing))
+        && (live_work
+            || features.values().any(|feature| {
+                feature.progress == Progress::Doing && !feature.dormant && !feature.kind.is_watch()
+            }))
     {
         variance = Variance::Active;
     }
-    // Rework and stopped keep their precedence; otherwise a project that keeps
-    // work in flight without a demo for the whole budget window rises above
-    // active.
     if matches!(variance, Variance::Quiet | Variance::Active)
+        && !live_work
         && inputs.demo_active
         && inputs.budget.demo_gap_s >= u64::from(inputs.demo_limit_s)
     {
@@ -1407,6 +1617,8 @@ fn build_summary(
         active_agents,
         stalled_agents: stalled.len() as u32,
         stopped_steps,
+        stale_steps,
+        watching_count,
         needs_count: needs
             .iter()
             .filter(|need| attention::is_active_need(need))
@@ -1422,5 +1634,8 @@ fn build_summary(
         host_as_of,
         budget: inputs.budget.clone(),
         calibration: inputs.calibration.to_vec(),
+        mail_open: 0,
+        mail_unacked: 0,
+        mail_unread_replies: 0,
     }
 }

@@ -8,11 +8,6 @@ import type { UnblockEvent } from "../api/types";
 import { createFixtureTransport } from "../dev/fixtureTransport";
 import { App } from "../App";
 
-/**
- * The answer → `agendar://unblock` → “See it unblock” loop against the dev-only
- * fixture transport. The ack phase is injected through the same event channel,
- * because a fixture must never fabricate an agent acknowledgement.
- */
 function transportWithAck(): {
   transport: Transport;
   unblocks: UnblockEvent[];
@@ -56,16 +51,15 @@ describe("answer → unblock flow", () => {
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
 
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await userEvent.click(
-      document.querySelector<HTMLElement>('[data-row="need:decide:core-ipc"]') as HTMLElement,
+      document.querySelector<HTMLElement>('[data-need="decide:core-ipc"]') as HTMLElement,
     );
     await screen.findByRole("heading", {
       name: "How should answers reach idle agents?",
     });
 
     await userEvent.click(document.querySelector<HTMLElement>("[data-primary-action]") as HTMLElement);
-    // The persisted answer and its released set arrive as one real transition.
     await waitFor(() => expect(unblocks.length).toBeGreaterThan(0));
     expect(unblocks[0]?.phase).toBe("answered");
     expect(unblocks[0]?.project).toBe("agendar");
@@ -74,7 +68,6 @@ describe("answer → unblock flow", () => {
     await userEvent.click(await screen.findByRole("button", { name: "See it unblock" }));
     await screen.findByText("Awaiting acknowledgement from the agent.");
 
-    // The released feature is drawn in the graph the moment it starts.
     const node = await waitFor(() => {
       const found = document.querySelector<HTMLElement>('[data-graph-node="feature:core/wake"]');
       if (!found) throw new Error("released feature not drawn yet");
@@ -84,7 +77,6 @@ describe("answer → unblock flow", () => {
 
     await emitAck();
     await screen.findByText("The agent acknowledged the receipt.");
-    // A late ack never plays a second moment: no packet is drawn for it.
     expect(document.querySelectorAll("[data-packet]")).toHaveLength(0);
   });
 });

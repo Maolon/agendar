@@ -1,12 +1,3 @@
-//! The verdict on a delivery: accept, or send back with the owner's words
-//! and comments pointing into the demos.
-//!
-//! The desktop's `review_delivery`, by the same steps: refresh, the checks
-//! every host shares (`guard::check_review`), the comments checked against
-//! the demos with their quotes read from the demo files
-//! (`anchors::resolve_comments`), then one `review.result` by this host's
-//! operator through the service call the desktop uses. A verdict that does
-//! not pass is refused and nothing is written.
 #![forbid(unsafe_code)]
 
 use std::sync::PoisonError;
@@ -29,12 +20,6 @@ use super::{
 };
 
 impl Session {
-    /// Accept a delivery or send it back, bound to the revision the caller
-    /// read. A delivery that changed since (a verdict from any host is such a
-    /// change), was superseded, or answers a decision that was answered anew
-    /// is `Refused(StaleRevision)`; one this device has not read is
-    /// `Refused(NotSynced)`. A send-back whose reason or comments do not pass
-    /// is `SendBackRefused`, with what is wrong and the comment at fault.
     pub fn review(
         &self,
         delivery_id: String,
@@ -46,7 +31,6 @@ impl Session {
         let (verdict, reason, mut comments) = match verdict {
             Verdict::Accept => (ReviewVerdict::Accept, None, Vec::new()),
             Verdict::SendBack { reason, comments } => {
-                // As the desktop: a blank reason is no reason.
                 let reason = reason
                     .map(|reason| reason.trim().to_owned())
                     .filter(|reason| !reason.is_empty());
@@ -64,7 +48,7 @@ impl Session {
         let _writes = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let fresh = self.write_refresh()?;
         let checked = check_review(&fresh.state, &id, &expected).map_err(denied)?;
-        self.refuse_while_waiting(&fresh, checked.slug)?;
+        self.refuse_while_waiting(&fresh, checked.slug, None)?;
         resolve_comments(
             self.service.vault(),
             checked.slug,
@@ -111,7 +95,6 @@ impl Session {
     }
 }
 
-/// What the shared check said, as the contract spells it.
 fn denied(denial: ReviewDenial) -> FfiError {
     let (code, message) = match denial {
         ReviewDenial::NotFound => (
@@ -134,8 +117,6 @@ fn denied(denial: ReviewDenial) -> FfiError {
     FfiError::refused(code, message)
 }
 
-/// A refusal of the send-back's input. The message is the one this refusal
-/// had as `Core("E_VALIDATION", ...)`: the sentence, then the detail code.
 fn send_back_refused(detail: SendBackDetail, comment: Option<usize>, sentence: &str) -> FfiError {
     FfiError::SendBackRefused {
         detail,
@@ -144,12 +125,10 @@ fn send_back_refused(detail: SendBackDetail, comment: Option<usize>, sentence: &
     }
 }
 
-/// The 1-based number a comment is read back with (`RoundComment.n`).
 fn number(index: usize) -> u32 {
     u32::try_from(index + 1).unwrap_or(u32::MAX)
 }
 
-/// A refusal about comment `index`, its sentence led by the comment's number.
 fn comment_refused(index: usize, detail: SendBackDetail, sentence: &str) -> FfiError {
     send_back_refused(
         detail,
@@ -158,9 +137,6 @@ fn comment_refused(index: usize, detail: SendBackDetail, sentence: &str) -> FfiE
     )
 }
 
-/// The core's refusal of the event at the append. The comments passed their
-/// checks before, so a validation error on `/reason` is about the owner's
-/// words (too long, a NUL).
 fn unwritten(sends_back: bool, error: AgendarError) -> FfiError {
     let about_reason = sends_back
         && error.code() == ErrorCode::Validation
@@ -173,9 +149,6 @@ fn unwritten(sends_back: bool, error: AgendarError) -> FfiError {
     }
 }
 
-/// The comments of a send-back as the core writes them, each checked on its
-/// own before anything is read. A line's quote is left empty here: the core
-/// fills it from the demo file, whatever the caller sent.
 fn new_comments(comments: Vec<NewComment>) -> Result<Vec<ReviewComment>, FfiError> {
     if comments.len() > MAX_REVIEW_COMMENTS {
         return Err(send_back_refused(
@@ -220,8 +193,6 @@ fn new_comments(comments: Vec<NewComment>) -> Result<Vec<ReviewComment>, FfiErro
                 text: comment.text,
             };
             validate_review_comment(&comment, &format!("/comments/{index}")).map_err(|error| {
-                // The core names every refusal of one comment by a detail
-                // code this contract lists; one it does not is passed on.
                 match SendBackDetail::of(&error) {
                     Some(detail) => comment_refused(index, detail, error.message()),
                     None => error.into(),
@@ -232,7 +203,6 @@ fn new_comments(comments: Vec<NewComment>) -> Result<Vec<ReviewComment>, FfiErro
         .collect()
 }
 
-/// A comment that does not fit the delivery, as the contract spells it.
 fn misplaced(error: AnchorError) -> FfiError {
     let index = error.index;
     let detail = match &error.denial {
@@ -241,7 +211,6 @@ fn misplaced(error: AnchorError) -> FfiError {
         AnchorDenial::LineNotInDiff => SendBackDetail::LineNotInDiff,
         AnchorDenial::LineNotInTranscript => SendBackDetail::LineNotInTranscript,
         AnchorDenial::NotText => SendBackDetail::DemoNotText,
-        // Missing, or still downloading: the quote cannot be read yet.
         AnchorDenial::Blob(blob) if blob.code() == ErrorCode::NotFound => {
             return FfiError::SendBackRefused {
                 detail: SendBackDetail::DemoNotOnDevice,
@@ -254,7 +223,6 @@ fn misplaced(error: AnchorError) -> FfiError {
                 ),
             };
         }
-        // Unreadable for another reason: the core's own error.
         AnchorDenial::Blob(blob) => return blob.clone().into(),
     };
     comment_refused(index, detail, error.message())

@@ -20,7 +20,6 @@ function section(id: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-dash="${id}"]`);
 }
 
-/** alpha moving with an ETA and a session, gamma stalled with its rescue. */
 function boardSnapshot(): Snapshot {
   const snapshot = makeSnapshot();
   const alpha = snapshot.state.projects.alpha!;
@@ -82,7 +81,7 @@ function boardSnapshot(): Snapshot {
 }
 
 describe("home by state", () => {
-  it("shows a moving card with title, agent, start, ETA bar and window", () => {
+  it("shows a work row with a real time window, not a percentage", () => {
     renderBrief(boardSnapshot());
     const moving = section("moving")!;
     expect(within(moving).getByRole("heading", { name: /Moving now/ })).toBeInTheDocument();
@@ -91,13 +90,13 @@ describe("home by state", () => {
       within(card).getByText("Any process reads lock-free when the index already matches the Vault"),
     ).toBeInTheDocument();
     expect(within(card).getByText("Claude Code")).toBeInTheDocument();
-    expect(within(card).getByText("Alpha · started 1h ago")).toBeInTheDocument();
-    expect(within(card).getByRole("img", { name: "50% of the expected time used" })).toBeInTheDocument();
-    expect(within(card).getByText(/^done \d{2}:\d{2}–\d{2}:\d{2}$/)).toBeInTheDocument();
-    // A step past its window is red with how late it is.
+    expect(within(card).getByText("started 1h ago")).toBeInTheDocument();
+    expect(card.querySelector(".dash-bar")).toBeNull();
+    expect(within(card).getByText(/^by ~\d{2}:\d{2}$/)).toBeInTheDocument();
+    expect(within(card).queryByText(/\d{2}:\d{2}–\d{2}:\d{2}/)).toBeNull();
     const late = moving.querySelector<HTMLElement>('[data-feat="beta/core/one"]')!;
     expect(within(late).getByText("1h late")).toBeInTheDocument();
-    expect(late.querySelector(".dash-bar.late")).not.toBeNull();
+    expect(late.querySelector(".now-late")).not.toBeNull();
   });
 
   it("groups stalled steps by project with risk and lateness chips", () => {
@@ -105,14 +104,13 @@ describe("home by state", () => {
     const stalled = section("stalled")!;
     const group = stalled.querySelector<HTMLElement>('[data-project="gamma"]')!;
     expect(within(group).getByText("gamma")).toBeInTheDocument();
-    expect(within(group).getByText("no demo for 2d")).toBeInTheDocument();
+    expect(within(group).getByText("unverified for 2d")).toBeInTheDocument();
     const late = group.querySelector<HTMLElement>('[data-feat="gamma/core/late"]')!;
     expect(within(late).getByText("2d late")).toBeInTheDocument();
     expect(within(late).getByText("no agent")).toBeInTheDocument();
     expect(within(late).getByTitle("Wire the PDF layout provider")).toBeInTheDocument();
     const lost = group.querySelector<HTMLElement>('[data-feat="gamma/core/one"]')!;
     expect(within(lost).getByText("agent lost")).toBeInTheDocument();
-    // Most overdue first.
     expect([...group.querySelectorAll("[data-feat]")].map((row) => row.getAttribute("data-feat"))).toEqual([
       "gamma/core/late",
       "gamma/core/one",
@@ -122,7 +120,10 @@ describe("home by state", () => {
   it("navigates: a moving card opens its project, a stalled step its rescue, a need its card", async () => {
     const user = userEvent.setup();
     const onSelect = renderBrief(boardSnapshot());
-    await user.click(document.querySelector<HTMLElement>('[data-dash="moving"] [data-feat="alpha/core/one"]')!);
+    const work = document.querySelector<HTMLElement>('[data-dash="moving"] [data-feat="alpha/core/one"]')!;
+    await user.click(work);
+    expect(work).toHaveAttribute("aria-expanded", "true");
+    await user.click(document.querySelector<HTMLElement>(".now-detail .link")!);
     expect(onSelect).toHaveBeenLastCalledWith({ kind: "project", id: "alpha" });
     await user.click(document.querySelector<HTMLElement>('[data-feat="gamma/core/one"]')!);
     expect(onSelect).toHaveBeenLastCalledWith({ kind: "need", id: "rescue-one" });
@@ -137,7 +138,7 @@ describe("home by state", () => {
     const need = document.querySelector<HTMLElement>('[data-need="need-one"]')!;
     expect(within(need).getByText(/^goes with .+ at \d{2}:\d{2}$/)).toBeInTheDocument();
     expect(screen.getByTestId("dash-summary").textContent).toBe(
-      "2 moving · 2 stalled (no agent on them) · 3 need you",
+      "3 need you · 2 at risk · 2 tasks in progress across 2 projects",
     );
     expect(screen.getByRole("button", { name: /Start with the first thing/ })).toBeInTheDocument();
   });
@@ -151,7 +152,6 @@ describe("home by state", () => {
     expect(section("done")).toBeNull();
     expect(section("next")).toBeNull();
     expect(section("presence")).toBeNull();
-    // The old fixed sections and the budget meter are gone.
     expect(screen.queryByText("COMING UP")).toBeNull();
     expect(screen.queryByText("No delivery yet")).toBeNull();
     expect(document.querySelector(".dots")).toBeNull();
@@ -188,7 +188,7 @@ describe("home by state", () => {
     expect(within(done).getByText("Shipped step")).toBeInTheDocument();
     expect(within(done).getByText("alpha · done 1h ago")).toBeInTheDocument();
     expect(section("moving")).toBeNull();
-    expect(screen.getByTestId("dash-summary").textContent).toBe("nothing needs you · 1 done");
+    expect(screen.getByTestId("dash-summary").textContent).toBe("No tasks in progress · nothing needs you · 1 done");
   });
 
   it("says All quiet once instead of empty sections", () => {

@@ -1,11 +1,3 @@
-/**
- * Plain text from an HTML report, for reading in the app.
- *
- * The HTML is parsed with `DOMParser`, which builds an inert document: no
- * script runs and nothing is fetched. The document is only walked, never
- * inserted into the live DOM; the result is shown as escaped text.
- */
-
 const DROPPED = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "HEAD", "IFRAME", "OBJECT"]);
 const BLOCKS = new Set([
   "P", "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "NAV", "ASIDE",
@@ -60,7 +52,6 @@ export function htmlToText(html: string): string {
     }
     const heading = HEADINGS.has(tag);
     const block = heading || BLOCKS.has(tag);
-    // Paragraph-like blocks stand apart, as they would on the page.
     const spaced = tag === "P" || tag === "PRE" || tag === "BLOCKQUOTE" || tag === "TABLE";
     if (heading || spaced) blankLine();
     else if (block) newline();

@@ -1,15 +1,9 @@
-//! A review verdict on a delivery travels the answer road: it is a `review`
-//! packet in the inbox, it wakes the idle session that made the delivery, and
-//! `wait --delivery` returns it. These helpers read it from one converged
-//! projection, so two hosts with the same events give the same packet.
-
 use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::{
     Event, EventId, EventPayload, InboxPacket, PacketKind, ProjectSlug, ProjectState, ReviewStatus,
     ReviewVerdict, SessionId,
 };
 
-/// Deliveries of this session that still wait for the human's verdict.
 pub fn pending_reviews(state: &ProjectState, session: &SessionId) -> Vec<EventId> {
     let mut pending: Vec<EventId> = state
         .deliveries
@@ -25,8 +19,6 @@ pub fn pending_reviews(state: &ProjectState, session: &SessionId) -> Vec<EventId
     pending
 }
 
-/// Whether the session holds the delivery's step. The inbox addresses a
-/// verdict to that session; a resumed session inherits it with the step.
 pub fn owns_step(state: &ProjectState, delivery: &EventId, session: &SessionId) -> bool {
     state
         .deliveries
@@ -36,7 +28,6 @@ pub fn owns_step(state: &ProjectState, delivery: &EventId, session: &SessionId) 
         == Some(session)
 }
 
-/// Whether the delivery event was written by this session.
 pub fn made_by(ordered: &[Event], delivery: &EventId, session: &SessionId) -> bool {
     ordered.iter().any(|event| {
         &event.id == delivery
@@ -44,8 +35,6 @@ pub fn made_by(ordered: &[Event], delivery: &EventId, session: &SessionId) -> bo
     })
 }
 
-/// The verdict packet for one delivery, once the human accepted it or sent it
-/// back; `None` while it waits. Same id and body as the inbox packet.
 pub fn review_packet(
     state: &ProjectState,
     ordered: &[Event],
@@ -103,8 +92,6 @@ pub fn review_packet(
     }))
 }
 
-/// A sent-back verdict is work: it holds the session until it acts. An accept
-/// is information only.
 pub fn is_send_back(packet: &InboxPacket) -> bool {
     packet.kind == PacketKind::Review
         && packet

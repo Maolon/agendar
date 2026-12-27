@@ -1,9 +1,3 @@
-//! The synthetic one-project workload shared by the reducer scaling benchmark
-//! (`reduce_scaling.rs`) and the iOS fixture Vault (`ios_fixture.rs`).
-//!
-//! One project with a dependency chain, re-planned dependencies, a rejected
-//! cycle, sessions that turn over, asks with answers and acks, answer
-//! deliveries, deliveries with observations and reviews.
 #![allow(dead_code)]
 
 use agendar_core::model::{Event, UtcTime};
@@ -16,20 +10,11 @@ const OPERATOR: &str = "h-00000000000000000000000001/operator";
 const STEWARD: &str = "h-00000000000000000000000001/steward";
 pub const PROJECT: &str = "bench";
 
-/// The workload's shape. [`Shape::bench`] is the benchmark's historical shape,
-/// which `reduce_scaling` digests must keep reproducing.
 pub struct Shape {
-    /// Features (about 5 events each).
     pub features: usize,
-    /// One long chain broken only at slice starts, so an ask holds many
-    /// downstream features; otherwise the chain breaks every third feature.
     pub deep: bool,
-    /// Agent sessions are spread over this many hosts (`h-…01`, `h-…02`, …).
     pub agent_hosts: usize,
-    /// `None`: every 64th feature asks and is never answered. `Some(index)`:
-    /// only that feature leaves its ask open.
     pub open_ask: Option<usize>,
-    /// Timestamp of the first event; each event is 7 s after the previous.
     pub base: UtcTime,
 }
 
@@ -45,7 +30,6 @@ impl Shape {
     }
 }
 
-/// The host id for agent host `index` (0-based): `h-…01` is the operator's.
 pub fn host(index: usize) -> String {
     format!("h-{:026}", index + 1)
 }
@@ -128,8 +112,6 @@ fn node(index: usize) -> String {
     format!("n{index}")
 }
 
-/// Build one project of `shape`; returns its events and an `as_of` 10 minutes
-/// after the last event.
 pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
     let features = shape.features;
     let deep = shape.deep;
@@ -142,8 +124,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
     );
     for index in 0..features {
         let mut depends_on: Vec<String> = Vec::new();
-        // `deep`: one long chain broken only at slice starts, so an ask holds
-        // many downstream features; the default breaks it every third feature.
         let chained = if deep {
             index % 10 != 0
         } else {
@@ -155,7 +135,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
         if index >= 5 && index % 4 == 0 {
             depends_on.push(node(index - 5));
         }
-        // A forward edge that a later feature closes into a cycle.
         if index % 97 == 1 {
             depends_on.push(node(index + 1));
         }
@@ -183,8 +162,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
             json!({"agent": agent, "message": "Working.", "boundary": false}),
         );
         let mut receipt: Option<String> = None;
-        // Every 64th feature (or only `shape.open_ask`) asks and is never
-        // answered: an open human wait that holds its dependents until the end.
         let unanswered = match shape.open_ask {
             Some(open) => index == open,
             None => index % 64 == 32,
@@ -225,7 +202,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
             );
             receipt = Some(answer);
         }
-        // Every 50th feature drops one dependency later (a re-plan transition).
         if index % 50 == 10 {
             generator.push(
                 "plan.feature",
@@ -235,7 +211,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
                        "slice": format!("s{}", (index - 1) / 10), "title": format!("Feature {} re-planned", index - 1)}),
             );
         }
-        // The cycle closer: the feature after a forward edge depends back.
         if index % 97 == 2 {
             generator.push(
                 "plan.feature",
@@ -285,7 +260,6 @@ pub fn workload(shape: &Shape) -> (Vec<Event>, UtcTime) {
                 json!({"node": node(index), "attempt": started}),
                 json!({"agent": agent, "evidence": [], "status": "done"}),
             );
-            // Every 30th feature is restarted once and finished again.
             if index % 30 == 5 {
                 let restarted = generator.push(
                     "work.progress",

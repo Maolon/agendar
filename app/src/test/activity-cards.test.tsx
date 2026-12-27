@@ -66,7 +66,6 @@ const names = () =>
 describe("project activity cards", () => {
   it("shows the newest deliveries first, the latest few, with Show all / Show less", async () => {
     const user = userEvent.setup();
-    // Oldest first, as the projection hands them over.
     const deliveries = Array.from({ length: 9 }, (_, index) => reviewed(index + 1));
     renderCards(deliveries);
 
@@ -86,7 +85,6 @@ describe("project activity cards", () => {
     expect(screen.queryByRole("button", { name: /Show all/ })).toBeNull();
     unmount();
 
-    // An old pending delivery stays visible beside the six newest.
     const pending = reviewed(0, { name: "still waiting", review: "pending" });
     renderCards([pending, ...Array.from({ length: 8 }, (_, index) => reviewed(index + 1))]);
     expect(names()).toHaveLength(EVIDENCE_SHOWN + 1);
@@ -107,7 +105,6 @@ describe("project activity cards", () => {
     expect(meta("agent one")).toBe("Accepted · agent's word");
     expect(meta("unproven one")).toBe("Accepted");
     expect(meta("sent one")).toBe("Sent back");
-    // Waiting: how proven it is still leads.
     expect(meta("waiting one")).toBe("Not proven yet · Waiting for you");
   });
 
@@ -135,6 +132,42 @@ describe("project activity cards", () => {
     expect(await within(dialog).findByText("Core diff · 233cf80")).toBeInTheDocument();
     expect(await within(dialog).findByText("The rename.")).toBeInTheDocument();
     expect(dialog.querySelector(".diff-row.add")).not.toBeNull();
+  });
+
+  it("opens one viewer across the viewable demos of every card on show, at the clicked card", async () => {
+    const user = userEvent.setup();
+    const fake = client();
+    const shot = sha(0xd8);
+    fake.reports.set(shot, { mime: "image/png", media_token: "token-home", sha256: shot });
+    renderCards(
+      [
+        reviewed(1, { name: "diff one", demos: [DIFF_DEMO] }),
+        reviewed(2, {
+          name: "shots two",
+          demos: [
+            { kind: "screenshot", body: { blob: imageBlob(shot), alt: "Home" } },
+            { kind: "cli_transcript", body: { blob: textBlob() } },
+            { kind: "preview_url", body: { url: "https://example.com" } },
+          ],
+        }),
+      ],
+      fake,
+    );
+    expect(names()).toEqual(["shots two", "diff one"]);
+
+    await user.click(await screen.findByRole("button", { name: "Open the diff: lib.rs" }));
+    let dialog = screen.getByRole("dialog", { name: "diff one · Diff" });
+    expect(within(dialog).getByText("3 / 3")).toBeInTheDocument();
+    await user.keyboard("{ArrowLeft}");
+    dialog = screen.getByRole("dialog", { name: "shots two · Transcript" });
+    expect(within(dialog).getByText("2 / 3")).toBeInTheDocument();
+    await user.keyboard("{ArrowLeft}");
+    expect(within(screen.getByRole("dialog", { name: "Home" })).getByText("1 / 3")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(await screen.findByRole("button", { name: "Open screenshot full size: Home" }));
+    expect(within(screen.getByRole("dialog", { name: "Home" })).getByText("1 / 3")).toBeInTheDocument();
   });
 
   it("picks a screenshot, then a diff, then a transcript for the thumbnail", () => {

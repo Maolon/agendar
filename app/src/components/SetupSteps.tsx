@@ -4,19 +4,19 @@ import {
   commandLineStatus,
   labelsWhere,
   notificationStatus,
-  SKILL_INSTALL_COMMAND,
   type NotificationChoice,
   type SetupSummary,
   type ToolConnection,
 } from "../state/setup";
 import { Icon } from "./Icon";
 import { CommandLineItem, NotificationItem, SkillItem } from "./SetupItems";
+import type { SkillStatus } from "./SkillControl";
 
-/** Step 2 of 2: optional connections. Each item is independent of the others. */
 interface ConnectStepProps {
   vaultPath: string;
   headingRef: RefObject<HTMLHeadingElement | null>;
   cli: ToolConnection;
+  skill: SkillStatus;
   notifications: NotificationChoice;
 }
 
@@ -24,6 +24,7 @@ export function ConnectStep({
   vaultPath,
   headingRef,
   cli,
+  skill,
   notifications,
 }: ConnectStepProps) {
   return (
@@ -42,20 +43,20 @@ export function ConnectStep({
         {tx("setup.connect_lead")}
       </p>
       <CommandLineItem tool={cli} />
-      <SkillItem />
+      <SkillItem skill={skill} />
       <NotificationItem choice={notifications} />
     </>
   );
 }
 
-/** Step 2 summary after "Skip for now": says what is and is not connected. */
 interface ReadyStepProps {
   vaultPath: string;
   headingRef: RefObject<HTMLHeadingElement | null>;
   summary: SetupSummary;
+  skillInstalled: boolean;
 }
 
-export function ReadyStep({ vaultPath, headingRef, summary }: ReadyStepProps) {
+export function ReadyStep({ vaultPath, headingRef, summary, skillInstalled }: ReadyStepProps) {
   return (
     <>
       <p className="setup-step">{tx("setup.step2_summary")}</p>
@@ -67,9 +68,7 @@ export function ReadyStep({ vaultPath, headingRef, summary }: ReadyStepProps) {
       </p>
       <ul className="setup-points">
         <li>{commandLineStatus(summary.commandLine)}</li>
-        <li>
-          {tx("setup.skill_pre")}<code>{SKILL_INSTALL_COMMAND}</code>{tx("setup.skill_post")}
-        </li>
+        <li>{tx(skillInstalled ? "setup.skill.installed" : "setup.skill.absent")}</li>
         <li>{notificationStatus(summary.notifications)}</li>
       </ul>
     </>

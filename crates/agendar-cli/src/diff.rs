@@ -1,6 +1,3 @@
-//! The `diff` demo input: the agent picks hunks of one commit; the CLI cuts
-//! them verbatim from `git show`, so the excerpt cannot paraphrase code.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,10 +7,8 @@ use agendar_core::error::{AgendarError, ErrorCode, Result};
 use agendar_core::model::validate::{DIFF_OMITTED_MAX, DIFF_SHOWN_MAX};
 use agendar_core::model::{DiffDemo, DiffFile, DiffShown};
 
-/// Most excerpt lines one diff demo may carry.
 pub const EXCERPT_MAX_LINES: usize = 600;
 
-/// `{"commit", "repo"?, "hunks": [{"file", "hunk", "why"}]}`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffInput {
@@ -31,7 +26,6 @@ pub struct HunkPick {
     pub why: String,
 }
 
-/// One file section of `git show`: header lines and hunks, bytes as printed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: String,
@@ -41,7 +35,6 @@ pub struct FileDiff {
     pub removed: u32,
 }
 
-/// The cut excerpt and everything the demo body needs except the blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
     pub excerpt: Vec<u8>,
@@ -78,7 +71,6 @@ fn strip_eol(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// A `---`/`+++` path: drop the prefix and git's trailing tab.
 fn side_path(rest: &[u8], prefix: &[u8]) -> Option<String> {
     let rest = strip_eol(rest);
     let rest = rest.strip_suffix(b"\t").unwrap_or(rest);
@@ -89,10 +81,8 @@ fn side_path(rest: &[u8], prefix: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(rest).into_owned())
 }
 
-/// The path from `diff --git a/X b/Y` when nothing better is printed.
 fn git_line_path(rest: &[u8]) -> String {
     let rest = String::from_utf8_lossy(strip_eol(rest)).into_owned();
-    // Same name on both sides: split in the middle.
     let chars: Vec<char> = rest.chars().collect();
     if chars.len() % 2 == 1 {
         let half = chars.len() / 2;
@@ -110,7 +100,6 @@ fn git_line_path(rest: &[u8]) -> String {
     }
 }
 
-/// Split `git show --format=` output into file sections and hunks.
 pub fn parse(output: &[u8]) -> Vec<FileDiff> {
     struct Building {
         file: FileDiff,
@@ -186,8 +175,6 @@ pub fn parse(output: &[u8]) -> Vec<FileDiff> {
     files
 }
 
-/// Cut the picked hunks out of parsed file sections. `field` is the JSON
-/// pointer of the demo body.
 pub fn cut(files: &[FileDiff], commit: &str, picks: &[HunkPick], field: &str) -> Result<Cut> {
     if picks.is_empty() || picks.len() > DIFF_SHOWN_MAX {
         return Err(AgendarError::validation_at(
@@ -196,7 +183,6 @@ pub fn cut(files: &[FileDiff], commit: &str, picks: &[HunkPick], field: &str) ->
             format!("A diff demo picks 1..={DIFF_SHOWN_MAX} hunks."),
         ));
     }
-    // (file index, hunk index, why) in pick order.
     let mut chosen: Vec<(usize, usize, &str)> = Vec::new();
     for (index, pick) in picks.iter().enumerate() {
         let at = format!("{field}/hunks/{index}");
@@ -249,7 +235,6 @@ pub fn cut(files: &[FileDiff], commit: &str, picks: &[HunkPick], field: &str) ->
         }
         chosen.push((file_index, hunk_index, why));
     }
-    // Group by file in order of first pick; hunks keep pick order.
     let mut order: Vec<usize> = Vec::new();
     for (file, _, _) in &chosen {
         if !order.contains(file) {
@@ -354,8 +339,6 @@ fn git(repo: &Path, args: &[&str], field: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Resolve the commit in `repo` (default: the current directory), refuse a
-/// merge, read its diff and cut the picked hunks.
 pub fn cut_commit(input: &DiffInput, field: &str) -> Result<Cut> {
     let repo = match input.repo.as_deref() {
         Some(repo) if repo.trim().is_empty() => {

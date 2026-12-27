@@ -27,6 +27,31 @@ import type {
   InstallLocalData,
   InstallLocalRequest,
   LinkRepoData,
+  ListThemePacksData,
+  ListStandalonePluginsData,
+  RemoveStandalonePluginRequest,
+  SetPluginAttachmentRequest,
+  ThemePack,
+  MailEditData,
+  MailEditRequest,
+  MailPostData,
+  PointRequest,
+  MailPostRequest,
+  MailReactRequest,
+  MailMarkReadData,
+  MailMarkReadRequest,
+  MailArchiveData,
+  MailArchiveRequest,
+  MailDeleteData,
+  MailDeleteRequest,
+  MailSetStatusData,
+  MailSetStatusRequest,
+  MailSetTagsData,
+  MailSetTagsRequest,
+  MailMergeTagsData,
+  MailMergeTagsRequest,
+  MailHandoffActionData,
+  MailHandoffActionRequest,
   UnlinkRepoData,
   TestNoticeData,
   OpenReportData,
@@ -34,16 +59,24 @@ import type {
   GetBindingsData,
   SetBindingRequest,
   SetBindingData,
+  SkillData,
+  SkillRequest,
+  BindAllData,
+  BindAllRequest,
   UnlinkRepoRequest,
   LinkRepoRequest,
   NotificationFocus,
   OpenPreviewData,
   OpenReleaseData,
   OpenPreviewRequest,
+  OpenUrlData,
+  OpenUrlRequest,
   PrepareAnswerData,
   PrepareAnswerRequest,
   ReadReportData,
   ReadReportRequest,
+  ReportAnnotationsRequest,
+  ReportAnnotationsView,
   ResolveRescueData,
   ResolveRescueRequest,
   ReviewDeliveryData,
@@ -58,8 +91,11 @@ import type {
   SnoozeNeedData,
   SnoozeNeedRequest,
   DismissNeedRequest,
+  CloseStepsRequest,
   DropStepsData,
   DropStepsRequest,
+  ReopenStepsRequest,
+  TrackWindowRequest,
   SetRuleRequest,
   Snapshot,
   StorageUsage,
@@ -69,6 +105,10 @@ import type {
   UploadEvent,
   NavigateEvent,
   UpdateProjectRequest,
+  RequestWakeData,
+  RequestWakeRequest,
+  SetWakeConfigRequest,
+  WakeConfigResponse,
 } from "./types";
 
 export type Surface = "main" | "popover";
@@ -108,12 +148,10 @@ export interface Transport {
 }
 
 export interface AgendarClient {
-  /** Which transport backs this client. Fixture mode is development-only. */
   readonly mode: "tauri" | "fixture";
   getSnapshot(): Promise<Snapshot>;
   getSetupLocations(): Promise<GetSetupLocationsData>;
   getLocalConfig(): Promise<LocalConfig>;
-  /** What each project holds and what a cleanup could free. Read-only. */
   getStorageUsage(): Promise<StorageUsage>;
   getProject(request: GetProjectRequest): Promise<GetProjectData>;
   search(request: SearchRequest): Promise<SearchData>;
@@ -123,11 +161,14 @@ export interface AgendarClient {
   resolveRescue(request: ResolveRescueRequest): Promise<ResolveRescueData>;
   updateProject(request: UpdateProjectRequest): Promise<EventResultData>;
   updateFeature(request: UpdateFeatureRequest): Promise<EventResultData>;
-  /** The owner drops steps, all or none; a refused step is named by `field` `/nodes/<index>`. */
   dropSteps(request: DropStepsRequest): Promise<DropStepsData>;
+  closeSteps(request: CloseStepsRequest): Promise<DropStepsData>;
+  reopenSteps(request: ReopenStepsRequest): Promise<DropStepsData>;
+  trackWindow(request: TrackWindowRequest): Promise<EventResultData>;
   setPolicy(request: SetPolicyRequest): Promise<EventResultData>;
   setRule(request: SetRuleRequest): Promise<EventResultData>;
   readReport(request: ReadReportRequest): Promise<ReadReportData>;
+  reportAnnotations(project: string, docSha256: string): Promise<ReportAnnotationsView>;
   approveCheck(request: ApproveCheckRequest): Promise<ApproveCheckData>;
   runCheck(request: RunCheckRequest): Promise<RunCheckData>;
   setPreferences(request: SetPreferencesRequest): Promise<SetPreferencesData>;
@@ -141,23 +182,41 @@ export interface AgendarClient {
   openReport(request: OpenReportRequest): Promise<OpenReportData>;
   getBindings(): Promise<GetBindingsData>;
   setBinding(request: SetBindingRequest): Promise<SetBindingData>;
-  /** Bring the main window forward, on one Needs-you item or Settings › About when given. */
-  showMain(target?: { project: string; item_id: string } | { view: "about" }): Promise<void>;
+  skill(request: SkillRequest): Promise<SkillData>;
+  bindAll(): Promise<BindAllData>;
+  showMain(target?: { project: string; item_id: string } | { view: "about" } | { view: "inbox" }): Promise<void>;
   hidePopover(): Promise<void>;
   windowChrome(): Promise<WindowChrome>;
   setGlassRegions(regions: GlassRegion[], tint: GlassTint | null): Promise<void>;
   openPreview(request: OpenPreviewRequest): Promise<OpenPreviewData>;
-  /** Ask GitHub once for the latest release (refused while checks are off). */
   checkUpdates(): Promise<CheckUpdatesData>;
-  /** Open the latest release page in the browser. */
   openRelease(): Promise<OpenReleaseData>;
+  mailFile(request: ReadReportRequest & { message_id: string; action: "open" | "reveal"; name?: string }): Promise<void>;
+  openUrl(request: OpenUrlRequest): Promise<OpenUrlData>;
+  adjustResource?(request: import("./resources").ResourceRequest): Promise<{ event_id: string }>;
+  requestPoint(request: PointRequest): Promise<{ event_id: string }>;
+  mailPost(request: MailPostRequest): Promise<MailPostData>;
+  mailEdit(request: MailEditRequest): Promise<MailEditData>;
+  mailReact(request: MailReactRequest): Promise<EventResultData>;
+  mailSetStatus(request: MailSetStatusRequest): Promise<MailSetStatusData>;
+  mailArchive(request: MailArchiveRequest): Promise<MailArchiveData>;
+  mailDelete(request: MailDeleteRequest): Promise<MailDeleteData>;
+  mailMarkRead(request: MailMarkReadRequest): Promise<MailMarkReadData>;
+  mailSetTags(request: MailSetTagsRequest): Promise<MailSetTagsData>;
+  mailMergeTags(request: MailMergeTagsRequest): Promise<MailMergeTagsData>;
+  mailHandoffAction(request: MailHandoffActionRequest): Promise<MailHandoffActionData>;
+  requestWake(request: RequestWakeRequest): Promise<RequestWakeData>;
+  getWakeConfig(): Promise<WakeConfigResponse>;
+  setWakeConfig(request: SetWakeConfigRequest): Promise<WakeConfigResponse>;
+  listThemePacks(): Promise<ThemePack[]>;
+  listStandalonePlugins(): Promise<ListStandalonePluginsData>;
+  setPluginAttachment(request: SetPluginAttachmentRequest): Promise<ListStandalonePluginsData>;
+  removeStandalonePlugin(request: RemoveStandalonePluginRequest): Promise<ListStandalonePluginsData>;
   onChanged(handler: (event: ChangedEvent) => void): Promise<UnlistenFn>;
   onHealth(handler: (event: HealthEvent) => void): Promise<UnlistenFn>;
   onUnblock(handler: (event: UnblockEvent) => void): Promise<UnlistenFn>;
   onNotificationFocus(handler: (event: NotificationFocus) => void): Promise<UnlistenFn>;
-  /** An update check started or finished. */
   onUpdate(handler: (event: UpdateEvent) => void): Promise<UnlistenFn>;
-  /** This computer's writes started or stopped waiting for their upload. */
   onUpload(handler: (event: UploadEvent) => void): Promise<UnlistenFn>;
   onNavigate(handler: (event: NavigateEvent) => void): Promise<UnlistenFn>;
 }
@@ -171,6 +230,11 @@ export function createTauriTransport(): Transport {
       return listen<EventMap[typeof event]>(event, (message) => handler(message.payload));
     },
   };
+}
+
+function clearRetiredPluginFlags(digests: readonly string[] | undefined): void {
+  if (typeof window === "undefined") return;
+  for (const digest of digests ?? []) window.localStorage.removeItem(`agendar.plugin-hang.v1:${digest}`);
 }
 
 export function createClient(transport: Transport, mode: "tauri" | "fixture" = "tauri"): AgendarClient {
@@ -204,9 +268,17 @@ export function createClient(transport: Transport, mode: "tauri" | "fixture" = "
     updateProject: (request) => call<EventResultData>("update_project", request),
     updateFeature: (request) => call<EventResultData>("update_feature", request),
     dropSteps: (request) => call<DropStepsData>("drop_steps", request),
+    closeSteps: (request) => call<DropStepsData>("close_steps", request),
+    reopenSteps: (request) => call<DropStepsData>("reopen_steps", request),
+    trackWindow: (request) => call<EventResultData>("track_window", request),
     setPolicy: (request) => call<EventResultData>("set_policy", request),
     setRule: (request) => call<EventResultData>("set_rule", request),
     readReport: (request) => call<ReadReportData>("read_report", request),
+    reportAnnotations: (project, docSha256) =>
+      call<ReportAnnotationsView>("report_annotations", {
+        project,
+        doc_sha256: docSha256,
+      } satisfies ReportAnnotationsRequest),
     approveCheck: (request) => call<ApproveCheckData>("approve_check", request),
     runCheck: (request) => call<RunCheckData>("run_check", request),
     setPreferences: (request) => call<SetPreferencesData>("set_preferences", request),
@@ -220,6 +292,8 @@ export function createClient(transport: Transport, mode: "tauri" | "fixture" = "
     openReport: (request) => call<OpenReportData>("open_report", request),
     getBindings: () => call<GetBindingsData>("get_bindings", {} satisfies EmptyRequest),
     setBinding: (request) => call<SetBindingData>("set_binding", request),
+    skill: (request) => call<SkillData>("skill", request),
+    bindAll: () => call<BindAllData>("set_binding", { action: "bind_all" } satisfies BindAllRequest),
     showMain: async (target) => {
       await call<Record<string, never>>("show_main", target ?? ({} satisfies EmptyRequest));
     },
@@ -233,6 +307,37 @@ export function createClient(transport: Transport, mode: "tauri" | "fixture" = "
     openPreview: (request) => call<OpenPreviewData>("open_preview", request),
     checkUpdates: () => call<CheckUpdatesData>("check_updates", {} satisfies EmptyRequest),
     openRelease: () => call<OpenReleaseData>("open_release", {} satisfies EmptyRequest),
+    mailFile: (request) => call<void>("mail_file", request),
+    openUrl: (request) => call<OpenUrlData>("open_url", request),
+    adjustResource: (request) => call<{ event_id: string }>("adjust_resource", request),
+    requestPoint: (request) => call<{ event_id: string }>("request_point", request),
+    mailPost: (request) => call<MailPostData>("mail_post", request),
+    mailEdit: (request) => call<MailEditData>("mail_edit", request),
+    mailReact: (request) => call<EventResultData>("mail_react", request),
+    mailSetStatus: (request) => call<MailSetStatusData>("mail_set_status", request),
+    mailArchive: (request) => call<MailArchiveData>("mail_archive", request),
+    mailDelete: (request) => call<MailDeleteData>("mail_delete", request),
+    mailMarkRead: (request) => call<MailMarkReadData>("mail_mark_read", request),
+    mailSetTags: (request) => call<MailSetTagsData>("mail_set_tags", request),
+    mailMergeTags: (request) => call<MailMergeTagsData>("mail_merge_tags", request),
+    mailHandoffAction: (request) => call<MailHandoffActionData>("mail_handoff_action", request),
+    requestWake: (request) => call<RequestWakeData>("request_wake", request),
+    getWakeConfig: () => call<WakeConfigResponse>("get_wake_config", {} satisfies EmptyRequest),
+    setWakeConfig: (request) => call<WakeConfigResponse>("set_wake_config", request),
+    listThemePacks: async () => {
+      const data = await call<ListThemePacksData>("list_theme_packs", {} satisfies EmptyRequest);
+      clearRetiredPluginFlags(data.retired_digests);
+      return data.packs;
+    },
+    listStandalonePlugins: async () => {
+      const data = await call<ListStandalonePluginsData>("list_standalone_plugins", {} satisfies EmptyRequest);
+      clearRetiredPluginFlags(data.retired_digests);
+      return data;
+    },
+    setPluginAttachment: (request) =>
+      call<ListStandalonePluginsData>("set_plugin_attachment", request),
+    removeStandalonePlugin: (request) =>
+      call<ListStandalonePluginsData>("remove_standalone_plugin", request),
     onChanged: (handler) => transport.listen("agendar://changed", handler),
     onHealth: (handler) => transport.listen("agendar://health", handler),
     onUnblock: (handler) => transport.listen("agendar://unblock", handler),
@@ -250,24 +355,17 @@ function hasTauriRuntime(): boolean {
   return "__TAURI_INTERNALS__" in scope || "__TAURI__" in scope;
 }
 
-/**
- * Resolve the transport for this build.
- *
- * Fixture mode is compiled out of production: the dev flag is unset in every
- * build, so the dynamic import below is removed. Inside the native shell the
- * Tauri runtime marker wins even in dev, so real state can never be replaced by
- * labelled fixtures by accident.
- */
 export async function resolveClient(): Promise<AgendarClient> {
   const dataset = import.meta.env.VITE_AGENDAR_FIXTURES;
   const fixturesRequested = import.meta.env.DEV && (dataset === "1" || dataset === "showcase");
   if (fixturesRequested && !hasTauriRuntime()) {
     const { createFixtureTransport } = await import("../dev/fixtureTransport");
-    // The showcase renders the README screenshots: no development banner.
-    return createClient(
-      createFixtureTransport(dataset === "showcase" ? "showcase" : "test"),
-      dataset === "showcase" ? "tauri" : "fixture",
-    );
+    const fixtures = createFixtureTransport(dataset === "showcase" ? "showcase" : "test");
+    const transport: Transport = {
+      invoke: async (command, request) => structuredClone(await fixtures.invoke(command, request)),
+      listen: (event, handler) => fixtures.listen(event, handler),
+    };
+    return createClient(transport, dataset === "showcase" ? "tauri" : "fixture");
   }
   return createClient(createTauriTransport(), "tauri");
 }

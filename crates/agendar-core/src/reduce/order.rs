@@ -1,11 +1,3 @@
-//! Event-set resolution and the canonical causal order.
-//!
-//! `resolve` owns everything the wire decoder deliberately does not: duplicate
-//! collapse, writer/sequence forks, missing-reference pending state, reference
-//! kind/project/node/session matching, cyclic-reference quarantine, sequence-gap
-//! diagnostics and the Kahn topological order `O`. It performs no filesystem,
-//! clock or database work.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::Value;
@@ -14,7 +6,6 @@ use crate::model::event::{Event, EventPayload, Refs, WorkStatus};
 use crate::model::ids::{EventId, HostId, ProjectSlug, SessionId, Sha256};
 use crate::model::state::{Diagnostic, canonical_json};
 
-/// Resolution status of one raw `(id, digest)` variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariantStatus {
     Valid,
@@ -40,36 +31,16 @@ pub struct VariantState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
-    /// Eligible events in canonical causal order `O`.
     pub ordered: Vec<Event>,
-    /// `O` index for every eligible event id.
     pub order_index: BTreeMap<EventId, usize>,
-    /// Transitive causal ancestry within the eligible set.
     pub ancestors: CausalIndex,
-    /// Status of every raw variant keyed by `(id, digest)`.
     pub variants: BTreeMap<(EventId, Sha256), VariantState>,
     pub diagnostics: Vec<Diagnostic>,
     pub event_set_digest: Sha256,
 }
 
-impl Resolution {
-    /// True when `earlier` is a transitive cause of `later` inside the eligible
-    /// set. Mere `O` order (a concurrent timestamp tie-break) is not causality.
-    pub fn causally_before(&self, earlier: &EventId, later: &EventId) -> bool {
-        self.ancestors.before(earlier, later)
-    }
-}
+impl Resolution {}
 
-/// Causal reachability over the eligible events, answered on demand.
-///
-/// A full ancestor set per event grows with the square of a stream's length
-/// (every event of a writer descends from all of its earlier events). This
-/// keeps only the direct edges: each eligible event's position in `O`, its
-/// stream (`(project, writer)`, a chain linked by sequence edges) and its
-/// direct predecessors. A query walks backwards from the later event and only
-/// visits events between the two in `O`, because `O` is a topological order;
-/// reaching any later event of the earlier event's own stream proves the
-/// relation through the sequence chain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CausalIndex {
     position: BTreeMap<EventId, usize>,
@@ -78,8 +49,6 @@ pub struct CausalIndex {
 }
 
 impl CausalIndex {
-    /// Build from the events in `O` and their direct predecessors (reference
-    /// targets plus the previous eligible event of the same stream).
     fn new(ordered: &[Event], edges: &BTreeMap<EventId, BTreeSet<EventId>>) -> Self {
         let position: BTreeMap<EventId, usize> = ordered
             .iter()
@@ -115,7 +84,6 @@ impl CausalIndex {
         }
     }
 
-    /// True when `earlier` is a transitive cause of `later` (never itself).
     pub fn before(&self, earlier: &EventId, later: &EventId) -> bool {
         let (Some(&from), Some(&to)) = (self.position.get(earlier), self.position.get(later))
         else {
@@ -147,31 +115,21 @@ impl CausalIndex {
     }
 }
 
-/// Canonical payload digest of one decoded event: SHA-256 of its canonical JSON.
 pub fn event_digest(event: &Event) -> Sha256 {
     let value = serde_json::to_value(event).expect("events always serialize");
     Sha256::from_bytes(canonical_json(&value).as_bytes())
 }
 
-/// Resolve one decoded event multiset into the eligible event set and `O`.
 pub fn resolve(events: &[Event]) -> Resolution {
     resolve_with_quarantine(events, &BTreeMap::new())
 }
 
-/// Resolve with an extra replicated-semantic quarantine set.
-///
-/// The fold feeds events that failed replicated semantic validation back here so
-/// they become ineligible and their causal descendants stay pending; the seed
-/// set is empty on the first pass and only shrinks eligibility. A stream is one
-/// `(project, writer)` pair: operators and stewards write independently in every
-/// project.
 pub fn resolve_with_quarantine(
     events: &[Event],
     quarantined: &BTreeMap<EventId, String>,
 ) -> Resolution {
     let mut diagnostics = Vec::new();
 
-    // 1. Collapse exact duplicates; quarantine conflicting payloads per id.
     let mut by_id: BTreeMap<EventId, BTreeMap<Sha256, Event>> = BTreeMap::new();
     for event in events {
         let digest = event_digest(event);
@@ -218,9 +176,6 @@ pub fn resolve_with_quarantine(
         }
     }
 
-    // 1b. Replicated semantic quarantine carried in from the fold. These events
-    //     are ineligible exactly like a structural defect, so their descendants
-    //     stay pending instead of folding on top of a rejected fact.
     for (id, reason) in quarantined {
         let Some(digests) = by_id.get(id) else {
             continue;
@@ -247,9 +202,6 @@ pub fn resolve_with_quarantine(
         ));
     }
 
-    // 2. Stream/sequence forks: quarantine both sides and hold later events of
-    //    that stream pending until an operator repairs it. A logical stream is
-    //    `(project, writer)`; equal sequences in different projects are legal.
     let mut by_stream_seq: BTreeMap<(ProjectSlug, String, u64), BTreeSet<EventId>> =
         BTreeMap::new();
     for (id, (_, event)) in &candidates {
@@ -313,15 +265,10 @@ pub fn resolve_with_quarantine(
         }
     }
 
-    // 3. Reference presence, target kind/project/node/session matching.
     let lookup: BTreeMap<EventId, Event> = candidates
         .iter()
         .map(|(id, (_, event))| (id.clone(), event.clone()))
         .collect();
-    // Host-attested continuations (previous -> continuing sessions): a
-    // steward's `session.continued` whose two sessions both write from that
-    // steward's host. A continuing session may reference the attempts of the
-    // session it continues.
     let session_hosts: BTreeMap<SessionId, HostId> = candidates
         .values()
         .filter_map(|(_, event)| {
@@ -344,7 +291,6 @@ pub fn resolve_with_quarantine(
                 .insert(body.session.clone());
         }
     }
-    // The host of the first candidate (in id order) written by each session.
     let mut first_host: BTreeMap<&SessionId, &HostId> = BTreeMap::new();
     for (_, event) in candidates.values() {
         if let Some(session) = event.writer.session() {
@@ -376,16 +322,11 @@ pub fn resolve_with_quarantine(
             if quarantined_ids.contains(target) {
                 continue;
             }
-            // Every declared role is validated before any edge is deduplicated:
-            // an observation/policy citation stays typed even when the same ID
-            // also appears in `causes`.
             if let Err(detail) = check_reference(event, found, *kind, &lookup, &continued) {
                 reason = Some(detail);
                 break;
             }
         }
-        // Both sessions of a continuation belong to the steward's own host:
-        // only that computer can tell they are one agent conversation.
         if reason.is_none()
             && let EventPayload::SessionContinued(body) = &event.payload
         {
@@ -441,8 +382,6 @@ pub fn resolve_with_quarantine(
         }
     }
 
-    // 4. Cyclic causal edges (references plus same-writer sequence edges)
-    //    quarantine every member of the strongly connected component.
     let blocked_ids: BTreeSet<EventId> = variants
         .iter()
         .filter(|(_, state)| state.status != VariantStatus::Valid)
@@ -491,12 +430,8 @@ pub fn resolve_with_quarantine(
         ));
     }
 
-    // 5. Propagate pending state to every event whose causally required target
-    //    or available same-stream predecessor is not eligible.
     propagate_pending(&candidates, &mut variants);
 
-    // Sequence gaps are diagnostics, never blockers. A gap differs from an
-    // available-but-ineligible predecessor, which is reported separately.
     let mut stream_sequences: BTreeMap<(ProjectSlug, String), BTreeMap<u64, EventId>> =
         BTreeMap::new();
     for (id, (digest, event)) in &candidates {
@@ -533,8 +468,6 @@ pub fn resolve_with_quarantine(
         }
     }
 
-    // Missing-reference diagnostics (pending is not an error, but it must be
-    // visible in convergent state).
     for ((id, _), state) in &variants {
         if state.status == VariantStatus::Pending
             && state.reason.as_deref() == Some("missing_reference")
@@ -583,7 +516,6 @@ pub fn resolve_with_quarantine(
         }
     }
 
-    // 6. Kahn topological order over the eligible set.
     let eligible: BTreeSet<EventId> = candidates
         .iter()
         .filter(|(id, (digest, _))| {
@@ -602,7 +534,6 @@ pub fn resolve_with_quarantine(
     }
     let ancestors = CausalIndex::new(&ordered, &edges);
 
-    // 7. Canonical event-set digest over validated/pending input variants.
     let mut digest_items: Vec<(EventId, Sha256)> = variants
         .iter()
         .filter(|(_, state)| matches!(state.status, VariantStatus::Valid | VariantStatus::Pending))
@@ -635,21 +566,10 @@ pub fn resolve_with_quarantine(
     }
 }
 
-/// Propagate pending state to every event whose causally required target
-/// or available same-stream predecessor is not eligible. A later event of
-/// one stream must never skip a pending predecessor just because that
-/// predecessor was excluded from the sequence edges.
-///
-/// Pending spreads in rounds: an event turns pending in the round after
-/// one of its blockers did, and is reported as `pending_reference` when a
-/// reference target was already blocked by then. Walking the rounds as
-/// breadth-first layers visits each event once instead of rescanning the
-/// whole set per round.
 fn propagate_pending(
     candidates: &BTreeMap<EventId, (Sha256, Event)>,
     variants: &mut BTreeMap<(EventId, Sha256), VariantState>,
 ) {
-    // Every id that is ineligible as of the current round.
     let mut blocked: BTreeSet<EventId> = variants
         .iter()
         .filter(|(_, state)| state.status != VariantStatus::Valid)
@@ -749,9 +669,6 @@ enum RefKind {
     Policy,
 }
 
-/// Every declared reference role of one event, including body references.
-/// Roles are never deduplicated by ID: the same target can be both a generic
-/// cause and a typed citation, and the typed constraint still applies.
 fn references(event: &Event) -> Vec<(EventId, RefKind)> {
     let mut refs = Vec::new();
     let Refs {
@@ -814,12 +731,10 @@ fn references(event: &Event) -> Vec<(EventId, RefKind)> {
     refs
 }
 
-/// Unique reference target IDs (graph edges do not care about the role).
 fn reference_ids(event: &Event) -> BTreeSet<EventId> {
     references(event).into_iter().map(|(id, _)| id).collect()
 }
 
-/// Whether `session` is `owner` or continues it through attested continuations.
 fn continues(
     session: &SessionId,
     owner: &SessionId,
@@ -910,8 +825,20 @@ fn check_reference(
             require_same_node(event, target, "attempt")?;
             let target_session = target.payload.agent().map(|agent| &agent.session);
             let event_session = event.payload.agent().map(|agent| &agent.session);
+            let cross_session_reconcile = matches!(
+                &event.payload,
+                EventPayload::WorkProgress(body)
+                    if matches!(
+                        body.status,
+                        WorkStatus::Done | WorkStatus::Verified | WorkStatus::Dropped
+                    ) && body
+                        .note
+                        .as_deref()
+                        .is_some_and(|note| !note.trim().is_empty())
+            );
             if let (Some(owner), Some(author)) = (target_session, event_session)
                 && !continues(author, owner, continued)
+                && !cross_session_reconcile
             {
                 return Err("an attempt reference must belong to the authoring session".to_owned());
             }
@@ -950,9 +877,6 @@ fn check_reference(
                         if result.observation.as_ref() != Some(&target.id) {
                             continue;
                         }
-                        // Only a passed result can ever be evidence; a failed or
-                        // not-proven observation must never verify work
-                        //.
                         if observed.result != crate::model::cards::CheckResult::Passed {
                             return Err(
                                 "work progress evidence must cite a passed observation".to_owned()
@@ -971,10 +895,6 @@ fn check_reference(
                                     .to_owned(),
                             );
                         }
-                        // The observation must be bound to the delivery of the
-                        // same node and attempt. The delivery's required receipt
-                        // reference supplies the receipt binding available before
-                        // the delivery projection.
                         let Some(delivery_id) = &target.refs.delivery else {
                             return Err("a cited observation must belong to a delivery".to_owned());
                         };
@@ -1039,7 +959,6 @@ fn require_same_node(event: &Event, target: &Event, what: &str) -> std::result::
     Ok(())
 }
 
-/// Direct predecessors per event: reference targets plus same-writer sequence.
 fn edge_graph(
     eligible: &BTreeSet<EventId>,
     lookup: &BTreeMap<EventId, Event>,
@@ -1143,7 +1062,6 @@ fn strongly_connected(
     nodes: &BTreeSet<EventId>,
     edges: &BTreeMap<EventId, BTreeSet<EventId>>,
 ) -> Vec<Vec<EventId>> {
-    // Iterative Tarjan.
     struct Frame {
         node: EventId,
         next: usize,
@@ -1236,9 +1154,6 @@ mod tests {
         EventId::parse(&format!("{index:026}")).expect("test id")
     }
 
-    /// Random DAGs in topological order: each event continues its stream
-    /// (sequence edge to the stream's previous event) and cites up to three
-    /// earlier events. `before` must equal the naive transitive closure.
     #[test]
     fn causal_index_matches_the_full_ancestor_closure() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -1294,7 +1209,6 @@ mod tests {
             assert!(!index.before(&id(count + 1), &id(0)), "unknown events");
         }
     }
-    /// The round-by-round rescan `propagate_pending` replaced, as the oracle.
     fn propagate_by_rounds(
         candidates: &BTreeMap<EventId, (Sha256, Event)>,
         variants: &mut BTreeMap<(EventId, Sha256), VariantState>,
@@ -1389,9 +1303,6 @@ mod tests {
         crate::model::parse_event(line.as_bytes(), &source).expect("rule event")
     }
 
-    /// Random streams with gaps, missing and cyclic references and mixed
-    /// starting statuses: one breadth-first pass marks the same events pending
-    /// with the same reasons as the round-by-round rescan.
     #[test]
     fn pending_propagation_matches_the_round_by_round_rescan() {
         let mut state = 0x853c_49e6_748f_ea9b_u64;
@@ -1408,7 +1319,6 @@ mod tests {
             for index in 1..=count {
                 let mut causes = BTreeSet::new();
                 for _ in 0..next(3) {
-                    // `count + 5` stays absent; any other id may point forward.
                     let cause = 1 + next(count + 5);
                     if cause != index {
                         causes.insert(cause);
@@ -1432,7 +1342,6 @@ mod tests {
                 );
                 candidates.insert(event.id.clone(), (digest, event));
             }
-            // A quarantined duplicate variant that is not a candidate.
             let duplicate = id(count + 3);
             variants.insert(
                 (duplicate, Sha256::from_bytes(b"other")),

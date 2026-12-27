@@ -1,15 +1,9 @@
-/**
- * Project overview under the header: one discrete segment per step (never a
- * percentage bar), grouped by state, with a legend of counts. On a
- * long project, older finished steps fold into one bar so the recent, working
- * and planned squares stay readable.
- */
-
-import { useRef, type CSSProperties } from "react";
+import { useRef, type CSSProperties, type ReactNode } from "react";
 import { tx, type MessageKey } from "../i18n";
 import { formatFinishWindow, formatWorkRange } from "../api/format";
-import type { FeatureState, ProjectForecast, ProjectState } from "../api/types";
-import { forecastBasis, reviewWaiting } from "../state/project";
+import type { FeatureState, ProjectState } from "../api/types";
+import { forecastBasis, reviewWaiting, watchingCount } from "../state/project";
+import { isWatch } from "../state/moving";
 import { isRadarCandidate } from "../graph/display";
 import { squareState } from "./PlanMap";
 import { useElementWidth } from "../hooks/useElementWidth";
@@ -28,104 +22,122 @@ const LABEL: Record<(typeof ORDER)[number], MessageKey> = {
 export function stepsByState(features: FeatureState[], waiting?: ReadonlySet<string>): FeatureState[] {
   const rank = (feature: FeatureState) => {
     const state = squareState(feature, waiting);
-    return state === "dropped" ? ORDER.length : ORDER.indexOf(state);
+    return state === "dropped" || state === "watching" ? ORDER.length : ORDER.indexOf(state);
   };
   return [...features]
-    .filter((feature) => feature.progress !== "dropped")
+    .filter((feature) => feature.progress !== "dropped" && !isWatch(feature))
     .sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title));
 }
 
-/** Squares narrower than this fold older finished steps. */
 const SQUARE_MIN = 8;
 const SQUARE_MAX = 12;
 const GAP = 2;
-/** Finished steps that stay squares when the rest fold. */
 const KEEP_FINISHED = 6;
 
 export interface OverviewBar {
-  /** Older finished steps folded into one bar, oldest first; empty when nothing folds. */
   folded: FeatureState[];
-  /** Steps drawn as squares, in order. */
   squares: FeatureState[];
-  /** Square width in px while folded; unset lets the squares share the width. */
   square?: number;
 }
 
-/** Finished: verified or done with no review waiting for the owner. */
 const isFinished = (feature: FeatureState, waiting?: ReadonlySet<string>) => {
   const state = squareState(feature, waiting);
   return state === "verified" || state === "done";
 };
 
-/** The step's latest event id; ids sort by time, so this orders finished steps. */
 function lastTouched(feature: FeatureState): string {
   const attempt = feature.attempt ?? "";
   const pulse = feature.last_pulse ?? "";
   return attempt > pulse ? attempt : pulse;
 }
 
-/**
- * Folds only when a square would be narrower than SQUARE_MIN and more than
- * KEEP_FINISHED steps are finished. Then the folded bar comes first, the last
- * finished steps follow oldest to newest, then everything not finished.
- */
 export function overviewBar(steps: FeatureState[], width: number, waiting?: ReadonlySet<string>): OverviewBar {
   const finishedOf = (feature: FeatureState) => isFinished(feature, waiting);
   const finished = steps.filter(finishedOf);
+  const byTime = () =>
+    [...finished].sort((a, b) => lastTouched(a).localeCompare(lastTouched(b)) || a.title.localeCompare(b.title));
+  if (steps.length > 0 && finished.length === steps.length) return { folded: byTime(), squares: [] };
   const fits = (width + GAP) / steps.length - GAP >= SQUARE_MIN;
   if (fits || finished.length <= KEEP_FINISHED) return { folded: [], squares: steps };
-  const byTime = [...finished].sort(
-    (a, b) => lastTouched(a).localeCompare(lastTouched(b)) || a.title.localeCompare(b.title),
-  );
-  const squares = [...byTime.slice(-KEEP_FINISHED), ...steps.filter((feature) => !finishedOf(feature))];
-  // The squares take at most four fifths of the row; the folded bar gets the rest.
+  const sorted = byTime();
+  const squares = [...sorted.slice(-KEEP_FINISHED), ...steps.filter((feature) => !finishedOf(feature))];
   const square = Math.max(2, Math.min(SQUARE_MAX, (width * 0.8 + GAP) / squares.length - GAP));
-  return { folded: byTime.slice(0, -KEEP_FINISHED), squares, square };
+  return { folded: sorted.slice(0, -KEEP_FINISHED), squares, square };
 }
 
-/** " · 2 in progress · 1 abandoned · 26 not started": the work left by who stands behind it. */
-export function workSplit(forecast: ProjectForecast): string {
-  const parts: string[] = [];
-  if (forecast.in_progress) parts.push(tx("ov.split.doing", { n: forecast.in_progress }));
-  if (forecast.abandoned) parts.push(tx("ov.split.abandoned", { n: forecast.abandoned }));
-  if (forecast.not_started) parts.push(tx("ov.split.todo", { n: forecast.not_started }));
-  return parts.map((part) => ` · ${part}`).join("");
-}
-
-export function ProjectOverview({ project, motion = false }: { project: ProjectState; motion?: boolean }) {
+export function ProjectOverview({
+  project,
+  motion = false,
+  onOpenUntouched,
+  extra,
+}: {
+  project: ProjectState;
+  motion?: boolean;
+  onOpenUntouched?: () => void;
+  extra?: ReactNode;
+}) {
   const waiting = reviewWaiting(project);
-  const steps = stepsByState(Object.values(project.features), waiting);
-  if (!steps.length) return null;
+  const all = stepsByState(Object.values(project.features), waiting);
+  const watching = watchingCount(project);
+  if (!all.length && !watching) return null;
+  const untouched = all.filter((feature) => feature.untouched === true);
+  const steps = all.filter((feature) => feature.untouched !== true);
   const counts = new Map<string, number>();
   for (const feature of steps) {
     const state = squareState(feature, waiting);
     counts.set(state, (counts.get(state) ?? 0) + 1);
   }
-  // Waiting for your review counts pending reviews only; the rest is finished.
   const finished = (counts.get("verified") ?? 0) + (counts.get("done") ?? 0);
   const summary = tx("ov.summary", { f: finished, n: steps.length });
+  const forecast = project.stats?.forecast;
+  const forecastLine = forecast?.finish
+    ? tx("ov.done_at", { when: formatFinishWindow(forecast.finish) })
+    : forecast && forecast.work_ms[1] > 0
+      ? tx("ov.left", { work: formatWorkRange(forecast.work_ms) })
+      : "";
   return (
     <div className="overview">
-      <Segments steps={steps} summary={summary} motion={motion} waiting={waiting} />
-      <span className="olegend">
+      {steps.length ? <Segments steps={steps} summary={summary} motion={motion} waiting={waiting} /> : null}
+      <div className="olegend">
         {ORDER.filter((state) => counts.get(state)).map((state) => (
           <span key={state}>
             <i className={`osw ${state}`} aria-hidden="true" />
             <b>{counts.get(state)}</b> {tx(LABEL[state])}
           </span>
         ))}
-        <span className="ototal">
-          {summary}
-          {project.stats?.forecast ? (
-            <span className="oforecast" title={forecastBasis(project.stats.forecast)}>
-              {project.stats.forecast.finish
-                ? tx("ov.done_at", { when: formatFinishWindow(project.stats.forecast.finish) })
-                : tx("ov.left", { work: formatWorkRange(project.stats.forecast.work_ms) })}
-              {workSplit(project.stats.forecast)}
-            </span>
-          ) : null}
-        </span>
-      </span>
+        {watching > 0 ? (
+          <span data-testid="overview-watching">
+            <i className="osw watching" aria-hidden="true" />
+            <b>{watching}</b> {tx("ov.watching")}
+          </span>
+        ) : null}
+        {untouched.length ? (
+          <button
+            type="button"
+            className="ountouched"
+            data-testid="overview-untouched"
+            title={tx("ov.untouched_title")}
+            disabled={!onOpenUntouched}
+            onClick={onOpenUntouched}
+          >
+            {tx("ov.untouched", { n: untouched.length })}
+          </button>
+        ) : null}
+        {extra}
+        {steps.length ? (
+          <span className="ototal">
+            {summary}
+            {watching > 0 ? (
+              <span className="owatching">{tx("ov.watching_suffix", { n: watching })}</span>
+            ) : null}
+            {forecast && forecastLine ? (
+              <span className="oforecast" title={forecastBasis(forecast)}>
+                {forecastLine}
+              </span>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -144,16 +156,22 @@ function Segments({
   const barRef = useRef<HTMLSpanElement>(null);
   const bar = overviewBar(steps, useElementWidth(barRef, 720), waiting);
   const folded = bar.folded.length;
+  const complete = folded > 0 && bar.squares.length === 0;
+  const foldTitle = complete
+    ? summary
+    : folded === 1
+      ? tx("ov.folded.one")
+      : tx("ov.folded.other", { n: folded });
   return (
     <span
       ref={barRef}
-      className={folded ? "osegs folded" : "osegs"}
+      className={complete ? "osegs folded complete" : folded ? "osegs folded" : "osegs"}
       role="img"
       aria-label={summary}
       style={bar.square ? ({ "--osq": `${bar.square}px` } as CSSProperties) : undefined}
     >
       {folded ? (
-        <span className="ofold" title={folded === 1 ? tx("ov.folded.one") : tx("ov.folded.other", { n: folded })}>
+        <span className="ofold" title={foldTitle}>
           {(["verified", "done"] as const).map((state) => {
             const n = bar.folded.filter((feature) => squareState(feature, waiting) === state).length;
             return n ? <i key={state} className={state} style={{ flexGrow: n }} /> : null;

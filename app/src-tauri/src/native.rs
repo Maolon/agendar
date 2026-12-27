@@ -1,10 +1,3 @@
-//! Tauri-specific UI and notification implementations.
-//!
-//! All window/event work is scheduled on the native main thread with
-//! `AppHandle::run_on_main_thread`; OS callback threads and the watcher never
-//! touch the GUI directly. The native notification FFI itself stays inside
-//! `agendar-notify`.
-
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +11,6 @@ use agendar_notify::{
 use crate::notifications::{Availability, NoticeSink, NoticeSpec};
 use crate::ui::Ui;
 
-/// Application identifier used by the notification centre identity.
 pub const APP_ID: &str = "dev.agendar.app";
 
 struct SinkInner {
@@ -26,9 +18,6 @@ struct SinkInner {
     error: Option<String>,
 }
 
-/// The native notification sink. `show` and `withdraw` are fire-and-forget on
-/// the main thread; failures are reflected through `capability`/`reason` so the
-/// registry retries instead of pretending a banner was delivered.
 pub struct NativeSink {
     app: AppHandle,
     inner: Arc<Mutex<SinkInner>>,
@@ -59,6 +48,7 @@ impl NoticeSink for NativeSink {
         let id = NoticeId::parse(&notice.id).map_err(|error| error.to_string())?;
         let built = Notice::new(id, notice.title.clone(), notice.body.clone())
             .and_then(|built| built.with_choices(notice.choices.iter().cloned()))
+            .map(|built| built.with_sound(notice.sound))
             .map_err(|error| error.to_string())?;
         if self.lock().notifier.is_none() {
             return Err("notification backend is not started".to_owned());
@@ -82,8 +72,6 @@ impl NoticeSink for NativeSink {
                 .run_on_main_thread(post)
                 .map_err(|error| error.to_string());
         }
-        // macOS registers a notice's button category asynchronously: register
-        // it now and post a moment later, or the buttons may be missing.
         let prepared = {
             let inner = Arc::clone(&self.inner);
             let notice = Notice::new(
@@ -92,6 +80,7 @@ impl NoticeSink for NativeSink {
                 notice.body.clone(),
             )
             .and_then(|built| built.with_choices(notice.choices.iter().cloned()))
+            .map(|built| built.with_sound(notice.sound))
             .map_err(|error| error.to_string())?;
             move || {
                 let state = inner
@@ -214,7 +203,6 @@ fn forward(receiver: Receiver<NoticeEvent>, sender: Sender<NoticeEvent>) {
     });
 }
 
-/// Map the notification crate's action into the app's routing decision.
 pub fn action_of(action: NativeAction) -> crate::host::NoticeAction {
     match action {
         NativeAction::Open => crate::host::NoticeAction::Open,
@@ -222,14 +210,11 @@ pub fn action_of(action: NativeAction) -> crate::host::NoticeAction {
     }
 }
 
-/// How long a new button category gets to register before its notice posts.
 const CATEGORY_SETTLE_MS: u64 = 400;
 
-/// Real UI effects for the Tauri windows.
 pub struct TauriUi {
     app: AppHandle,
     sink: Arc<NativeSink>,
-    /// Last attention count shown in the tray, so unchanged publishes are free.
     attention: Mutex<Option<(usize, usize, usize, crate::preferences::Lang)>>,
 }
 
@@ -282,6 +267,21 @@ impl Ui for TauriUi {
         });
     }
 
+    fn open_inbox(&self) {
+        let app = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            if let Some(popover) = app.get_webview_window("popover") {
+                let _ = popover.hide();
+            }
+            crate::show_main(&app);
+            let _ = app.emit_to(
+                "main",
+                "agendar://navigate",
+                serde_json::json!({ "view": "inbox" }),
+            );
+        });
+    }
+
     fn emit_changed(&self, event: &Value) {
         let _ = self.app.emit("agendar://changed", event);
     }
@@ -312,7 +312,6 @@ impl Ui for TauriUi {
                 .attention
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            // A language switch alone also refreshes the tooltip.
             let seen = (needs, working, projects, crate::preferences::active_lang());
             if *last == Some(seen) {
                 return;

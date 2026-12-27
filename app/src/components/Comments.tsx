@@ -4,7 +4,6 @@ import type { Demo, ReviewComment } from "../api/types";
 import { MAX_COMMENT_TEXT, commentLabel, type Pin } from "../state/comments";
 import { Icon } from "./Icon";
 
-/** Inline one-line comment box: Enter saves, Esc cancels. */
 export function CommentBox({
   label,
   initial = "",
@@ -13,9 +12,7 @@ export function CommentBox({
   onCancel,
 }: {
   label: string;
-  /** Text to start from (editing a comment). */
   initial?: string;
-  /** Replaces "Comment on {label}" as the field's name. */
   ariaLabel?: string;
   onSave: (text: string) => void;
   onCancel: () => void;
@@ -24,7 +21,6 @@ export function CommentBox({
   return (
     <div className="cm-box">
       <input
-        // The box opens on a deliberate click; focus follows it.
         autoFocus
         type="text"
         aria-label={ariaLabel ?? tx("cm.box", { x: label })}
@@ -39,7 +35,6 @@ export function CommentBox({
             const trimmed = text.trim();
             if (trimmed) onSave(trimmed);
           } else if (event.key === "Escape") {
-            // Handled here: the window shortcut skips prevented events.
             event.preventDefault();
             onCancel();
           }
@@ -49,7 +44,6 @@ export function CommentBox({
   );
 }
 
-/** Numbered markers for the comments at one place. */
 export function Pins({ pins }: { pins: Pin[] }) {
   if (!pins.length) return null;
   return (
@@ -63,10 +57,6 @@ export function Pins({ pins }: { pins: Pin[] }) {
   );
 }
 
-/**
- * The comments of a sent-back version, read under the line they sit on. The
- * one the page opened on scrolls into view and takes focus.
- */
 export function PastNotes({ pins, open }: { pins: Pin[]; open: number | null }) {
   if (!pins.length) return null;
   return (
@@ -99,7 +89,6 @@ function PastNote({ pin, hot }: { pin: Pin; hot: boolean }) {
   );
 }
 
-/** The comments of a send-back, each with its location and a remove button. */
 export function CommentList({
   comments,
   demos,

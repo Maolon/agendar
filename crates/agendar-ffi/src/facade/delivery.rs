@@ -1,6 +1,3 @@
-//! Read one delivery for review: what the desktop's delivery page shows
-//! (`app/src/views/Delivery.tsx`), from the same reduced state. The revision
-//! is the one every host binds a verdict to (`guard::delivery_revision`).
 #![forbid(unsafe_code)]
 
 use agendar_core::guard::{current_receipt, delivery_revision, find_delivery};
@@ -17,9 +14,6 @@ use super::{
 };
 
 impl Session {
-    /// One delivery by its id (the `source` of a review need). The state comes
-    /// from the cached index; the text of transcripts and diffs is read from
-    /// the demo files in the Vault.
     pub fn delivery(&self, delivery_id: String) -> Result<Delivery, FfiError> {
         let id = event_id("/delivery_id", &delivery_id)?;
         let fresh = self.cached()?;
@@ -101,11 +95,6 @@ fn criterion(entry: &agendar_core::model::ProjectedCriterion) -> DeliveryCriteri
     }
 }
 
-/// The send-back `sent` received, each comment beside the reply of the
-/// redelivery that answers it, when there is one (`redeliveryOf` and
-/// `sinceRows` in `app/src/state/redelivery.ts`): a reply without a comment
-/// number answers the reason, or is an overall note. `None` for a delivery
-/// that was not sent back.
 fn round(sent: &DeliveryState, redelivery: Option<&DeliveryState>) -> Option<ReviewRound> {
     let note = sent.sent_back.as_ref()?;
     let reply_to = |number: Option<usize>| {

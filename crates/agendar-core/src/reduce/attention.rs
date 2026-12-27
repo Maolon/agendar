@@ -1,10 +1,3 @@
-//! Attention rows, the single runnable predicate and stalled-agent accounting
-//!.
-//!
-//! `decide` rows, the dependency-cycle and start-conflict rescues come from the
-//! plan; lost-session and repeated-failure rescues come from the runtime and
-//! evidence projections that own their facts.
-
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,11 +10,8 @@ use crate::model::state::{
 use crate::reduce::graph::{RejectedEdge, ancestors, descendants};
 use crate::reduce::policy::{risk_scan, weight_x2};
 
-/// Largest score representable exactly by JavaScript numbers.
 pub const JS_SAFE_MAX: u64 = 9_007_199_254_740_991;
 
-/// One lost-session rescue input: a host-owned loss fact attached to the
-/// feature that session was working on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LostSession {
     pub session: SessionId,
@@ -30,20 +20,16 @@ pub struct LostSession {
     pub since: UtcTime,
 }
 
-/// Extra rescue inputs that are not part of `ProjectState`.
 pub struct RescueInputs<'a> {
     pub rejected: &'a [RejectedEdge],
     pub start_conflicts: &'a [(NodePath, EventId, UtcTime)],
     pub lost_sessions: &'a [LostSession],
     pub event_ts: &'a BTreeMap<EventId, UtcTime>,
-    /// Attempts whose fold status is dropped.
     pub dropped_attempts: &'a BTreeSet<EventId>,
-    /// When each closed step closed (`reduce::moot`).
     pub closed_steps: &'a BTreeMap<NodePath, UtcTime>,
     pub as_of: UtcTime,
 }
 
-/// Accepted upstream → downstream adjacency of a finished project.
 pub fn adjacency(project: &ProjectState) -> BTreeMap<NodePath, BTreeSet<NodePath>> {
     let mut adjacency: BTreeMap<NodePath, BTreeSet<NodePath>> = BTreeMap::new();
     for feature in project.features.values() {
@@ -57,13 +43,10 @@ pub fn adjacency(project: &ProjectState) -> BTreeMap<NodePath, BTreeSet<NodePath
     adjacency
 }
 
-/// Did `session` apply every effective receipt that blocks `node`?
 fn receipts_applied(project: &ProjectState, session: &SessionId, node: &NodePath) -> bool {
     unapplied_receipts(project, session, node).is_empty()
 }
 
-/// Current human receipts on `node` or its upstream that `session` has not
-/// applied yet (by ack, or by a start or progress citing them).
 pub fn unapplied_receipts(
     project: &ProjectState,
     session: &SessionId,
@@ -105,16 +88,10 @@ pub fn unapplied_receipts(
     pending
 }
 
-/// The single firm-work predicate shared by asks, Stop, scheduling and ranking.
-///
-/// No OS or clock fact is read: everything comes from the convergent projection.
 pub fn runnable_for(session: &SessionId, node: &NodePath, project: &ProjectState) -> bool {
     runnable(session, node, project, true)
 }
 
-/// [`runnable_for`] except for unapplied receipts: a start that cites them
-/// applies them, so `progress started --applies` may use
-/// this together with [`unapplied_receipts`].
 pub fn runnable_except_receipts(
     session: &SessionId,
     node: &NodePath,
@@ -151,11 +128,13 @@ fn runnable(
     if terminal && !feature.handoff_pending {
         return false;
     }
-    // A pending handoff is the *only* gate an eligible replacement may bypass:
-    // an independent open ask, a pause or an unresolved upstream still blocks
-    // it. Every `waits_on` entry is a real blocker; a
-    // handoff gate contributes none of them.
-    if feature.paused || !feature.waits_on.is_empty() {
+    if project
+        .points
+        .values()
+        .any(|p| super::points::holds(p, &project.features, node))
+        || feature.paused
+        || !feature.waits_on.is_empty()
+    {
         return false;
     }
     let replacement = feature.handoff_pending
@@ -171,8 +150,6 @@ fn runnable(
     if feature.gate == Gate::AwaitingDecision && !replacement {
         return false;
     }
-    // A handoff bypasses only its own gate. An independent open ask on the same
-    // feature still needs a human answer.
     if replacement
         && project.decisions.values().any(|decision| {
             &decision.node == node
@@ -182,9 +159,6 @@ fn runnable(
     {
         return false;
     }
-    // A free step (its claim ended) is open to any agent without a hand-off,
-    // but never past a question on it: that is the owner's hold, not the
-    // agent's claim.
     if (takeover || granted)
         && project.decisions.values().any(|decision| {
             &decision.node == node
@@ -211,11 +185,6 @@ fn runnable(
     true
 }
 
-/// Whether `session` may take over `feature` without a hand-off: another
-/// session's attempt is in progress and its claim is free (the session was
-/// lost, or no word came for a day after its ETA). A held or stalled claim,
-/// and a step the owner holds (in review, paused, handed off: no claim), are
-/// never taken this way. The start still cites the attempt it replaces.
 pub fn free_for(session: &SessionId, feature: &crate::model::state::FeatureState) -> bool {
     feature.progress == Progress::Doing
         && !feature.handoff_pending
@@ -231,13 +200,6 @@ pub fn free_for(session: &SessionId, feature: &crate::model::state::FeatureState
             .is_some_and(|claim| claim.state == Lease::Free)
 }
 
-/// The owner's answer that lets `session` continue `feature` while another
-/// session's attempt on it is in progress: the session asked on the step and
-/// the owner's current answer chose the `takeover` option. It passes the
-/// other session's claim and nothing else: as for a free step, a pause, an
-/// old hand-off and a delivery in review are the owner's, and a finished or
-/// dropped step is not in progress. (`runnable` also keeps an open question
-/// and an unresolved upstream in its way.)
 pub fn granted_to<'a>(
     session: &SessionId,
     feature: &'a crate::model::state::FeatureState,
@@ -259,7 +221,6 @@ pub fn granted_to<'a>(
         .find(|grant| &grant.session == session)
 }
 
-/// Lexically sorted runnable nodes for one session.
 pub fn runnable_nodes(session: &SessionId, project: &ProjectState) -> Vec<NodePath> {
     let mut nodes: Vec<NodePath> = project
         .features
@@ -271,12 +232,6 @@ pub fn runnable_nodes(session: &SessionId, project: &ProjectState) -> Vec<NodePa
     nodes
 }
 
-/// Steps `session` may start only by applying answers it has not applied
-/// yet, with those answers: `progress started --applies <answer>` admits them
-/// (the start cites the answer, which is what applying it means). This is how
-/// a step the owner handed off after its question was answered, or a free
-/// step in that state, reaches the next agent: whoever continues applies the
-/// answer. Sorted by node.
 pub fn runnable_applying(
     session: &SessionId,
     project: &ProjectState,
@@ -292,17 +247,10 @@ pub fn runnable_applying(
         .collect()
 }
 
-/// Row id prefix of the step a lost session was on.
 pub const LOST_ROW: &str = "rescue:lost:";
-/// Row id prefix of a step of a lost session other than the one it was on.
 pub const LOST_STEP_ROW: &str = "rescue:lost-step:";
-/// Row id prefix of a claim that expired by silence.
 pub const SILENT_ROW: &str = "rescue:silent:";
 
-/// A row the board raised by correcting itself: a free step, open to any
-/// agent. It is information, not a request: it stays addressable (the owner
-/// may still pause it) but is never counted
-/// in the active Needs-you list and never announced.
 pub fn is_correction_row(item: &NeedsYouItem) -> bool {
     item.kind == NeedsKind::Rescue
         && (item.id.starts_with(LOST_ROW)
@@ -310,21 +258,16 @@ pub fn is_correction_row(item: &NeedsYouItem) -> bool {
             || item.id.starts_with(SILENT_ROW))
 }
 
-/// A question on a step closed a day ago: folded "On closed steps".
 pub fn is_folded(item: &NeedsYouItem) -> bool {
     item.closed_step
         .as_ref()
         .is_some_and(|closed| closed.folded)
 }
 
-/// A row in the active Needs-you list: everything but information rows and
-/// folded questions.
 pub fn is_active_need(item: &NeedsYouItem) -> bool {
     !is_correction_row(item) && !is_folded(item)
 }
 
-/// Workers classification: decide rows are actionable with stalled agents; every
-/// rescue row whose evidence exists is actionable.
 pub fn notification_eligible(item: &NeedsYouItem) -> bool {
     match item.kind {
         NeedsKind::Decide => item.stalled_agents > 0 && !is_folded(item),
@@ -333,7 +276,6 @@ pub fn notification_eligible(item: &NeedsYouItem) -> bool {
     }
 }
 
-/// Human-facing magnitude of an age in whole minutes.
 pub fn age_label(minutes: u64) -> String {
     if minutes < 60 {
         format!("{minutes}m")
@@ -344,12 +286,6 @@ pub fn age_label(minutes: u64) -> String {
     }
 }
 
-/// Per-project view for stalled-agent and unblocks accounting.
-///
-/// Built once per projection pass: the accepted adjacency, the sessions that
-/// can be stalled (not lost, focused on a non-terminal feature) with the
-/// upstreams of their focus, and each such session's "nothing runnable" fact,
-/// computed at most once and only when a row actually gates that session.
 struct Stalls<'a> {
     project: &'a ProjectState,
     adjacency: BTreeMap<NodePath, BTreeSet<NodePath>>,
@@ -398,7 +334,6 @@ impl<'a> Stalls<'a> {
             .collect()
     }
 
-    /// Sessions stalled on one attention row.
     fn stalled_on(&self, node: &NodePath) -> Vec<SessionId> {
         let mut sessions = Vec::new();
         for (index, (session, focus, upstreams)) in self.candidates.iter().enumerate() {
@@ -433,8 +368,6 @@ fn waiting_minutes(since: UtcTime, as_of: UtcTime) -> u64 {
     }
 }
 
-/// Project every attention row for a finished project. Scores are derived for
-/// every row; the ordering is age-based.
 pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<NeedsYouItem> {
     let mut rows: Vec<NeedsYouItem> = Vec::new();
     let stalls = Stalls::new(project);
@@ -474,9 +407,6 @@ pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<Nee
         });
     }
 
-    // An unconfirmed assumption becomes a confirm row once enough features are
-    // built on it or it is old enough. A tainted
-    // choice is rework, not a confirmation, and an answered one is history.
     for (ask, decision) in &project.decisions {
         if decision.lifecycle != DecisionLifecycle::Open || decision.mode != Mode::Assume {
             continue;
@@ -586,10 +516,6 @@ pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<Nee
         });
     }
 
-    // Every claim that ended gets an information row: each step of a lost
-    // session (the one it was on keeps its first row id) and each claim that
-    // expired by silence. Any agent may pick the step up; the row lets the
-    // owner pause it, and asks nothing.
     for (node, feature) in &project.features {
         let Some(claim) = feature
             .claim
@@ -694,14 +620,10 @@ pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<Nee
         });
     }
 
-    // A delivery whose review is still pending is a human review row. It is
-    // visible even with zero stalled agents and never creates
-    // a notification (`notification_eligible` returns false for Review).
     for delivery in project.deliveries.values() {
         if delivery.superseded_by.is_some() || delivery.review != ReviewStatus::Pending {
             continue;
         }
-        // The agent dropped the attempt that delivered it: nothing to review.
         if inputs.dropped_attempts.contains(&delivery.attempt) {
             continue;
         }
@@ -727,7 +649,6 @@ pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<Nee
             project: project.summary.slug.clone(),
             node: Some(delivery.node.clone()),
             source: delivery.id.clone(),
-            // Only a delivery that answers a decision was asked for.
             question: if delivery.receipt.is_some() {
                 format!("Review {}: does it do what you asked?", delivery.name)
             } else {
@@ -754,8 +675,6 @@ pub fn build_needs(project: &ProjectState, inputs: &RescueInputs<'_>) -> Vec<Nee
         });
     }
 
-    // Full cost-of-delay ranking: score desc, older first, then
-    // the stable item ID.
     crate::reduce::ordering::sort_needs(&mut rows);
     rows
 }
@@ -778,23 +697,8 @@ fn reason_text(stalled: u32, minutes: u64) -> (String, Msg) {
     }
 }
 
-impl crate::model::state::DecisionState {
-    // No impl body: the projection deliberately holds no local time facts.
-}
+impl crate::model::state::DecisionState {}
 
-/// Distinct non-lost sessions stalled across all rows, for fleet-level counts.
-pub fn fleet_stalled(rows: &[NeedsYouItem], project: &ProjectState) -> u32 {
-    let stalls = Stalls::new(project);
-    let mut sessions: BTreeSet<SessionId> = BTreeSet::new();
-    for row in rows {
-        if let Some(node) = &row.node {
-            sessions.extend(stalls.stalled_on(node));
-        }
-    }
-    sessions.len() as u32
-}
-
-/// Sessions stalled on each row, for `SessionState.stalled_on`.
 pub fn stalled_by_row(
     rows: &[NeedsYouItem],
     project: &ProjectState,
@@ -809,20 +713,14 @@ pub fn stalled_by_row(
     map
 }
 
-/// Whether anyone will hear an answer to an unacked question right away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Listening {
-    /// A local `agendar wait` is blocked on this question now.
     Waiting,
-    /// An agent is connected; it reads the answer at its next inbox or wait.
     Connected,
-    /// No agent is connected; the answer waits in the inbox.
     Away,
 }
 
-/// Listening state of every question in `project` that is not acked yet.
-/// `waiting` holds the asks a fresh local wait lease covers.
 pub fn listening(
     project: &ProjectState,
     waiting: &BTreeSet<EventId>,

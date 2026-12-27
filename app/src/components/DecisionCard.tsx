@@ -8,6 +8,7 @@ import type {
   Listening,
   Mode,
   ProjectSlug,
+  ProjectSummary,
   ReportState,
   UtcTime,
 } from "../api/types";
@@ -16,10 +17,13 @@ import { Facts } from "./Facts";
 import { Icon } from "./Icon";
 import { NeedSnooze } from "./NeedSnooze";
 import { OptionCard } from "./OptionCard";
-import { ImageCompare, OptionPicture } from "./OptionImages";
+import { BlobImage, ImageCompare, OptionPicture } from "./OptionImages";
+import { MediaViewer, type ViewerItem } from "./MediaViewer";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { AttachedReport } from "./Reports";
 import { Receipt } from "./Receipt";
+import { isVideoBlob, VideoPlayer } from "./VideoPlayer";
+import { PresenceSurface } from "../motion";
 
 export interface PrimaryAction {
   label: string;
@@ -43,9 +47,9 @@ const LISTENING_TEXT: Record<Listening, MessageKey> = {
 
 interface DecisionCardProps {
   project: ProjectSlug;
-  /** The Needs-you item this card answers; shows "Not now" in the main window. */
   needId?: string;
   glyph: string | undefined;
+  projectSummary?: ProjectSummary | undefined;
   slice: string;
   card: DecisionCardDto;
   mode: Mode;
@@ -53,23 +57,18 @@ interface DecisionCardProps {
   since: UtcTime;
   defaultAt: UtcTime | undefined;
   stalledAgents: number;
-  /** Whether an agent hears the answer right away. */
   listening?: Listening;
   selected: string | undefined;
   explicit: boolean;
   onSelect: (optionId: string) => void;
-  /** The human's own answer, used when `selected` is the reserved `own`. */
   ownText?: string;
   onOwnText?: (text: string) => void;
   doneWhen: Criterion[];
   onDoneWhen: (criteria: Criterion[] | null) => void;
   receiptTag: string;
   receiptSaved: boolean;
-  /** Reachable feature labels from the graph, in reading order. */
   unblockLabels: string[];
-  /** The published report whose document the card links, for its title and summary. */
   reportInfo?: ReportState | undefined;
-  /** Assumption strip for this decision, when the agent proceeded early. */
   assumption?: ReactNode;
   onSeeGraph?: () => void;
   primary: PrimaryAction;
@@ -94,17 +93,11 @@ function bots(count: number) {
   );
 }
 
-/**
- * Decision anatomy: breadcrumb, question, strip, the linked report, option
- * cards with your own answer as one more choice, the recommendation, quiet
- * context rows (unblocks, ETA trade-off, already-checked facts), receipt
- * preview and the guarded primary action. The primary label is the chosen option, never
- * "Answer".
- */
 export function DecisionCard({
   project,
   needId,
   glyph,
+  projectSummary,
   slice,
   card,
   mode,
@@ -151,7 +144,7 @@ export function DecisionCard({
   return (
     <>
       <div className="crumb">
-        <ProjectAvatar glyph={glyph} size="sm" />
+        <ProjectAvatar glyph={glyph} size="sm" project={projectSummary} />
         <span>{project}</span>
         <span className="sep">›</span>
         <Icon name="flag" className="c3" />
@@ -186,9 +179,8 @@ export function DecisionCard({
           chosenLabel={card.options.find((option) => option.id === card.recommended.option)?.label}
         />
       </div>
-      {/* A linked report is the reason behind the question: it is read before
-          the choices. Everything else that explains them follows. */}
       {card.report ? <AttachedReport project={project} blob={card.report} info={reportInfo} /> : null}
+      {card.media?.length ? <CardMediaStrip project={project} media={card.media} /> : null}
       <div
         className="opts"
         style={{ "--opt-cols": String(columns) } as CSSProperties}
@@ -299,7 +291,6 @@ export function DecisionCard({
       {selectedOption ? (
         <Receipt
           preview={{
-            // Your own words stand where an option's label would.
             chose: own ? { ...selectedOption, label: ownText.trim() || tx("dc.own_label") } : selectedOption,
             ruled_out: card.options.filter((option) => option.id !== selectedOption.id),
             done_when: doneWhen,
@@ -323,7 +314,6 @@ export function DecisionCard({
         </div>
       ) : null}
       {confirm ? (
-        // The warning itself is the amber toast the app shows for this step.
         <div className="acts dc-acts confirming">
           <button type="button" className="btn" onClick={confirm.onCancel} disabled={pending}>
             {tx("action.cancel")}
@@ -362,5 +352,57 @@ export function DecisionCard({
           : ""}
       </span>
     </>
+  );
+}
+
+function CardMediaStrip({ project, media }: { project: string; media: NonNullable<DecisionCardDto["media"]> }) {
+  const [viewing, setViewing] = useState<number | null>(null);
+  const viewerItems: ViewerItem[] = media.map((item, index) =>
+    isVideoBlob(item.blob)
+      ? {
+          kind: "video",
+          blob: item.blob,
+          poster: item.poster,
+          title: item.caption ?? `Video ${index + 1}`,
+          durationMs: item.duration_ms,
+        }
+      : {
+          kind: "image",
+          blob: item.blob,
+          title: item.caption ?? `Image ${index + 1}`,
+        },
+  );
+  return (
+    <div className="ag-card-media" aria-label="Attached media">
+      {media.map((item, index) => (
+        <div key={`${item.blob.sha256}:${index}`} className="ag-card-media-item">
+          {isVideoBlob(item.blob) ? (
+            <VideoPlayer
+              project={project}
+              blob={item.blob}
+              poster={item.poster}
+              caption={item.caption}
+              durationMs={item.duration_ms}
+              lazy={false}
+              onExpand={() => setViewing(index)}
+            />
+          ) : (
+            <button
+              type="button"
+              className="ag-card-media-img"
+              onClick={() => setViewing(index)}
+            >
+              <BlobImage project={project} blob={item.blob} alt={item.caption ?? `Media ${index + 1}`} lazy={false} />
+              {item.caption ? <span className="ag-video-cap">{item.caption}</span> : null}
+            </button>
+          )}
+        </div>
+      ))}
+      <PresenceSurface open={viewing !== null && viewerItems.length > 0} preset="modal" panelSelector=".mv-body" portal>
+        {viewing !== null && viewerItems.length > 0 ? (
+          <MediaViewer project={project} items={viewerItems} start={viewing} onClose={() => setViewing(null)} />
+        ) : null}
+      </PresenceSurface>
+    </div>
   );
 }

@@ -1,49 +1,17 @@
-//! The detail codes a host hands on as part of its contract.
-//!
-//! An [`AgendarError`](super::AgendarError) names the rule that failed in
-//! `detail`, a short code such as `vault_manifest_malformed`. The core has a
-//! few hundred of them and most belong to an agent's own request. The ones
-//! listed here can reach a host that shows the owner's side (such as a mobile
-//! client): a
-//! host passes a detail on as a field only when [`listed`] knows it, so the
-//! other end can mirror the list as a closed set. A code is never renamed or
-//! reused once it is here; new ones are added.
-//!
-//! [`CORE`] are raised by this crate, each written at its check. [`HOST`]
-//! are set by a host at its own boundary, where the core gives no detail (a
-//! plain file error, an id that does not parse).
-
-/// `vault.json` is still a placeholder of the sync app: its content is not
-/// on this device. Retry when it has downloaded.
 pub const VAULT_MANIFEST_NOT_ON_DEVICE: &str = "vault_manifest_not_on_device";
-/// The Vault folder or `vault.json` could not be read, and the core cannot
-/// tell why (no access, offline, a failing disk).
 pub const VAULT_UNREADABLE: &str = "vault_unreadable";
-/// A file or folder in this device's own data directory could not be read or
-/// written, and the core cannot tell why.
 pub const LOCAL_DATA_UNREADABLE: &str = "local_data_unreadable";
-/// An event id (an ask, an answer, a delivery) that is not one.
 pub const INVALID_EVENT_ID: &str = "invalid_event_id";
-/// An `expected_revision` that is not a revision.
 pub const INVALID_REVISION: &str = "invalid_revision";
-/// An option id that is not one.
 pub const INVALID_OPTION_ID: &str = "invalid_option_id";
-/// A project slug that is not one.
 pub const INVALID_PROJECT: &str = "invalid_project";
-/// A time that is not an RFC 3339 UTC time.
 pub const INVALID_TIME: &str = "invalid_time";
-/// An id this device has not read.
 pub const NOT_FOUND: &str = "not_found";
-/// An own answer longer than the card allows.
 pub const OWN_ANSWER_TOO_LONG: &str = "own_answer_too_long";
-/// The echoed label is not the chosen option's.
 pub const ECHO_MISMATCH: &str = "echo_mismatch";
-/// The card's guard needs the chosen option's label echoed.
 pub const ECHO_MISSING: &str = "echo_missing";
-/// A hand-off on a rescue row that has nobody to hand the step to.
 pub const HANDOFF_NOT_OFFERED: &str = "handoff_not_offered";
 
-/// Details a host sets at its own boundary.
 pub const HOST: &[&str] = &[
     VAULT_MANIFEST_NOT_ON_DEVICE,
     VAULT_UNREADABLE,
@@ -60,9 +28,7 @@ pub const HOST: &[&str] = &[
     HANDOFF_NOT_OFFERED,
 ];
 
-/// Details this crate raises, in the spelling of the check that raises them.
 pub const CORE: &[&str] = &[
-    // The Vault folder and its manifest (`vault/paths.rs`).
     "vault_root_missing",
     "vault_missing",
     "vault_symlink",
@@ -76,7 +42,6 @@ pub const CORE: &[&str] = &[
     "vault_path",
     "vault_path_not_directory",
     "vault_escape",
-    // This device's data directory (`runtime/paths.rs`, `runtime/local_state.rs`).
     "empty_path",
     "invalid_path",
     "not_a_directory",
@@ -92,7 +57,6 @@ pub const CORE: &[&str] = &[
     "local_state_serialize",
     "local_state_unsupported",
     "lock_timeout",
-    // This device's identity, config and runtime journal.
     "missing_identity",
     "identity_missing_version",
     "identity_version",
@@ -103,7 +67,6 @@ pub const CORE: &[&str] = &[
     "runtime_missing_version",
     "runtime_version",
     "runtime_malformed",
-    // The local index (`index/`).
     "index_alias",
     "index_digest",
     "index_id",
@@ -121,8 +84,6 @@ pub const CORE: &[&str] = &[
     "cached_event_missing",
     "projection_decode",
     "policy_projection",
-    // Reading writer files and demo files (`index/ingest.rs`, `vault/reader.rs`,
-    // `vault/blobs.rs`).
     "source_waiting",
     "source_missing",
     "source_not_file",
@@ -132,7 +93,6 @@ pub const CORE: &[&str] = &[
     "blob_missing",
     "blob_pending_digest",
     "blob_pending_length",
-    // Appending this device's events (`vault/writer.rs`).
     "vault_io",
     "pending_bytes_unreadable",
     "writer_journal_malformed",
@@ -142,7 +102,6 @@ pub const CORE: &[&str] = &[
     "event_line_too_long",
     "id_exhausted",
     "seq_exhausted",
-    // What the owner asks for: an answer, a rescue, a verdict, a snooze.
     "project_not_found",
     "decision_not_found",
     "decision_withdrawn",
@@ -162,21 +121,31 @@ pub const CORE: &[&str] = &[
     "snooze_too_long",
     "snooze_default_near",
     "need_not_waiting",
-    // The text and place rules of an event the owner writes (`model/validate.rs`).
     "blank_string",
     "length",
     "control_character",
     "demo_out_of_range",
     "line_out_of_range",
     "region_out_of_range",
+    "annotation_line_out_of_range",
+    "annotation_quote_not_found",
+    "mail_thread_not_found",
+    "mail_thread_ref_self",
+    "mail_handoff_self",
+    "mail_handoff_target",
+    "mail_handoff_target_resolved",
+    "mail_handoff_max_hops",
+    "mail_handoff_not_found",
+    "mail_handoff_not_incoming",
+    "mail_handoff_chain_closed",
+    "mail_handoff_not_actionable",
+    "mail_handoff_project",
 ];
 
-/// The listed code equal to `detail`, when the contract has it.
 pub fn listed(detail: &str) -> Option<&'static str> {
     all().find(|code| *code == detail)
 }
 
-/// Every listed code: [`CORE`], then [`HOST`].
 pub fn all() -> impl Iterator<Item = &'static str> {
     CORE.iter().chain(HOST).copied()
 }

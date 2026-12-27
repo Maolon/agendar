@@ -12,17 +12,12 @@ interface StepDropProps {
   onRefresh?: (() => void) | undefined;
 }
 
-/** The agent that holds a step in progress, by its harness name. */
 export function holderOf(project: ProjectState, feature: FeatureState): string | null {
   if (feature.progress !== "doing") return null;
   if (feature.claim ? feature.claim.state === "free" : feature.liveness === "lost") return null;
   return harnessLabel(feature.session ? project.sessions[feature.session]?.harness : undefined);
 }
 
-/**
- * The owner drops one step: a link, then one inline confirm with an optional
- * note. A step someone works on names its holder in the confirm.
- */
 export function StepDrop({ project, feature, canMutate, onRefresh }: StepDropProps) {
   const client = useClient();
   const [open, setOpen] = useState(false);
@@ -38,7 +33,7 @@ export function StepDrop({ project, feature, canMutate, onRefresh }: StepDropPro
     setPending(true);
     setFailure(null);
     try {
-      await client.dropSteps(request.current(project.summary.slug, [feature.node], note));
+      await request.current(project.summary.slug, [feature.node], note, (request) => client.dropSteps(request));
       setOpen(false);
       setNote("");
       onRefresh?.();

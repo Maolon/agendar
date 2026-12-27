@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `FfiError.Core.detail` is a closed set: the list in
-//! `agendar_core::error::details`. Three things hold it closed. The facade's
-//! conversion drops a detail the list does not have (unit tests in
-//! `facade/mod.rs`). Every detail the facade itself writes is in the list
-//! (the scan below, so none of its own is dropped by mistake). And every
-//! listed code is still raised somewhere, so the list does not keep names
-//! nothing uses.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +16,6 @@ fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The sources of a crate of this workspace, as (name, text).
 fn sources(krate: &str) -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -47,17 +38,13 @@ fn sources(krate: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The calls that take a detail, and which argument it is.
 const CALLS: [(&str, usize); 4] = [
     ("with_detail(", 0),
     ("validation_at(", 1),
-    // The facade's own two helpers (`write.rs`, `shared.rs`).
     ("invalid(", 1),
     ("named(", 2),
 ];
 
-/// Argument `index` of the call whose arguments start at `rest`, trimmed.
-/// Splits at top-level commas; strings and nested brackets are skipped.
 fn argument(rest: &str, index: usize) -> &str {
     let (mut depth, mut in_string, mut escaped) = (0_i32, false, false);
     let (mut start, mut seen) = (0, 0);
@@ -89,8 +76,6 @@ fn argument(rest: &str, index: usize) -> &str {
     rest[start..].trim()
 }
 
-/// The name of a constant of `details` as its code: the two are the same
-/// word (`OWN_ANSWER_TOO_LONG` is `own_answer_too_long`), checked below.
 fn constant(argument: &str) -> Option<String> {
     argument
         .strip_prefix("details::")
@@ -101,20 +86,16 @@ fn constant(argument: &str) -> Option<String> {
 fn every_detail_the_facade_writes_is_listed() {
     let mut written = 0;
     for (name, text) in sources("agendar-ffi") {
-        // What a file's own unit tests build is not what the facade emits.
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();
         for (call, index) in CALLS {
             for (at, _) in code.match_indices(call) {
                 let before = &code[..at];
-                // The helper's definition, or a longer name ending the same.
                 if before.ends_with("fn ")
                     || before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 {
                     continue;
                 }
                 let detail = argument(&code[at + call.len()..], index);
-                // A helper passing its own parameter on: its callers are
-                // scanned by its name.
                 if detail == "detail" {
                     continue;
                 }
@@ -133,7 +114,6 @@ fn every_detail_the_facade_writes_is_listed() {
             }
         }
     }
-    // The scan found the facade's details (it would pass on nothing found).
     assert!(written >= 15, "{written}");
 }
 
@@ -179,7 +159,6 @@ fn every_listed_detail_is_still_raised() {
         );
     }
     for code in details::HOST {
-        // Declared under its own name, and used by the facade under it.
         let constant = code.to_ascii_uppercase();
         assert!(
             list.contains(&format!("pub const {constant}: &str = \"{code}\";")),

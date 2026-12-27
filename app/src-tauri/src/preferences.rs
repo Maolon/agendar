@@ -1,10 +1,3 @@
-//! Local-only UI preferences (`<data>/preferences.json`).
-//!
-//! Preferences never live in the Vault. They carry a content revision so a
-//! stale write is refused instead of overwriting a newer choice, and the
-//! explicit native-notification consent bit that gates the OS permission
-//! request.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -15,38 +8,104 @@ use agendar_core::error::{AgendarError, ErrorCode, Result};
 use agendar_core::model::{Sha256, UtcTime, canonical_json};
 use agendar_core::runtime::{LocalPaths, read_json_value, write_json_atomic};
 
-/// Current local preferences file version.
 pub const PREFERENCES_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub v: u8,
-    /// Local write counter; the wire revision is the content hash.
     pub revision: u64,
     pub theme: String,
     pub motion: bool,
-    /// Legacy. Snoozes are `need.snoozed` events in the Vault now; what an
-    /// earlier build stored here is dropped on load. The key is still read
-    /// and written (always empty) so that files of either build load in the
-    /// other.
     pub snoozed: BTreeMap<String, UtcTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_looked_at: Option<UtcTime>,
     pub last_looked_ids: Vec<String>,
-    /// Explicit consent to request the OS notification permission. Default off.
     pub notifications: bool,
-    /// UI language: `auto` (follow the system), `en`, `zh-Hans` or `zh-Hant`.
     #[serde(default = "auto_language")]
     pub language: String,
-    /// Hand-off items the user closed for good on this computer. The step is
-    /// untouched; only the item stops showing. Pruned to items still waiting.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dismissed: BTreeSet<String>,
-    /// Look for a newer Agendar release now and then. Default on; written
-    /// only when off, so earlier builds still read the file.
     #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
     pub update_check: bool,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub notification_sound: bool,
+    #[serde(default = "calm_skin", skip_serializing_if = "is_calm_skin")]
+    pub skin: String,
+    #[serde(default = "studio_off", skip_serializing_if = "is_studio_off")]
+    pub studio_mode: String,
+    #[serde(
+        default = "standard_layout",
+        skip_serializing_if = "is_standard_layout"
+    )]
+    pub layout: String,
+    #[serde(
+        default = "auto_studio_pack",
+        skip_serializing_if = "is_auto_studio_pack"
+    )]
+    pub studio_pack: String,
+}
+
+fn calm_skin() -> String {
+    "calm".to_owned()
+}
+
+fn is_calm_skin(value: &String) -> bool {
+    value == "calm"
+}
+
+fn studio_off() -> String {
+    "off".to_owned()
+}
+
+fn is_studio_off(value: &String) -> bool {
+    value == "off"
+}
+
+fn standard_layout() -> String {
+    "standard".to_owned()
+}
+
+fn is_standard_layout(value: &String) -> bool {
+    value == "standard"
+}
+
+fn auto_studio_pack() -> String {
+    "auto".to_owned()
+}
+
+fn is_auto_studio_pack(value: &String) -> bool {
+    value == "auto"
+}
+
+pub const SKINS: [&str; 3] = ["calm", "cozy-studio", "warm-paper"];
+
+pub const STUDIO_MODES: [&str; 3] = ["off", "strip", "room"];
+
+pub const LAYOUTS: [&str; 2] = ["standard", "studio"];
+
+pub const STUDIO_PACKS: [&str; 2] = ["auto", "builtin:salon"];
+
+pub fn is_valid_skin(skin: &str) -> bool {
+    SKINS.contains(&skin)
+        || skin
+            .strip_prefix("pack:")
+            .is_some_and(crate::themes::is_valid_slug)
+}
+
+pub fn is_valid_studio_mode(mode: &str) -> bool {
+    STUDIO_MODES.contains(&mode)
+}
+
+pub fn is_valid_layout(layout: &str) -> bool {
+    LAYOUTS.contains(&layout)
+}
+
+pub fn is_valid_studio_pack(pack: &str) -> bool {
+    STUDIO_PACKS.contains(&pack)
+        || pack
+            .strip_prefix("pack:")
+            .is_some_and(crate::themes::is_valid_slug)
 }
 
 const fn enabled() -> bool {
@@ -57,18 +116,14 @@ const fn is_enabled(value: &bool) -> bool {
     *value
 }
 
-/// At most this many dismissed items are remembered.
 pub const MAX_DISMISSED: usize = 256;
 
 fn auto_language() -> String {
     "auto".to_owned()
 }
 
-/// The UI languages a person can choose.
 pub const LANGUAGES: [&str; 4] = ["auto", "en", "zh-Hans", "zh-Hant"];
 
-/// The language of text the host writes itself: notifications and the tray
-/// tooltip. The app renders everything else from its own catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     En,
@@ -77,7 +132,6 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// `auto` (or anything unknown) follows the system's preferred languages.
     pub fn resolve(preference: &str) -> Self {
         match preference {
             "en" => Self::En,
@@ -87,8 +141,6 @@ impl Lang {
         }
     }
 
-    /// The same mapping as the app's `languageOfTag`: Chinese with a Hant
-    /// script or a TW/HK/MO region is Traditional, other Chinese Simplified.
     pub fn of_tag(tag: &str) -> Option<Self> {
         let tag = tag
             .split('.')
@@ -116,7 +168,6 @@ impl Lang {
         }
     }
 
-    /// One of three translations of a template.
     pub const fn pick(
         self,
         en: &'static str,
@@ -147,8 +198,6 @@ impl Lang {
     }
 }
 
-/// The language the host last applied, for code without the preferences at
-/// hand (the tray). Set by the host when preferences load or change.
 static ACTIVE_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn set_active_lang(lang: Lang) {
@@ -159,7 +208,6 @@ pub fn active_lang() -> Lang {
     Lang::from_code(ACTIVE_LANG.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Fill `{name}` placeholders of a picked template.
 pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let mut text = template.to_owned();
     for (name, value) in values {
@@ -168,9 +216,6 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     text
 }
 
-/// The system's first preferred language Agendar speaks, else English. macOS
-/// keeps the person's order in AppleLanguages (what the app's web view sees);
-/// elsewhere the locale variables carry it.
 fn system_lang() -> Lang {
     static CACHE: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| {
@@ -212,6 +257,11 @@ impl Default for Preferences {
             language: auto_language(),
             dismissed: BTreeSet::new(),
             update_check: true,
+            notification_sound: true,
+            skin: calm_skin(),
+            studio_mode: studio_off(),
+            layout: standard_layout(),
+            studio_pack: auto_studio_pack(),
         }
     }
 }
@@ -263,6 +313,34 @@ impl Preferences {
                 "language must be auto, en, zh-Hans or zh-Hant.",
             ));
         }
+        if !is_valid_skin(&self.skin) {
+            return Err(AgendarError::validation_at(
+                "/preferences/skin",
+                "preferences_skin",
+                "skin must be calm, cozy-studio, warm-paper or pack:<slug>.",
+            ));
+        }
+        if !is_valid_studio_mode(&self.studio_mode) {
+            return Err(AgendarError::validation_at(
+                "/preferences/studio_mode",
+                "preferences_studio_mode",
+                "studio_mode must be off, strip or room.",
+            ));
+        }
+        if !is_valid_layout(&self.layout) {
+            return Err(AgendarError::validation_at(
+                "/preferences/layout",
+                "preferences_layout",
+                "layout must be standard or studio.",
+            ));
+        }
+        if !is_valid_studio_pack(&self.studio_pack) {
+            return Err(AgendarError::validation_at(
+                "/preferences/studio_pack",
+                "preferences_studio_pack",
+                "studio_pack must be auto, builtin:salon or pack:<slug>.",
+            ));
+        }
         if self.dismissed.len() > MAX_DISMISSED {
             return Err(AgendarError::validation_at(
                 "/preferences/dismissed",
@@ -280,7 +358,6 @@ impl Preferences {
         Ok(())
     }
 
-    /// The wire revision: a content hash, never the minute-tick generation.
     pub fn wire_revision(&self) -> Sha256 {
         let mut value = json!([
             "preferences",
@@ -292,28 +369,49 @@ impl Preferences {
             self.last_looked_ids,
             self.notifications,
         ]);
-        // A chosen language joins the hash; `auto` keeps earlier revisions.
         if self.language != "auto"
             && let Value::Array(items) = &mut value
         {
             items.push(json!(self.language));
         }
-        // Dismissed items join only when there are some, for the same reason.
         if !self.dismissed.is_empty()
             && let Value::Array(items) = &mut value
         {
             items.push(json!(["dismissed", self.dismissed]));
         }
-        // Turning update checks off joins only then, for the same reason.
         if !self.update_check
             && let Value::Array(items) = &mut value
         {
             items.push(json!(["update_check", false]));
         }
+        if !self.notification_sound
+            && let Value::Array(items) = &mut value
+        {
+            items.push(json!(["notification_sound", false]));
+        }
+        if self.skin != "calm"
+            && let Value::Array(items) = &mut value
+        {
+            items.push(json!(["skin", self.skin]));
+        }
+        if self.studio_mode != "off"
+            && let Value::Array(items) = &mut value
+        {
+            items.push(json!(["studio_mode", self.studio_mode]));
+        }
+        if self.layout != "standard"
+            && let Value::Array(items) = &mut value
+        {
+            items.push(json!(["layout", self.layout]));
+        }
+        if self.studio_pack != "auto"
+            && let Value::Array(items) = &mut value
+        {
+            items.push(json!(["studio_pack", self.studio_pack]));
+        }
         Sha256::from_bytes(canonical_json(&value).as_bytes())
     }
 
-    /// The frontend `Preferences` projection.
     pub fn view(&self) -> Value {
         json!({
             "theme": self.theme,
@@ -325,6 +423,11 @@ impl Preferences {
             "language": self.language,
             "dismissed": self.dismissed,
             "update_check": self.update_check,
+            "notification_sound": self.notification_sound,
+            "skin": self.skin,
+            "studio_mode": self.studio_mode,
+            "layout": self.layout,
+            "studio_pack": self.studio_pack,
         })
     }
 
@@ -354,5 +457,196 @@ mod lang_tests {
         assert_eq!(Lang::of_tag("C"), None);
         assert_eq!(Lang::resolve("zh-Hant"), Lang::ZhHant);
         assert_eq!(fill("{a} and {b}", &[("a", "1"), ("b", "2")]), "1 and 2");
+    }
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::*;
+
+    #[test]
+    fn notification_sound_defaults_on_and_joins_the_revision_only_when_off() {
+        let default = Preferences::default();
+        assert!(default.notification_sound);
+        assert_eq!(default.view()["notification_sound"], true);
+
+        let older: Preferences = serde_json::from_value(json!({
+            "v": 1,
+            "revision": 0,
+            "theme": "system",
+            "motion": true,
+            "snoozed": {},
+            "last_looked_ids": [],
+            "notifications": false,
+        }))
+        .expect("older file");
+        assert!(older.notification_sound);
+        let legacy = json!(["preferences", 0, "system", true, {}, null, [], false,]);
+        assert_eq!(
+            older.wire_revision(),
+            Sha256::from_bytes(canonical_json(&legacy).as_bytes())
+        );
+        let written = serde_json::to_value(&older).expect("serialize");
+        assert!(written.get("notification_sound").is_none());
+
+        let silent = Preferences {
+            notification_sound: false,
+            ..Preferences::default()
+        };
+        assert_ne!(silent.wire_revision(), default.wire_revision());
+        let written = serde_json::to_value(&silent).expect("serialize");
+        assert_eq!(written["notification_sound"], false);
+        let back: Preferences = serde_json::from_value(written).expect("round trip");
+        assert!(!back.notification_sound);
+    }
+}
+
+#[cfg(test)]
+mod skin_tests {
+    use super::*;
+
+    fn legacy_file() -> Value {
+        json!({
+            "v": 1,
+            "revision": 0,
+            "theme": "system",
+            "motion": true,
+            "snoozed": {},
+            "last_looked_ids": [],
+            "notifications": false,
+        })
+    }
+
+    #[test]
+    fn skin_and_studio_mode_default_calm_and_off_and_are_not_written() {
+        let default = Preferences::default();
+        assert_eq!(default.skin, "calm");
+        assert_eq!(default.studio_mode, "off");
+        assert_eq!(default.view()["skin"], "calm");
+        assert_eq!(default.view()["studio_mode"], "off");
+        let written = serde_json::to_value(&default).expect("serialize");
+        assert!(written.get("skin").is_none());
+        assert!(written.get("studio_mode").is_none());
+    }
+
+    #[test]
+    fn a_legacy_file_loads_with_a_byte_identical_revision() {
+        let older: Preferences = serde_json::from_value(legacy_file()).expect("older file");
+        assert_eq!(older.skin, "calm");
+        assert_eq!(older.studio_mode, "off");
+        older.validate().expect("valid");
+        let legacy = json!(["preferences", 0, "system", true, {}, null, [], false]);
+        assert_eq!(
+            older.wire_revision(),
+            Sha256::from_bytes(canonical_json(&legacy).as_bytes())
+        );
+        assert_eq!(
+            older.wire_revision(),
+            Preferences::default().wire_revision()
+        );
+
+        let root = tempfile::tempdir().expect("root");
+        let path = LocalPaths::new(root.path())
+            .expect("paths")
+            .preferences_path();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, legacy_file().to_string()).expect("write");
+        let loaded = Preferences::load(root.path()).expect("load");
+        assert_eq!(loaded.wire_revision(), older.wire_revision());
+    }
+
+    #[test]
+    fn non_default_skin_or_studio_mode_changes_the_revision_and_round_trips() {
+        let default = Preferences::default();
+        let cozy = Preferences {
+            skin: "cozy-studio".to_owned(),
+            ..Preferences::default()
+        };
+        let room = Preferences {
+            studio_mode: "room".to_owned(),
+            ..Preferences::default()
+        };
+        let pack = Preferences {
+            skin: "pack:night-owl_2".to_owned(),
+            studio_mode: "strip".to_owned(),
+            layout: "studio".to_owned(),
+            studio_pack: "pack:ai-chan-studio".to_owned(),
+            ..Preferences::default()
+        };
+        let builtin = Preferences {
+            studio_pack: "builtin:salon".to_owned(),
+            ..Preferences::default()
+        };
+        for changed in [&cozy, &room, &pack, &builtin] {
+            changed.validate().expect("valid");
+            assert_ne!(changed.wire_revision(), default.wire_revision());
+            let written = serde_json::to_value(changed).expect("serialize");
+            let back: Preferences = serde_json::from_value(written).expect("round trip");
+            assert_eq!(&back, changed);
+        }
+        assert_ne!(cozy.wire_revision(), room.wire_revision());
+        let written = serde_json::to_value(&pack).expect("serialize");
+        assert_eq!(written["skin"], "pack:night-owl_2");
+        assert_eq!(written["studio_mode"], "strip");
+        assert_eq!(written["layout"], "studio");
+        assert_eq!(written["studio_pack"], "pack:ai-chan-studio");
+        assert!(
+            serde_json::to_value(&default)
+                .expect("default")
+                .get("layout")
+                .is_none()
+        );
+        assert!(
+            serde_json::to_value(&default)
+                .expect("default")
+                .get("studio_pack")
+                .is_none()
+        );
+        assert_eq!(default.view()["studio_pack"], "auto");
+    }
+
+    #[test]
+    fn invalid_skin_or_studio_mode_is_rejected() {
+        for sp in ["", "builtin:other", "pack:", "pack:../x", "pack:UPPER"] {
+            let preferences = Preferences {
+                studio_pack: sp.to_owned(),
+                ..Preferences::default()
+            };
+            assert!(preferences.validate().is_err(), "studio_pack {sp:?}");
+        }
+        for skin in [
+            "",
+            "dark",
+            "Calm",
+            "pack:",
+            "pack:../x",
+            "pack:a/b",
+            "pack:.hidden",
+            "pack:UPPER",
+            "pack:-lead",
+            "pack:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let preferences = Preferences {
+                skin: skin.to_owned(),
+                ..Preferences::default()
+            };
+            assert!(preferences.validate().is_err(), "skin {skin:?}");
+        }
+        for mode in ["", "on", "Room", "strip "] {
+            let preferences = Preferences {
+                studio_mode: mode.to_owned(),
+                ..Preferences::default()
+            };
+            assert!(preferences.validate().is_err(), "studio_mode {mode:?}");
+        }
+        let mut file = legacy_file();
+        file["skin"] = json!("pack:../../etc");
+        let root = tempfile::tempdir().expect("root");
+        let path = LocalPaths::new(root.path())
+            .expect("paths")
+            .preferences_path();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, file.to_string()).expect("write");
+        assert!(Preferences::load(root.path()).is_err());
     }
 }

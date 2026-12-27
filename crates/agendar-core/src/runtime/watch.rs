@@ -1,10 +1,3 @@
-//! Vault invalidation hints and the 60s reconciliation fallback.
-//!
-//! A filesystem watcher is only a hint that something may have changed; truth is
-//! still read from the Vault by the index. `wait` subscribes before its first
-//! query so an answer appended between the query and the wait is not missed, and
-//! a slow reconciliation deadline catches missed platform notifications.
-
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -14,25 +7,15 @@ use notify::{RecursiveMode, Watcher};
 use crate::error::Result;
 use crate::vault::Vault;
 
-/// Slow fallback reconciliation interval.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One wait outcome for a bounded receive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
-    /// The filesystem reported a change (or a possible change).
     Changed,
-    /// The timeout elapsed with no change.
     TimedOut,
-    /// The watcher channel closed; the caller must fall back to deadlines.
     Closed,
 }
 
-/// Whether a platform event can mean the Vault changed. Reads are not changes:
-/// Linux reports the index's own reads of the Vault (open, read, close without
-/// writing), which would otherwise wake `wait` again after every query. Closing
-/// a file that was open for writing still counts, and so do errors and every
-/// event the platform cannot classify.
 fn is_change(event: &notify::Result<notify::Event>) -> bool {
     use notify::event::{AccessKind, AccessMode, EventKind};
     match event {
@@ -45,17 +28,11 @@ fn is_change(event: &notify::Result<notify::Event>) -> bool {
     }
 }
 
-/// The most paths one wait hands on; a larger burst is `unclear` instead.
 const MAX_CHANGED_PATHS: usize = 4_096;
 
-/// What the platform said changed during one wait. Still only a hint: a
-/// caller that needs the truth reads the Vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// The paths the platform named, as it spelled them.
     pub paths: Vec<PathBuf>,
-    /// An event named no path, asked for a rescan or was an error, or the
-    /// burst was too large to keep: anything may have changed.
     pub unclear: bool,
 }
 
@@ -70,7 +47,6 @@ impl Changes {
     }
 }
 
-/// One platform event, reduced to what a caller may use.
 struct Hint {
     paths: Vec<PathBuf>,
     unclear: bool,
@@ -89,21 +65,16 @@ fn hint(event: notify::Result<notify::Event>) -> Hint {
     }
 }
 
-/// A live recursive watch on the Vault root.
 pub struct VaultWatch {
     receiver: Receiver<Hint>,
     _watcher: notify::RecommendedWatcher,
 }
 
 impl VaultWatch {
-    /// Start a recursive watch on the Vault root. A platform refusal is returned
-    /// so the caller can run with reconciliation only instead of failing the
-    /// command.
     pub fn start(vault: &Vault) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                // Every change, including an error event, is only a hint.
                 if is_change(&event) {
                     let _ = sender.send(hint(event));
                 }
@@ -124,19 +95,27 @@ impl VaultWatch {
                 )
                 .with_detail("vault_watch")
             })?;
+        if let Some(overlay) = vault.existing_overlay_root()? {
+            watcher
+                .watch(overlay, RecursiveMode::Recursive)
+                .map_err(|error| {
+                    crate::error::AgendarError::new(
+                        crate::error::ErrorCode::Io,
+                        format!("Cannot watch the overlay root: {error}."),
+                    )
+                    .with_detail("vault_watch")
+                })?;
+        }
         Ok(Self {
             receiver,
             _watcher: watcher,
         })
     }
 
-    /// Wait up to `timeout` for one change hint, coalescing a burst of platform
-    /// events into a single wake-up.
     pub fn wait(&self, timeout: Duration) -> WaitOutcome {
         self.wait_changes(timeout).0
     }
 
-    /// `wait`, and which paths the burst named.
     pub fn wait_changes(&self, timeout: Duration) -> (WaitOutcome, Changes) {
         let mut changes = Changes::default();
         let outcome = match self.receiver.recv_timeout(timeout) {
@@ -208,7 +187,6 @@ mod tests {
             .set_flag(notify::event::Flag::Rescan);
         assert!(hint(Ok(rescan)).unclear);
 
-        // A burst too large to keep says so instead of growing without end.
         let mut changes = Changes::default();
         for _ in 0..=MAX_CHANGED_PATHS {
             changes.add(Hint {
@@ -220,9 +198,6 @@ mod tests {
         assert!(changes.unclear);
     }
 
-    /// The desktop matches these paths against the Vault root, so the
-    /// platform must spell them as the canonical root does (a temporary
-    /// directory on macOS is reached through a symlink).
     #[test]
     fn a_written_file_is_named_under_the_canonical_vault_root() {
         use crate::vault::writer::{SystemClock, UlidIdSource};

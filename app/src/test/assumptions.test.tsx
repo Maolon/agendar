@@ -46,7 +46,6 @@ const CARD: DecisionCard = easyCard({
   reversibility: "costly",
 });
 
-/** A project whose `core/encoder` and `core/export` are built on one assumption. */
 function assumptionProject(lifecycle: "open" | "answered" = "open"): ProjectState {
   const base = makeProject("alpha");
   const feature = base.features["core/one"]!;
@@ -142,7 +141,6 @@ describe("assumptions", () => {
     expect(rework?.textContent).toContain("Overriding with Switch to MP4 marks");
     expect(rework?.textContent).toContain("2 features for rework");
     expect(rework?.textContent).toContain("WebM encoder, Export & share");
-    // Nothing is answered before the deliberate override action.
     expect(prepared(client)).toBeUndefined();
 
     await userEvent.click(screen.getByRole("button", { name: "Override with Switch to MP4" }));
@@ -185,7 +183,7 @@ describe("assumptions", () => {
     const client = createClient(createFixtureTransport(), "fixture");
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await userEvent.click(
       document.querySelector<HTMLElement>('[data-row="project:screen-clips"]') as HTMLElement,
     );
@@ -206,14 +204,11 @@ describe("assumptions", () => {
     const client = createClient(createFixtureTransport(), "fixture");
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await userEvent.click(
       document.querySelector<HTMLElement>('[data-row="project:screen-clips"]') as HTMLElement,
     );
     await userEvent.click(await screen.findByRole("button", { name: "Confirm Keep WebM" }));
-    // The assumed option is confirmed through prepare_answer → answer_decision,
-    // and the confirmed assumption leaves the page: with nothing to confirm the
-    // Assumptions section is not shown at all.
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Confirm Keep WebM" })).toBeNull(),
     );

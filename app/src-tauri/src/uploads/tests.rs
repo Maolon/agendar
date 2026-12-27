@@ -53,7 +53,6 @@ impl UploadReader for FakeReader {
     }
 }
 
-/// One due read through the reader, as the host does it.
 fn read(tracker: &mut Tracker, reader: &FakeReader, now: Instant, wall: UtcTime) -> bool {
     let due = tracker.take_due(now);
     if due.is_empty() {
@@ -69,7 +68,6 @@ fn read(tracker: &mut Tracker, reader: &FakeReader, now: Instant, wall: UtcTime)
     tracker.apply(&results, now, wall)
 }
 
-/// A tracker that has seen `a` unchanged, so the next size is a write.
 fn seeded(start: Instant) -> Tracker {
     let mut tracker = Tracker::default();
     tracker.changed(vec![file("a", 1, wall(-3600))], start, wall(0));
@@ -103,7 +101,6 @@ fn the_schedule_doubles_to_thirty_seconds_and_stops_after_ten_minutes() {
     assert_eq!(at.last(), Some(&600));
     assert_eq!(at.len(), 24);
     assert!(at.windows(2).all(|pair| pair[1] - pair[0] <= 30));
-    // Given up: the stuck line, and only one slow look from here on.
     assert_eq!(tracker.mark(), &UploadMark::Late { since: wall(0) });
     assert_eq!(
         tracker.next_due(),
@@ -119,10 +116,8 @@ fn a_write_shows_waiting_then_late_then_nothing_once_uploaded() {
     reader.set("a", UploadFlag::Waiting);
     let mut tracker = seeded(start);
     tracker.changed(vec![file("a", 2, wall(0))], start, wall(0));
-    // Nothing shows before the first read says so.
     assert_eq!(tracker.mark(), &UploadMark::Clear);
 
-    // Not uploaded, but a normal upload takes seconds: quiet for 15 s.
     assert!(!read(&mut tracker, &reader, start, wall(0)));
     assert_eq!(tracker.mark(), &UploadMark::Clear);
     assert_eq!(tracker.next_remark(wall(0)), Some(Duration::from_secs(15)));
@@ -138,7 +133,6 @@ fn a_write_shows_waiting_then_late_then_nothing_once_uploaded() {
         Some(json!({"state": "waiting", "since": "2026-11-10T14:02:00.000Z"}))
     );
 
-    // Not due yet: no read.
     assert!(!read(
         &mut tracker,
         &reader,
@@ -156,7 +150,6 @@ fn a_write_shows_waiting_then_late_then_nothing_once_uploaded() {
     assert!(read(&mut tracker, &reader, later, wall(150)));
     assert_eq!(tracker.mark(), &UploadMark::Clear);
     assert_eq!(tracker.mark().view(), None);
-    // Everything is uploaded: no further work at all.
     assert_eq!(tracker.next_due(), None);
     let reads = reader.reads();
     assert!(!read(
@@ -188,7 +181,6 @@ fn an_unchanged_listing_and_other_files_cause_no_read() {
     let start = Instant::now();
     let reader = FakeReader::default();
     let mut tracker = seeded(start);
-    // The change signal fired for another host's write: own files are as they were.
     tracker.changed(vec![file("a", 1, wall(-3600))], start, wall(0));
     assert_eq!(tracker.next_due(), None);
     assert!(!read(&mut tracker, &reader, start, wall(0)));
@@ -201,16 +193,13 @@ fn a_burst_of_writes_joins_the_schedule_instead_of_a_read_per_write() {
     let reader = FakeReader::default();
     reader.set("a", UploadFlag::Waiting);
     let mut tracker = seeded(start);
-    // One append every 2 s for a minute.
     for step in 0..30_u64 {
         let now = start + Duration::from_secs(step * 2);
         let seconds = i64::try_from(step * 2).expect("seconds");
         tracker.changed(vec![file("a", 2 + step, wall(seconds))], now, wall(seconds));
         read(&mut tracker, &reader, now, wall(seconds));
     }
-    // 0, 2, 6, 14, 30 s: five reads, not thirty.
     assert_eq!(reader.reads(), 5);
-    // Two quiet minutes are counted from the latest write: not late yet.
     assert_eq!(tracker.mark(), &UploadMark::Waiting { since: wall(0) });
 }
 
@@ -250,7 +239,6 @@ fn a_file_written_again_and_again_turns_late_ten_minutes_after_its_first_write()
     let reader = FakeReader::default();
     reader.set("a", UploadFlag::Waiting);
     let mut tracker = seeded(start);
-    // One append every 20 s: never two quiet minutes.
     for step in 0..=30_u64 {
         let now = start + Duration::from_secs(step * 20);
         let seconds = i64::try_from(step * 20).expect("seconds");
@@ -296,8 +284,6 @@ fn an_upload_that_ends_within_fifteen_seconds_never_shows() {
     assert!(!tracker.remark(wall(60)));
 }
 
-/// Measured on iCloud Drive: straight after an append to an uploaded file
-/// the flag still reads uploaded.
 #[test]
 fn uploaded_right_after_an_append_is_not_believed_until_the_first_delay() {
     let start = Instant::now();
@@ -306,22 +292,18 @@ fn uploaded_right_after_an_append_is_not_believed_until_the_first_delay() {
     let mut tracker = seeded(start);
     tracker.changed(vec![file("a", 2, wall(0))], start, wall(0));
     assert!(!read(&mut tracker, &reader, start, wall(0)));
-    // No line yet, and the file is asked again.
     assert_eq!(tracker.mark(), &UploadMark::Clear);
     assert_eq!(tracker.next_due(), Some(start + FIRST_DELAY));
 
     reader.set("a", UploadFlag::Waiting);
     read(&mut tracker, &reader, start + FIRST_DELAY, wall(2));
 
-    // A second append while waiting: a stale "uploaded" does not hide the
-    // line, which still counts from the first write.
     let again = start + Duration::from_secs(6);
     tracker.changed(vec![file("a", 3, wall(6))], again, wall(6));
     reader.set("a", UploadFlag::Uploaded);
     read(&mut tracker, &reader, again, wall(6));
     assert!(tracker.remark(wall(16)));
     assert_eq!(tracker.mark(), &UploadMark::Waiting { since: wall(0) });
-    // Believed once the delay has passed.
     let settled = start + Duration::from_secs(20);
     assert!(read(&mut tracker, &reader, settled, wall(20)));
     assert_eq!(tracker.mark(), &UploadMark::Clear);
@@ -362,7 +344,6 @@ fn a_new_write_after_giving_up_starts_the_schedule_again() {
     tracker.changed(vec![file("a", 3, wall(700))], now, wall(700));
     assert_eq!(tracker.next_due(), Some(now));
     read(&mut tracker, &reader, now, wall(700));
-    // Still the first write that never uploaded: late, since then.
     assert_eq!(tracker.mark(), &UploadMark::Late { since: wall(0) });
     assert_eq!(tracker.next_due(), Some(now + FIRST_DELAY));
 }
@@ -370,8 +351,6 @@ fn a_new_write_after_giving_up_starts_the_schedule_again() {
 const HOST: &str = "h-00000000000000000000000004";
 const OTHER: &str = "h-00000000000000000000000005";
 
-/// A Vault folder with one writer file and one attachment for this host and
-/// the same for another host.
 fn folder() -> (tempfile::TempDir, HostId, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let host = HostId::parse(HOST).expect("host");
@@ -388,7 +367,6 @@ fn folder() -> (tempfile::TempDir, HostId, PathBuf, PathBuf) {
 #[test]
 fn the_listing_is_this_hosts_writer_files_and_attachments_only() {
     let (dir, host, mine, _other) = folder();
-    // Neither a writer file nor an attachment.
     std::fs::write(mine.join("notes.txt"), b"x").expect("notes");
     std::fs::write(mine.join("blobs/.aa.png.icloud"), b"x").expect("hidden");
     std::fs::create_dir_all(mine.join("blobs/nested")).expect("nested");
@@ -402,7 +380,6 @@ fn the_listing_is_this_hosts_writer_files_and_attachments_only() {
     );
     assert_eq!(files[0].len, 5);
     assert_eq!(files[1].len, 3);
-    // Written just now on the host's clock.
     assert!((wall(0).millis() - files[1].written.millis()).abs() < 60_000);
 
     assert_eq!(Disk.project(dir.path(), "demo", &host, wall(0)).len(), 2);
@@ -427,7 +404,6 @@ fn a_signal_concerns_only_the_own_files_it_names() {
     let other = root.join("projects/demo").join(OTHER);
     let of = |paths: &[PathBuf]| concern(root, &host, paths);
 
-    // Another host's writer file and attachment, and the folders above.
     let nothing = of(&[
         other.join("operator.jsonl"),
         other.join("blobs/aa.png"),
@@ -455,7 +431,6 @@ fn a_signal_concerns_only_the_own_files_it_names() {
     );
     assert!(own.projects.is_empty() && !own.unclear);
 
-    // The own folder itself was named: that one project is listed.
     let folders = of(&[mine.clone(), mine.join("blobs")]);
     assert!(folders.files.is_empty());
     assert_eq!(
@@ -463,7 +438,6 @@ fn a_signal_concerns_only_the_own_files_it_names() {
         [&"demo".to_owned()]
     );
 
-    // Not under the root as this host spells it: the safety net's business.
     let outside = of(&[PathBuf::from("/elsewhere/projects/demo").join(HOST)]);
     assert!(outside.is_empty() && outside.unclear);
 }
@@ -476,11 +450,9 @@ fn a_named_file_joins_the_wait_and_leaves_the_rest_as_it_was() {
     reader.set("blob", UploadFlag::Waiting);
     let mut tracker = seeded(start);
 
-    // An unchanged named file is no write.
     tracker.touched(vec![file("a", 1, wall(-3600))], &[], start);
     assert_eq!(tracker.next_due(), None);
 
-    // A new attachment: it was never listed, so it is a write.
     tracker.touched(vec![file("blob", 9, wall(0))], &[], start);
     assert!(!read(&mut tracker, &reader, start, wall(0)));
     assert_eq!(
@@ -490,8 +462,6 @@ fn a_named_file_joins_the_wait_and_leaves_the_rest_as_it_was() {
     assert!(tracker.remark(wall(15)));
     assert_eq!(tracker.mark(), &UploadMark::Waiting { since: wall(0) });
 
-    // The writer file is appended to: both wait, the line counts from the
-    // older one, and two quiet minutes turn it late.
     let later = start + Duration::from_secs(20);
     tracker.touched(vec![file("a", 2, wall(20))], &[], later);
     read(&mut tracker, &reader, later, wall(20));
@@ -499,12 +469,10 @@ fn a_named_file_joins_the_wait_and_leaves_the_rest_as_it_was() {
     assert!(tracker.remark(wall(120)));
     assert_eq!(tracker.mark(), &UploadMark::Late { since: wall(0) });
 
-    // The attachment is gone from the folder: only the writer file is left.
     tracker.touched(Vec::new(), &[PathBuf::from("blob")], later);
     assert!(tracker.remark(wall(121)));
     assert_eq!(tracker.mark(), &UploadMark::Waiting { since: wall(20) });
 
-    // A later full listing with the same files finds nothing new.
     let reads = reader.reads();
     let listing = start + Duration::from_secs(21);
     tracker.changed(vec![file("a", 2, wall(20))], listing, wall(21));
@@ -512,10 +480,6 @@ fn a_named_file_joins_the_wait_and_leaves_the_rest_as_it_was() {
     assert_eq!(reader.reads(), reads);
 }
 
-/// Manual check, never part of a normal run: set `AGENDAR_UPLOAD_PROBE_DIR`
-/// to a scratch folder inside the sync folder, spelled as a user's config
-/// would spell it. Runs the real watcher on a Vault there, writes an own
-/// writer file and an own attachment, and prints how the platform names them.
 #[test]
 #[ignore = "needs a scratch folder inside iCloud Drive"]
 fn probe_how_the_watcher_spells_paths_in_a_sync_folder() {

@@ -3,11 +3,6 @@ import { createClient } from "../api/client";
 import { createFixtureTransport } from "../dev/fixtureTransport";
 import { absentApprovalRevision } from "../state/hash";
 
-/**
- * The dev fixture transport is what the browser preview demos with, so its
- * answers to the delivery commands are tested like any other client surface.
- * It is compiled out of production (`no-fixtures-in-build.test.ts`).
- */
 async function fixtureClient() {
   return createClient(createFixtureTransport(), "fixture");
 }
@@ -26,7 +21,6 @@ describe("dev fixture transport: a project with live work and a stopped step", (
     expect(
       steps.filter((step) => step.progress === "doing" && step.liveness === "live"),
     ).toHaveLength(1);
-    // No other fixture project carries the count.
     expect(
       Object.values(snapshot.state.projects).filter((project) => project.summary.stopped_steps),
     ).toHaveLength(1);
@@ -122,8 +116,6 @@ describe("dev fixture transport: delivery views", () => {
     const client = await fixtureClient();
     const snapshot = await client.getSnapshot();
     const need = snapshot.needs.find((item) => item.kind === "review")!;
-    // The native command parses this field as a SHA-256; an empty token is not
-    // a precondition and must never reach a real run.
     await expect(
       client.approveCheck({
         request_id: need.id.slice(0, 26).toUpperCase(),

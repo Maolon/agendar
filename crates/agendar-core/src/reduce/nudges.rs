@@ -1,16 +1,9 @@
-//! Nudges: derived reminders for one session, shown with its `inbox` (overdue
-//! ETAs also with `board`). A nudge is not a packet: it has no id and is never
-//! acked. An overdue ETA disappears once the agent re-estimates or finishes,
-//! measured against the same window the app shows. A plan change made by a
-//! human is shown to each session once, then a local cursor moves past it.
-
 use serde::Serialize;
 
-use crate::model::event::{Event, EventPayload};
+use crate::model::event::{CloseReason, Event, EventPayload};
 use crate::model::ids::{EventId, NodePath, ProjectSlug, SessionId, UtcTime};
 use crate::model::state::{Progress, ProjectState};
 
-/// A reminder addressed to one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Nudge {
     pub kind: NudgeKind,
@@ -18,12 +11,10 @@ pub struct Nudge {
     pub node: Option<NodePath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt: Option<EventId>,
-    /// The finish bound that passed (`eta_overdue`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_at: Option<UtcTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub late_by_s: Option<u64>,
-    /// The human edit this nudge reports (`plan_changed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<EventId>,
     pub text: String,
@@ -32,24 +23,18 @@ pub struct Nudge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NudgeKind {
-    /// The step is still running past its ETA: re-estimate or finish it.
+    DecisionPoint,
     EtaOverdue,
-    /// A human changed the goal, a step, the rules or the policy.
     PlanChanged,
-    /// A step this session was on was freed and another session took it.
     TakenOver,
 }
 
-/// Human edits to `project` in `ordered` (O-order) that a session has not
-/// been shown: after the event `after`, or from `since` when it has no cursor.
 pub fn plan_changes(
     ordered: &[Event],
     project: &ProjectSlug,
     after: Option<&EventId>,
     since: UtcTime,
 ) -> Vec<Nudge> {
-    // A cursor that is no longer in the log (an index rebuild) falls back to
-    // the time, so old edits are never replayed.
     let cursor = after.and_then(|cursor| ordered.iter().position(|event| &event.id == cursor));
     let start = cursor.map_or(0, |index| index + 1);
     ordered[start.min(ordered.len())..]
@@ -107,6 +92,9 @@ fn describe(event: &Event) -> Option<(Option<NodePath>, String)> {
                 (body.priority.is_some(), "priority"),
                 (body.slice.is_some(), "slice"),
                 (body.demo_kind.is_some(), "demo_kind"),
+                (body.kind.is_some(), "kind"),
+                (body.watch_for.is_some(), "watch_for"),
+                (body.heartbeat_s.is_some(), "heartbeat_s"),
             ] {
                 if present {
                     fields.push(name);
@@ -138,6 +126,31 @@ fn describe(event: &Event) -> Option<(Option<NodePath>, String)> {
             let text = format!("The owner dropped {node}{note}. Stop work on it; read board.");
             Some((Some(node), text))
         }
+        EventPayload::PlanClosed(body) => {
+            let node = event.refs.node.clone()?;
+            let note = note_suffix(body.note.as_deref());
+            let text = match (body.reason, &body.superseded_by) {
+                (CloseReason::Completed, _) => {
+                    format!("The owner marked {node} done{note}. Stop work on it; read board.")
+                }
+                (CloseReason::Superseded, Some(other)) => format!(
+                    "The owner marked {node} superseded by {other}{note}. Stop work on it; read board."
+                ),
+                (CloseReason::Superseded, None) => format!(
+                    "The owner marked {node} superseded{note}. Stop work on it; read board."
+                ),
+            };
+            Some((Some(node), text))
+        }
+        EventPayload::PlanReopened(body) => {
+            let node = event.refs.node.clone()?;
+            let note = note_suffix(body.note.as_deref());
+            let text = format!(
+                "The owner reopened {node}{note}: it is planned again and any agent may start it. \
+                 An attempt you had on it is over; read board."
+            );
+            Some((Some(node), text))
+        }
         EventPayload::RuleSet(_) => Some((
             None,
             "A human changed the house rules; read rules before going on.".to_owned(),
@@ -150,17 +163,54 @@ fn describe(event: &Event) -> Option<(Option<NodePath>, String)> {
     }
 }
 
-/// Nudges for the steps `session` currently runs in `project`, by node.
-/// A step on hold (waiting for a human) is never overdue. A step it was on
-/// that another session took over is told once (the local cursor).
+fn note_suffix(note: Option<&str>) -> String {
+    note.map(|note| format!(" ({})", note.trim()))
+        .unwrap_or_default()
+}
+
 pub fn for_session(project: &ProjectState, session: &SessionId) -> Vec<Nudge> {
     let mut nudges = overdue(project, session);
     nudges.extend(taken_over(project, session));
+    for point in project
+        .points
+        .values()
+        .filter(|p| p.held && super::points::current(p, &project.features))
+    {
+        let root = &project.features[&point.node];
+        for node in std::iter::once(&point.node).chain(&root.unblocks) {
+            let Some(feature) = project.features.get(node) else {
+                continue;
+            };
+            if feature.session.as_ref() != Some(session) || feature.progress.is_terminal() {
+                continue;
+            }
+            let text = if node == &point.node
+                && let Some(action) = point.pending
+            {
+                format!(
+                    "Decision {} on {node}: {action:?} requested at revision {}. Check the current revision with inbox before acting. Report the safe outcome via point. Abort never authorizes revert.",
+                    point.id, point.revision
+                )
+            } else {
+                format!(
+                    "Hold {node} at a safe point for decision {} on {}. Independent work can continue.",
+                    point.id, point.node
+                )
+            };
+            nudges.push(Nudge {
+                kind: NudgeKind::DecisionPoint,
+                node: Some(node.clone()),
+                attempt: feature.attempt.clone(),
+                due_at: None,
+                late_by_s: None,
+                event: Some(point.revision.clone()),
+                text,
+            });
+        }
+    }
     nudges
 }
 
-/// "Freed, now with …": the session's unfinished attempt was replaced by
-/// another session's start while that start is still the current attempt.
 fn taken_over(project: &ProjectState, session: &SessionId) -> Vec<Nudge> {
     project
         .features
@@ -212,7 +262,13 @@ fn overdue(project: &ProjectState, session: &SessionId) -> Vec<Nudge> {
         .filter_map(|feature| {
             let attempt = feature.attempt.clone()?;
             let eta = feature.eta.as_ref()?;
-            if eta.late_by_s == 0 || eta.paused {
+            if eta.late_by_s == 0
+                || eta.paused
+                || feature
+                    .claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.waiting_on_handoff.is_some())
+            {
                 return None;
             }
             let due_at = eta
@@ -237,7 +293,6 @@ fn overdue(project: &ProjectState, session: &SessionId) -> Vec<Nudge> {
         .collect()
 }
 
-/// `45s`, `12m`, `1h05m`, `2d3h`.
 pub fn short_duration(seconds: u64) -> String {
     let minutes = seconds / 60;
     let hours = minutes / 60;

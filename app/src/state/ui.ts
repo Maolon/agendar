@@ -1,26 +1,36 @@
-/**
- * Local UI reducer. Domain data never lives here: this state
- * only records what the human is looking at, filters, transient forms and
- * per-ask option choices. A choice is not an answer.
- */
+export type SelectionKind = "need" | "project" | "settings" | "inbox" | "resources";
 
-export type SelectionKind = "need" | "project" | "settings";
-
-export interface Selection {
-  kind: SelectionKind;
-  id: string;
+export interface InboxSelection {
+  kind: "inbox";
+  id?: undefined;
+  project?: string;
+  threadId?: string;
+  compose?: boolean;
+  composeNode?: string;
+  tag?: string;
 }
 
-/** The one orchestrated moment: “Unblock”. */
+export type ProjectTab = "radar" | "threads" | "agents" | "resources";
+
+export interface ProjectSelection {
+  point?: string;
+  kind: "project";
+  id: string;
+  tab?: ProjectTab;
+}
+
+export type Selection =
+  | { kind: Exclude<SelectionKind, "inbox" | "project">; id: string }
+  | ProjectSelection
+  | InboxSelection;
+
 export interface UnblockPlay {
   project: string;
   from: string;
   released: string[];
   answer_id: string;
   phase: "answered" | "acked";
-  /** Arrival time of the answered transition, in epoch milliseconds. */
   at: number;
-  /** The animation ran (or was suppressed by motion settings); never replay. */
   played: boolean;
 }
 

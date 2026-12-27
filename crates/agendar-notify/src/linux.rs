@@ -1,16 +1,3 @@
-//! Linux backend: freedesktop notifications through `notify-rust`.
-//!
-//! Every D-Bus call happens on this crate's dedicated worker thread, because
-//! `notify-rust`'s synchronous helpers run their own blocking reactor and must
-//! never be called from a GUI or async-runtime thread. Each shown notification
-//! keeps one blocking waiter thread (bounded by [`MAX_WAITERS`]) that reports
-//! the action; the bounded event channel is the only thing a waiter touches.
-//!
-//! A missing daemon or a failed capability query reports
-//! [`Capability::Unavailable`]; a daemon that does not advertise the `actions`
-//! capability reports `Available { actions: false }` so the app can fall back
-//! to the tray/main UI.
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -24,13 +11,8 @@ use crate::{
     Capability, Ingress, Notice, NoticeAction, NoticeEvent, NoticeId, NotifyError, Transport,
 };
 
-/// Concurrent blocking waiters, i.e. notifications whose action is awaited.
 const MAX_WAITERS: usize = 4;
-/// How long `start` waits for the worker's capability answer. The D-Bus query
-/// cannot be cancelled, so the deadline only stops the caller waiting and never
-/// spawns a retry.
 const START_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long a `show` waits for the worker before reporting a timeout.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Command {
@@ -59,6 +41,9 @@ fn build_notification(app_id: &str, notice: &Notice) -> Notification {
     if !notice.body.is_empty() {
         notification.body(&notice.body);
     }
+    if !notice.sound {
+        notification.hint(Hint::SuppressSound(true));
+    }
     for (index, label) in notice.choices.iter().enumerate() {
         if let Some(wire) = NoticeAction::WIRE_CHOOSE.get(index) {
             notification.action(wire, label);
@@ -69,16 +54,12 @@ fn build_notification(app_id: &str, notice: &Notice) -> Notification {
 
 fn response_action(response: &NotificationResponse) -> Option<NoticeAction> {
     match response {
-        // A body click is the default action and must never answer.
         NotificationResponse::Default => Some(NoticeAction::Open),
         NotificationResponse::Action(action) => NoticeAction::parse(action),
-        // Replies and daemon-side closes carry no user decision.
         NotificationResponse::Reply(_) | NotificationResponse::Closed(_) => None,
     }
 }
 
-/// Spawns the waiter for one shown notification. The handle must be owned by the
-/// waiter because `wait_for_response` consumes it.
 fn spawn_waiter(
     handle: notify_rust::NotificationHandle,
     id: NoticeId,
@@ -99,9 +80,6 @@ fn spawn_waiter(
                 let Some(action) = response_action(response) else {
                     return;
                 };
-                // Never block the daemon's callback thread: if the withdrawal
-                // directory is busy, drop this callback and report a degraded
-                // notifier instead of stalling the notification daemon.
                 let is_withdrawn = match withdrawal.try_lock() {
                     Ok(withdrawn) => withdrawn.contains(&waited_id),
                     Err(TryLockError::Poisoned(poisoned)) => {
@@ -123,8 +101,6 @@ fn spawn_waiter(
         });
     if spawned.is_err() {
         waiters.fetch_sub(1, Ordering::AcqRel);
-        // Without a waiter the notification cannot report an action; report a
-        // degraded notifier instead of silently dropping user decisions.
         ingress.mark_degraded();
     }
 }
@@ -153,7 +129,6 @@ fn worker(
     while let Ok(command) = commands.recv() {
         match command {
             Command::Show { notice, reply } => {
-                // The worker is the only incrementer, so this check is exact.
                 if waiters.load(Ordering::Acquire) >= MAX_WAITERS {
                     let _ = reply.send(Err(NotifyError::LiveLimit));
                     continue;
@@ -279,9 +254,6 @@ impl Transport for Backend {
         if self.closed.load(Ordering::Acquire) {
             return Err(NotifyError::Shutdown);
         }
-        // The blocking waiter owns the notification handle, so a daemon-side
-        // close is not attempted here; the notice is invalidated locally so a
-        // late click is ignored.
         self.withdrawn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -328,6 +300,17 @@ mod tests {
             response_action(&NotificationResponse::Reply("text".to_owned())),
             None
         );
+    }
+
+    #[test]
+    fn silent_notices_suppress_the_daemon_sound() {
+        let id = NoticeId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let plain = crate::Notice::new(id, "title", "body").unwrap();
+        let notification = build_notification("dev.agendar.app", &plain);
+        assert!(!notification.hints.contains(&Hint::SuppressSound(true)));
+
+        let notification = build_notification("dev.agendar.app", &plain.with_sound(false));
+        assert!(notification.hints.contains(&Hint::SuppressSound(true)));
     }
 
     #[test]

@@ -19,7 +19,7 @@ describe("twelve-project fixture", () => {
     expect(projects.filter((project) => project.summary.variance === "quiet")).toHaveLength(4);
   });
 
-  it("renders twelve project rows with four quiet projects collapsed", async () => {
+  it("renders twelve project rows with the quiet projects collapsed, never one that moves", async () => {
     const snapshot = buildFixtureSnapshot();
     render(
       <Sidebar
@@ -30,10 +30,11 @@ describe("twelve-project fixture", () => {
         onToggleQuiet={vi.fn()}
       />,
     );
-    expect(document.querySelectorAll("[data-row^='project:']")).toHaveLength(8);
-    expect(screen.getByRole("button", { name: "4 more quiet" })).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-row^='project:']")).toHaveLength(9);
+    expect(document.querySelector("[data-row='project:ledger']")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "3 more quiet" })).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "4 more quiet" }));
+    await userEvent.click(screen.getByRole("button", { name: "3 more quiet" }));
   });
 
   it("opens the fixture app with its twelve projects and every home section", async () => {
@@ -41,13 +42,13 @@ describe("twelve-project fixture", () => {
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
 
-    await screen.findByRole("heading", { name: /Since you last looked/ });
-    expect(document.querySelectorAll("[data-row^='project:']")).toHaveLength(8);
+    await screen.findByRole("heading", { name: "Now" });
+    expect(document.querySelectorAll("[data-row^='project:']")).toHaveLength(9);
     for (const id of ["needs", "moving", "stalled", "done", "next"]) {
       expect(document.querySelector(`[data-dash="${id}"]`)).not.toBeNull();
     }
 
-    const collapse = screen.getByRole("button", { name: "4 more quiet" });
+    const collapse = screen.getByRole("button", { name: "3 more quiet" });
     await userEvent.click(collapse);
     expect(document.querySelectorAll("[data-row^='project:']")).toHaveLength(12);
   });

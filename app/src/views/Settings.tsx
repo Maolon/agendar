@@ -1,12 +1,6 @@
-/**
- * Settings: everything Agendar keeps on this computer, in five tabs.
- * General (language, theme, motion), Agents (how each harness is connected,
- * the command line, the skill, observe-only hooks), Notifications, Storage
- * (shared data folder, usage per project, linked repositories) and About. Nothing here writes to
- * the shared Vault.
- */
-
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Skeleton } from "../components/Skeleton";
+import { crossfade } from "../motion/crossfade";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   Bell,
   BookOpen,
@@ -20,7 +14,10 @@ import {
   HardDrive,
   Info,
   Languages,
+  LayoutPanelTop,
+  LayoutTemplate,
   Monitor,
+  Palette,
   Package,
   Plug,
   RefreshCw,
@@ -31,18 +28,31 @@ import {
   SunMoon,
   Terminal,
   TriangleAlert,
+  Volume2,
   type LucideIcon,
 } from "lucide-react";
 import { errorCode } from "../api/client";
 import { formatAgo, formatBytes, newRequestId } from "../api/format";
 import { expectedFields, projectFields, projectPatch } from "../state/agenda";
 import { useClient } from "../api/store";
+import { useSlidingIndicator, ViewStage } from "../motion";
+import {
+  SkillInstallButton,
+  SkillNote,
+  StatusBadge as Badge,
+  useSkillStatus,
+} from "../components/SkillControl";
 import type {
   Binding,
+  LayoutMode,
   LocalConfig,
   Preferences,
   SetupLocation,
+  SkinId,
   Snapshot,
+  StudioMode,
+  StudioPackId,
+  ThemePack,
   StorageUsage,
   Theme,
   UnlinkRepoData,
@@ -53,10 +63,18 @@ import { harnessLabel } from "../components/NowCards";
 import { LANGUAGE_NAMES, LANGUAGE_OPTIONS, detectLanguage, systemLanguages, useT, type Translate } from "../i18n";
 import type { MessageKey } from "../i18n/messages";
 import { failureOf, useInstallTool, vaultPathProblem, type ToolConnection } from "../state/setup";
+import { Group, ICON_SIZE, Row, Switch } from "../components/SettingsParts";
+import { StandalonePluginSettings } from "../components/StandalonePluginSettings";
+import { WakeSettings } from "../components/WakeSettings";
+import { applySkinToDocument, BUILT_IN_SKINS, isPackSkin } from "../state/themes";
+import { resolveStudioPack, studioPacks } from "../studio/packs";
+import { isImageDataUrl } from "../studio/sprites";
+import "../styles/studio-shell.css";
 
 export type SettingsTab = "general" | "agents" | "notifications" | "storage" | "about";
 
 export interface SettingsProps {
+  themePacks?: ThemePack[] | null;
   snapshot: Snapshot;
   onPreferences: (preferences: Preferences) => void;
   onRefresh: () => void;
@@ -77,12 +95,23 @@ const THEMES: { value: Theme; label: MessageKey }[] = [
   { value: "dark", label: "theme.dark" },
 ];
 
+const STUDIO_MODES: { value: StudioMode; label: MessageKey }[] = [
+  { value: "off", label: "studio.mode.off" },
+  { value: "strip", label: "studio.mode.strip" },
+  { value: "room", label: "studio.mode.room" },
+];
+
 type PreferencePatch = {
+  layout?: LayoutMode;
   theme?: Theme;
+  skin?: SkinId;
+  studio_mode?: StudioMode;
+  studio_pack?: StudioPackId;
   motion?: boolean;
   notifications?: boolean;
   language?: NonNullable<Preferences["language"]>;
   update_check?: boolean;
+  notification_sound?: boolean;
 };
 
 function useReducedMotion(): boolean {
@@ -98,88 +127,6 @@ function useReducedMotion(): boolean {
     return () => list.removeEventListener?.("change", update);
   }, []);
   return reduced;
-}
-
-const ICON_SIZE = 16;
-
-/** A titled card of rows. */
-function Group({ id, title, aside, children }: { id: string; title: string; aside?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="sgroup" aria-labelledby={id}>
-      <div className="sgroup-h">
-        <h3 id={id}>{title}</h3>
-        {aside}
-      </div>
-      <div className="sgroup-card">{children}</div>
-    </section>
-  );
-}
-
-/** One setting: icon, label and hint on the left, the control on the right. */
-function Row({
-  icon: Glyph,
-  label,
-  hint,
-  children,
-  below,
-}: {
-  icon: LucideIcon;
-  label: ReactNode;
-  hint?: ReactNode;
-  children?: ReactNode;
-  below?: ReactNode;
-}) {
-  return (
-    <div className="srow2">
-      <div className="srow-line">
-        <span className="srow-ic" aria-hidden="true">
-          <Glyph size={ICON_SIZE} strokeWidth={1.9} />
-        </span>
-        <div className="srow-main">
-          <div className="srow-label">{label}</div>
-          {hint ? <div className="srow-hint">{hint}</div> : null}
-        </div>
-        {children ? <div className="srow-ctl">{children}</div> : null}
-      </div>
-      {below ? <div className="srow-below">{below}</div> : null}
-    </div>
-  );
-}
-
-function Badge({ tone, children }: { tone: "ok" | "warn" | "err" | "muted"; children: ReactNode }) {
-  const Glyph = tone === "ok" ? Check : tone === "warn" ? RefreshCw : tone === "err" ? TriangleAlert : null;
-  return (
-    <span className={`sbadge ${tone}`}>
-      {Glyph ? <Glyph size={12} strokeWidth={2.2} aria-hidden="true" /> : null}
-      {children}
-    </span>
-  );
-}
-
-function Switch({
-  checked,
-  label,
-  disabled,
-  onChange,
-}: {
-  checked: boolean;
-  label: string;
-  disabled?: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className="sswitch"
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="sswitch-knob" aria-hidden="true" />
-    </button>
-  );
 }
 
 function Path({ value, empty }: { value?: string | null | undefined; empty: string }) {
@@ -203,7 +150,7 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "general" }: SettingsProps) {
+export function Settings({ snapshot, onPreferences, onRefresh, themePacks = null, initialTab = "general" }: SettingsProps) {
   const client = useClient();
   const t = useT();
   const preferences = snapshot.preferences;
@@ -211,6 +158,8 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const tabBar = useRef<HTMLDivElement | null>(null);
+  const tabThumb = useSlidingIndicator({ containerRef: tabBar, activeKey: tab });
 
   async function save(patch: PreferencePatch): Promise<void> {
     if (saving) return;
@@ -237,7 +186,7 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
     if (!step) return;
     event.preventDefault();
     const next = TABS[(index + step + TABS.length) % TABS.length]!;
-    setTab(next.id);
+    crossfade("settings", () => setTab(next.id));
     tabRefs.current[next.id]?.focus();
   }
 
@@ -247,7 +196,7 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
         <h2>{t("settings.title")}</h2>
       </div>
 
-      <div className="stabs" role="tablist" aria-label={t("settings.title")} onKeyDown={onTabKey}>
+      <div className="stabs m-slider-track" role="tablist" aria-label={t("settings.title")} onKeyDown={onTabKey} ref={tabBar}>
         {TABS.map(({ id, icon: Glyph, label }) => (
           <button
             key={id}
@@ -261,12 +210,13 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
             ref={(node) => {
               tabRefs.current[id] = node;
             }}
-            onClick={() => setTab(id)}
+            onClick={() => id !== tab && crossfade("settings", () => setTab(id))}
           >
             <Glyph size={17} strokeWidth={1.9} aria-hidden="true" />
             <span>{t(label)}</span>
           </button>
         ))}
+        <span ref={tabThumb} className="m-slider-thumb" aria-hidden="true" />
       </div>
 
       {problem ? (
@@ -278,9 +228,10 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
         </div>
       ) : null}
 
+      <ViewStage transitionKey={tab} kind="tab" className="tab-stage">
       <div role="tabpanel" id={`spanel-${tab}`} aria-labelledby={`stab-${tab}`} className="spanel">
-        {tab === "general" ? <GeneralTab preferences={preferences} saving={saving} save={save} /> : null}
-        {tab === "agents" ? <AgentsTab /> : null}
+        {tab === "general" ? <GeneralTab preferences={preferences} themePacks={themePacks} saving={saving} save={save} /> : null}
+        {tab === "agents" ? <AgentsTab snapshot={snapshot} /> : null}
         {tab === "notifications" ? (
           <NotificationsTab snapshot={snapshot} saving={saving} save={save} />
         ) : null}
@@ -289,19 +240,19 @@ export function Settings({ snapshot, onPreferences, onRefresh, initialTab = "gen
           <AboutTab snapshot={snapshot} saving={saving} save={save} onRefresh={onRefresh} />
         ) : null}
       </div>
+      </ViewStage>
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// General
-
 function GeneralTab({
   preferences,
+  themePacks,
   saving,
   save,
 }: {
   preferences: Preferences;
+  themePacks: ThemePack[] | null;
   saving: boolean;
   save: (patch: PreferencePatch) => Promise<void>;
 }) {
@@ -309,6 +260,16 @@ function GeneralTab({
   const reduced = useReducedMotion();
   const detected = LANGUAGE_NAMES[detectLanguage(systemLanguages())];
   const language = preferences.language ?? "auto";
+  const [reread, setReread] = useState<ThemePack[] | null>(null);
+  const packs = reread ?? themePacks;
+  useEffect(() => setReread(null), [themePacks]);
+  useEffect(() => {
+    const onReload = (event: Event) => setReread((event as CustomEvent<ThemePack[]>).detail);
+    window.addEventListener("agendar:themes-reloaded", onReload);
+    return () => window.removeEventListener("agendar:themes-reloaded", onReload);
+  }, []);
+  const layouts = studioPacks(packs);
+  const active = preferences.layout === "studio" ? resolveStudioPack(preferences.studio_pack, packs) : null;
   return (
     <>
       <Group id="settings-language" title={t("general.language")}>
@@ -362,31 +323,258 @@ function GeneralTab({
             onChange={(motion) => void save({ motion })}
           />
         </Row>
+        {layouts.length > 0 ? <LayoutRow layouts={layouts} active={active} saving={saving} save={save} /> : null}
+        {active ? null : <SkinRow preferences={preferences} saving={saving} save={save} />}
+        {layouts.length === 0 || active ? null : (
+        <Row icon={LayoutPanelTop} label={t("studio.title")} hint={t("studio.hint")}>
+          <div className="seg" role="radiogroup" aria-label={t("studio.title")}>
+            {STUDIO_MODES.map((mode) => {
+              const checked = (preferences.studio_mode ?? "off") === mode.value;
+              return (
+                <label key={mode.value} className="seg-opt" data-checked={checked}>
+                  <input
+                    type="radio"
+                    name="settings-studio-mode"
+                    value={mode.value}
+                    checked={checked}
+                    disabled={saving}
+                    onChange={() => void save({ studio_mode: mode.value })}
+                  />
+                  {t(mode.label)}
+                </label>
+              );
+            })}
+          </div>
+        </Row>
+        )}
       </Group>
+      {active ? <StandalonePluginSettings /> : null}
     </>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Agents
+function usePackReload() {
+  const client = useClient();
+  const [packs, setPacks] = useState<ThemePack[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  const reload = useCallback(async (): Promise<void> => {
+    setLoading(true);
+    setFailed(false);
+    try {
+      const next = await client.listThemePacks();
+      if (live.current) {
+        setPacks(next);
+        window.dispatchEvent(new CustomEvent("agendar:themes-reloaded", { detail: next }));
+      }
+    } catch {
+      if (live.current) setFailed(true);
+    } finally {
+      if (live.current) setLoading(false);
+    }
+  }, [client]);
+  return { packs, loading, failed, reload };
+}
 
-const SKILL_COMMAND = "npx skills add Maolon/agendar -g";
+function ReloadPacksButton({ loading, reload }: { loading: boolean; reload: () => Promise<void> }) {
+  const t = useT();
+  return (
+    <button type="button" className="btn sm" disabled={loading} onClick={() => void reload()}>
+      <RefreshCw size={14} aria-hidden="true" />
+      {loading ? t("skin.reloading") : t("skin.reload_packs")}
+    </button>
+  );
+}
 
-/** How long a reporting agent counts as connected without hooks or MCP. */
+function LayoutCard({
+  name,
+  hint,
+  checked,
+  saving,
+  onPick,
+  children,
+}: {
+  name: string;
+  hint: string | undefined;
+  checked: boolean;
+  saving: boolean;
+  onPick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <label className="layout-card" data-checked={checked}>
+      <input type="radio" name="settings-layout" aria-label={name} checked={checked} disabled={saving} onChange={onPick} />
+      {children}
+      <span className="layout-card__text">
+        <span className="layout-card__name">{name}</span>
+        {hint ? <span className="layout-card__hint">{hint}</span> : null}
+      </span>
+    </label>
+  );
+}
+
+function LayoutRow({
+  layouts,
+  active,
+  saving,
+  save,
+}: {
+  layouts: ThemePack[];
+  active: ThemePack | null;
+  saving: boolean;
+  save: (patch: PreferencePatch) => Promise<void>;
+}) {
+  const t = useT();
+  const { loading, failed, reload } = usePackReload();
+  const broken = layouts.filter((pack) => (pack.layout_errors ?? []).length > 0);
+  return (
+    <Row
+      icon={LayoutTemplate}
+      label={t("layout.label")}
+      hint={failed ? t("skin.packs_error") : undefined}
+      below={
+        <>
+          <div className="layout-cards" role="radiogroup" aria-label={t("layout.label")}>
+            <LayoutCard
+              name={t("layout.standard")}
+              hint={t("layout.standard.hint")}
+              checked={active === null}
+              saving={saving}
+              onPick={() => void save({ layout: "standard" })}
+            >
+              <span className="layout-mini layout-mini--standard" aria-hidden="true">
+                <span className="layout-mini__side" />
+                <span className="layout-mini__list">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </span>
+            </LayoutCard>
+            {layouts.map((pack) => {
+              const preview = [pack.room?.background_light, pack.room?.background].find((url) => url && isImageDataUrl(url));
+              return (
+                <LayoutCard
+                  key={pack.id}
+                  name={pack.name}
+                  hint={pack.description}
+                  checked={active?.id === pack.id}
+                  saving={saving}
+                  onPick={() => void save({ layout: "studio", studio_pack: pack.id })}
+                >
+                  <span className="layout-mini layout-mini--pack" aria-hidden="true">
+                    {preview ? <img src={preview} alt="" /> : <LayoutPanelTop size={22} />}
+                  </span>
+                </LayoutCard>
+              );
+            })}
+          </div>
+          {broken.length > 0 ? (
+            <ul className="layout-errors" data-testid="layout-errors">
+              {broken.flatMap((pack) => [
+                <li key={`${pack.id}:head`}>{t("studio_pack.errors", { name: pack.name })}</li>,
+                ...(pack.layout_errors ?? []).map((error, i) => <li key={`${pack.id}:${i}`}>{error}</li>),
+              ])}
+            </ul>
+          ) : null}
+        </>
+      }
+    >
+      {active ? <ReloadPacksButton loading={loading} reload={reload} /> : null}
+    </Row>
+  );
+}
+
+function SkinRow({
+  preferences,
+  saving,
+  save,
+}: {
+  preferences: Preferences;
+  saving: boolean;
+  save: (patch: PreferencePatch) => Promise<void>;
+}) {
+  const t = useT();
+  const skin: SkinId = preferences.skin ?? "calm";
+  const { packs, loading, failed, reload } = usePackReload();
+
+  useEffect(() => void reload(), [reload]);
+
+  useEffect(() => {
+    if (packs === null || !isPackSkin(skin)) return;
+    applySkinToDocument(document.documentElement, skin, packs);
+  }, [skin, packs]);
+
+  const list = packs ?? [];
+  const unlisted = isPackSkin(skin) && !list.some((pack) => pack.id === skin);
+  const hint = failed
+    ? t("skin.packs_error")
+    : packs === null
+      ? t("skin.hint")
+      : list.length === 0
+        ? t("skin.packs_empty")
+        : t("skin.packs_count", { count: list.length });
+
+  return (
+    <Row icon={Palette} label={t("skin.label")} hint={hint}>
+      <select
+        className="sselect"
+        aria-label={t("skin.label")}
+        value={skin}
+        disabled={saving}
+        onChange={(event) => void save({ skin: event.target.value as SkinId })}
+      >
+        {BUILT_IN_SKINS.map((option) => (
+          <option key={option.id} value={option.id}>
+            {t(option.label)}
+          </option>
+        ))}
+        {list.length > 0 || unlisted ? (
+          <optgroup label={t("skin.packs")}>
+            {list.map((pack) => (
+              <option key={pack.id} value={pack.id}>
+                {pack.name}
+              </option>
+            ))}
+            {unlisted ? (
+              <option value={skin}>
+                {packs === null ? skin.slice("pack:".length) : t("skin.missing", { name: skin.slice("pack:".length) })}
+              </option>
+            ) : null}
+          </optgroup>
+        ) : null}
+      </select>
+      <ReloadPacksButton loading={loading} reload={reload} />
+    </Row>
+  );
+}
+
 const SEEN_DAYS = 7;
 
-/** Reported through the skill or CLI lately, with no hooks or MCP entry. */
 function connectedBySkill(binding: Binding, now: number): boolean {
   if (binding.state !== "not_bound" || !binding.last_seen) return false;
   const seen = Date.parse(binding.last_seen);
   return !Number.isNaN(seen) && now - seen <= SEEN_DAYS * 24 * 60 * 60 * 1000;
 }
 
-function bindingTone(state: Binding["state"]): "ok" | "warn" | "err" | "muted" {
-  return state === "bound" ? "ok" : state === "stale" ? "warn" : state === "unreadable" ? "err" : "muted";
+function bindingTone(binding: Binding): "ok" | "warn" | "err" | "muted" {
+  if (!binding.found && binding.state !== "bound") return "muted";
+  return binding.state === "bound" ? "ok" : binding.state === "stale" ? "warn" : binding.state === "unreadable" ? "err" : "muted";
 }
 
-function AgentsTab() {
+function bindingLabel(binding: Binding): MessageKey {
+  if (!binding.found && (binding.state === "unreadable" || binding.state === "stale")) return "harness.not_found";
+  return `state.${binding.state}` as MessageKey;
+}
+
+function AgentsTab({ snapshot }: { snapshot: Snapshot }) {
   const client = useClient();
   const t = useT();
   const [bindings, setBindings] = useState<Binding[] | null | undefined>(undefined);
@@ -410,20 +598,24 @@ function AgentsTab() {
     };
   }, [client]);
 
+  function nextNote(harness: Binding["harness"], bound: boolean): string {
+    return harness === "codex" && bound ? t("agents.next.codex") : t("agents.next.restart", { name: harnessLabel(harness) });
+  }
+
   async function act(binding: Binding, action: "bind" | "unbind"): Promise<void> {
     setBusy(binding.harness);
     try {
       const data = await client.setBinding({ harness: binding.harness, action });
-      setBindings((current) =>
-        current?.map((item) => (item.harness === binding.harness ? data.binding : item)) ?? current,
-      );
-      const name = harnessLabel(binding.harness);
+      setBindings((current) => {
+        if (!current) return current;
+        if (binding.harness === "gemini" && data.binding.state === "not_bound") {
+          return current.filter((item) => item.harness !== "gemini");
+        }
+        return current.map((item) => (item.harness === binding.harness ? data.binding : item));
+      });
       setNotes((current) => ({
         ...current,
-        [binding.harness]: {
-          text: binding.harness === "codex" && action === "bind" ? t("agents.next.codex") : t("agents.next.restart", { name }),
-          error: false,
-        },
+        [binding.harness]: { text: nextNote(binding.harness, action === "bind"), error: false },
       }));
     } catch (cause) {
       setNotes((current) => ({ ...current, [binding.harness]: { text: failureOf(cause).message, error: true } }));
@@ -432,17 +624,50 @@ function AgentsTab() {
     }
   }
 
+  async function connectAll(): Promise<void> {
+    setBusy("all");
+    try {
+      const data = await client.bindAll();
+      setBindings(data.bindings);
+      const next: Record<string, { text: string; error: boolean }> = {};
+      for (const row of data.results) {
+        if (row.result === "bound") next[row.harness] = { text: nextNote(row.harness, true), error: false };
+        if (row.result === "other_agendar") next[row.harness] = { text: t("agents.other_agendar"), error: false };
+        if (row.result === "failed") next[row.harness] = { text: row.next_step ?? "", error: true };
+      }
+      setNotes((current) => ({ ...current, ...next }));
+    } catch (cause) {
+      setNotes((current) => ({ ...current, all: { text: failureOf(cause).message, error: true } }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const canConnectAll = bindings?.some((binding) => binding.found && binding.state === "not_bound") ?? false;
+
   return (
     <>
       <Group
         id="settings-connections"
         title={t("agents.connections")}
-        aside={<span className="ghint">{t("agents.connections.hint")}</span>}
+        aside={
+          <>
+            <span className="ghint">{t("agents.connections.hint")}</span>
+            {canConnectAll ? (
+              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void connectAll()}>
+                {t("action.connect_all")}
+              </button>
+            ) : null}
+          </>
+        }
       >
-        {bindings === undefined ? (
-          <p className="srow-empty" role="status">
-            {t("agents.loading")}
+        {notes.all ? (
+          <p className="srow-note err" role="alert">
+            {notes.all.text}
           </p>
+        ) : null}
+        {bindings === undefined ? (
+          <Skeleton shape="list" label={t("agents.loading")} />
         ) : bindings === null ? (
           <p className="srow-empty" role="alert">
             {t("agents.load_error")}
@@ -469,7 +694,7 @@ function AgentsTab() {
                     <span className="skind">{kind}</span>
                   </>
                 }
-                hint={binding.found ? <Path value={binding.path} empty="" /> : t("harness.not_found")}
+                hint={binding.found || binding.harness === "gemini" ? <Path value={binding.path} empty="" /> : t("harness.not_found")}
                 below={
                   note ? (
                     <p className={`srow-note${note.error ? " err" : ""}`} role={note.error ? "alert" : "status"}>
@@ -487,30 +712,57 @@ function AgentsTab() {
                   ) : null
                 }
               >
-                <Badge tone={bySkill ? "ok" : bindingTone(binding.state)}>
-                  {bySkill ? t("state.bound") : t(`state.${binding.state}` as MessageKey)}
+                <Badge tone={bySkill ? "ok" : bindingTone(binding)}>
+                  {bySkill ? t("state.bound") : t(bindingLabel(binding))}
                 </Badge>
-                {binding.state === "bound" ? (
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    aria-label={`${t("action.disconnect")} ${name}`}
-                    disabled={busy !== null}
-                    onClick={() => void act(binding, "unbind")}
-                  >
-                    {t("action.disconnect")}
-                  </button>
-                ) : binding.state === "not_bound" || binding.state === "stale" ? (
-                  <button
-                    type="button"
-                    className={bySkill ? "btn sm ghost" : "btn sm"}
-                    aria-label={`${connectLabel} ${name}`}
-                    disabled={busy !== null || !binding.found}
-                    onClick={() => void act(binding, "bind")}
-                  >
-                    {connectLabel}
-                  </button>
-                ) : null}
+                {binding.harness === "gemini" ? (
+                  binding.state === "bound" || binding.state === "stale" ? (
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      aria-label={`${t("action.remove")} ${name}`}
+                      disabled={busy !== null}
+                      onClick={() => void act(binding, "unbind")}
+                    >
+                      {t("action.remove")}
+                    </button>
+                  ) : null
+                ) : (
+                  <>
+                    {binding.state === "bound" && binding.older_path ? (
+                      <button
+                        type="button"
+                        className="btn sm ghost"
+                        aria-label={`${t("action.update_path")} ${name}`}
+                        disabled={busy !== null}
+                        onClick={() => void act(binding, "bind")}
+                      >
+                        {t("action.update_path")}
+                      </button>
+                    ) : null}
+                    {binding.state === "bound" ? (
+                      <button
+                        type="button"
+                        className="btn sm ghost"
+                        aria-label={`${t("action.disconnect")} ${name}`}
+                        disabled={busy !== null}
+                        onClick={() => void act(binding, "unbind")}
+                      >
+                        {t("action.disconnect")}
+                      </button>
+                    ) : binding.state === "not_bound" || binding.state === "stale" ? (
+                      <button
+                        type="button"
+                        className={bySkill ? "btn sm ghost" : "btn sm"}
+                        aria-label={`${connectLabel} ${name}`}
+                        disabled={busy !== null || !binding.found}
+                        onClick={() => void act(binding, "bind")}
+                      >
+                        {connectLabel}
+                      </button>
+                    ) : null}
+                  </>
+                )}
               </Row>
             );
           })
@@ -528,12 +780,7 @@ function AgentsTab() {
           action={t("action.install")}
           confirm={(path) => t("agents.cli.confirm", { path })}
         />
-        <Row icon={BookOpen} label={t("agents.skill")} hint={t("agents.skill.hint")} below={
-          <div className="srow-copy">
-            <code className="spath">{SKILL_COMMAND}</code>
-            <CopyButton text={SKILL_COMMAND} />
-          </div>
-        } />
+        <SkillRow />
         <InstallRow
           icon={Eye}
           label={t("agents.observe")}
@@ -545,12 +792,12 @@ function AgentsTab() {
           confirm={(path) => t("agents.observe.confirm", { path })}
         />
       </Group>
+
+      <WakeSettings snapshot={snapshot} />
     </>
   );
 }
 
-/** A reviewed local install (PATH link, observe hooks): status, then an
- *  explicit confirm that shows where it writes. A dry run only, until then. */
 function InstallRow({
   icon,
   label,
@@ -603,7 +850,7 @@ function InstallRow({
         ) : null
       }
     >
-      <Badge tone={installed ? "ok" : unknown ? "err" : "muted"}>
+      <Badge tone={installed ? "ok" : "muted"}>
         {installed ? on : unknown ? t("agents.cli.unknown") : off}
       </Badge>
       {!installed && !unknown && !tool.checked ? (
@@ -615,8 +862,22 @@ function InstallRow({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Notifications
+function SkillRow() {
+  const client = useClient();
+  const t = useT();
+  const skill = useSkillStatus(client);
+  return (
+    <Row
+      icon={BookOpen}
+      label={t("agents.skill")}
+      hint={t("agents.skill.hint")}
+      below={<SkillNote skill={skill} />}
+    >
+      {skill.badge ? <Badge tone={skill.tone}>{skill.badge}</Badge> : null}
+      <SkillInstallButton skill={skill} />
+    </Row>
+  );
+}
 
 const ON_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.userAgent);
 
@@ -666,6 +927,14 @@ function NotificationsTab({
           onChange={(notifications) => void save({ notifications })}
         />
       </Row>
+      <Row icon={Volume2} label={t("notifications.sound")} hint={t("notifications.sound.hint")}>
+        <Switch
+          checked={snapshot.preferences.notification_sound !== false}
+          label={t("notifications.sound")}
+          disabled={saving}
+          onChange={(notification_sound) => void save({ notification_sound })}
+        />
+      </Row>
       <Row
         icon={ShieldCheck}
         label={t("notifications.system")}
@@ -700,9 +969,6 @@ function NotificationsTab({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Storage
-
 function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: () => void }) {
   const client = useClient();
   const t = useT();
@@ -721,12 +987,9 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
   const [repoProject, setRepoProject] = useState("");
   const [repoNote, setRepoNote] = useState<{ text: string; error: boolean } | null>(null);
 
-  /** The config changed elsewhere (an agent start, the CLI): say so in the user's language. */
   const storageFailure = (cause: unknown): string =>
     errorCode(cause) === "E_STALE_ANSWER" ? t("storage.changed") : failureOf(cause).message;
 
-  // Agents and the CLI write this config too; re-read it whenever the user
-  // comes back to the window, so the list is current before a click.
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState === "visible") reload();
@@ -754,8 +1017,6 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
     };
   }, [client, tick]);
 
-  // The numbers `agendar prune` prints. The last reading stays up while the
-  // next one is taken.
   useEffect(() => {
     let cancelled = false;
     client
@@ -816,10 +1077,6 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
     }
   }
 
-  /**
-   * Unlink a folder; when no other folder here links its project, archive the
-   * project too, as a human edit (decided by the user over an Archive offer).
-   */
   async function unlink(path: string, slug: string): Promise<void> {
     setRepoNote(null);
     let data: UnlinkRepoData;
@@ -890,9 +1147,7 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
     <>
       <Group id="settings-locations" title={t("storage.locations")}>
         {config === undefined ? (
-          <p className="srow-empty" role="status">
-            {t("storage.reading")}
-          </p>
+          <Skeleton shape="list" label={t("storage.reading")} />
         ) : config === null ? (
           <p className="srow-empty" role="alert">
             {t("storage.read_error")}
@@ -982,9 +1237,7 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
       {usage === null && !config?.vault ? null : (
         <Group id="settings-usage" title={t("usage.title")}>
           {usage === undefined ? (
-            <p className="srow-empty" role="status">
-              {t("usage.reading")}
-            </p>
+            <Skeleton shape="list" label={t("usage.reading")} />
           ) : usage === null ? (
             <p className="srow-empty" role="alert">
               {t("usage.read_error")}
@@ -1062,7 +1315,6 @@ function StorageTab({ snapshot, onRefresh }: { snapshot: Snapshot; onRefresh: ()
   );
 }
 
-/** The quiet line under a row: only the numbers that are not zero. */
 function usageNotes(numbers: UsageNumbers, t: Translate): string {
   const notes: string[] = [];
   if (numbers.superseded.bytes > 0) notes.push(t("usage.superseded", { size: formatBytes(numbers.superseded.bytes) }));
@@ -1073,7 +1325,6 @@ function usageNotes(numbers: UsageNumbers, t: Translate): string {
   return notes.join(" · ");
 }
 
-/** One row per project, largest first: total, attachments, what a cleanup could free. */
 function UsageTable({ usage }: { usage: StorageUsage }) {
   const t = useT();
   const cells = (numbers: UsageNumbers) => (
@@ -1130,9 +1381,6 @@ function UsageTable({ usage }: { usage: StorageUsage }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// About
-
 function AboutTab({
   snapshot,
   saving,
@@ -1183,7 +1431,6 @@ function AboutTab({
   );
 }
 
-/** Release channel, latest public release, last check and the switch. */
 function UpdatesGroup({
   status: cached,
   enabled,
@@ -1202,8 +1449,6 @@ function UpdatesGroup({
   const [fresh, setFresh] = useState<UpdateStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  // A newer cached check (from the snapshot) wins over the last manual result.
-  // A running check (pushed live by the host) always shows.
   const status = {
     ...(fresh && (fresh.checked_at ?? "") >= (cached.checked_at ?? "") ? fresh : cached),
     checking: cached.checking,
@@ -1292,5 +1537,4 @@ function UpdatesGroup({
   );
 }
 
-// Typed helper kept for callers that want the translate function shape.
 export type { Translate };

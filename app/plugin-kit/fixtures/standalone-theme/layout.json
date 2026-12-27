@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "grid": { "cols": 8, "rows": 8, "spawn": [0, 7] },
+  "furniture": {
+    "workstation": {
+      "mount": "floor",
+      "cells": ["S"],
+      "parts": [],
+      "slots": [
+        {
+          "id": "work",
+          "kind": "sit",
+          "at": [0, 0],
+          "facing": "up",
+          "pose": "sit_work",
+          "actions": ["work"],
+          "approach": [0, 1]
+        }
+      ]
+    }
+  },
+  "placements": [
+    {
+      "id": "ws_0",
+      "type": "workstation",
+      "at": [0, 5],
+      "binding": { "kind": "workstation", "order": 0 }
+    }
+  ]
+}

@@ -1,13 +1,3 @@
-#!/usr/bin/env node
-/**
- * Unsigned native build check: stage the sidecar, then run
- * `tauri build --no-bundle` from the app directory.
- *
- * This is the release-build check; a plain Vite build does not
- * exercise the Rust app or the asset embedding.
- *
- * Usage: node scripts/check-build.mjs [--target <triple>]
- */
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

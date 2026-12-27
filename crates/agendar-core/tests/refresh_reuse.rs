@@ -1,12 +1,3 @@
-//! A refresh that ingests returns the state its commit computed. These tests
-//! hold it equal to the reload path (`refresh(now, true)` reads the committed
-//! snapshot back from SQLite and reduces it again) on the oracle seeds and on
-//! the iOS-sized workload, after a cold ingest and after an appended batch.
-//!
-//! The ignored `refresh_timings` measures cold open, relaunch +50 events and
-//! warm refresh on this machine:
-//! `cargo test --release -p agendar-core --test refresh_reuse -- --ignored --nocapture`
-
 mod support;
 mod workload;
 
@@ -48,7 +39,6 @@ fn append(vault: &Vault, events: &[Event]) {
     }
 }
 
-/// The ingesting refresh equals the reload of what it committed.
 fn assert_reused_equals_reloaded(service: &Service, now: UtcTime, label: &str) {
     let reused = service.refresh(now, false).expect("ingesting refresh");
     let reloaded = service.refresh(now, true).expect("reload");
@@ -93,7 +83,6 @@ fn reused_state_equals_reloaded_state_on_every_seed() {
         assert_reused_equals_reloaded(&service, seed.as_of, &format!("{name} cold"));
         append(&vault, &seed.events[half..]);
         assert_reused_equals_reloaded(&service, seed.as_of, &format!("{name} appended"));
-        // A fresh process on the same data dir (a relaunch) after the rest.
         let relaunched = open_service(vault.root(), &temp.path().join("data"), seed.as_of);
         assert_reused_equals_reloaded(&relaunched, seed.as_of, &format!("{name} relaunch"));
     }
@@ -109,7 +98,6 @@ fn ios_shape(base: UtcTime) -> workload::Shape {
     }
 }
 
-/// The iOS fixture's workload: the Vault part and five batches of 50 events.
 fn ios_workload() -> (Vec<Event>, Vec<Vec<Event>>, UtcTime) {
     let base = UtcTime::parse("2026-01-01T00:00:00.000Z").expect("base");
     let (events, as_of) = workload::workload(&ios_shape(base));

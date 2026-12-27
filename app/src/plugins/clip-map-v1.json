@@ -1,0 +1,31 @@
+{
+  "format": "agendar-plugin-clipmap/1",
+  "vocab": "agendar-plugin-vocab/1",
+  "facingRules": {
+    "up|down|left|right": "always that facing",
+    "keep": "the actor's facing",
+    "not_up": "the actor's facing, but up becomes down",
+    "side": "the actor's facing when left or right, else right"
+  },
+  "simClips": {
+    "idle": { "clip": "idle", "talking": "chat", "facing": "down" },
+    "idle_back": { "clip": "idle", "talking": "chat", "facing": "up" },
+    "idle_right": { "clip": "idle", "talking": "chat", "facing": "right" },
+    "idle_left": { "clip": "idle", "talking": "chat", "facing": "left" },
+    "walk_down": { "clip": "walk", "facing": "down" },
+    "walk_up": { "clip": "walk", "facing": "up" },
+    "walk_right": { "clip": "walk", "facing": "right" },
+    "walk_left": { "clip": "walk", "facing": "left" },
+    "sit_work": { "clip": "sit_work", "facing": "up" },
+    "sit_back": { "clip": "sit_idle", "talking": "sit_chat", "facing": "up" },
+    "sit_front": { "clip": "sit_idle", "talking": "sit_chat", "facing": "down" },
+    "sit_right": { "clip": "sit_idle", "talking": "sit_chat", "facing": "right" },
+    "sit_left": { "clip": "sit_idle", "talking": "sit_chat", "facing": "left" },
+    "tea_sip": { "clip": "tea", "facing": "keep" },
+    "browse": { "clip": "browse", "facing": "up", "reading": { "clip": "read", "facing": "side" } },
+    "gaze": { "clip": "gaze", "facing": "up" },
+    "alert": { "clip": "alert", "facing": "down", "seated": { "clip": "wave", "facing": "not_up" } },
+    "wave": { "clip": "wave", "facing": "keep", "seated": { "clip": "wave", "facing": "not_up" } },
+    "jump": { "clip": "jump", "facing": "down" }
+  }
+}

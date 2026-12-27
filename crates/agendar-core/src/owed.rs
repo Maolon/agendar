@@ -1,26 +1,3 @@
-//! What one agent session still owes the board, for `agendar settle` and the
-//! one-line debt on its boundary commands.
-//!
-//! Only what this session can act on, one line each with the command and,
-//! where a time rule applies, its default and deadline:
-//!
-//! - the steps it holds (doing or sent back), past their ETA or with the
-//!   instant the claim ends if no word comes;
-//! - its deliveries in review, as a count (the owner holds them);
-//! - steps it may take: free (abandoned) or handed off by the owner, with the
-//!   answers it must apply when the step's question was already answered;
-//! - its questions on closed steps, until they fold;
-//! - the steps it was on that the owner dropped, for a day: nothing is owed,
-//!   it only has to stop;
-//! - planned steps: always the count, and a few candidates to look at (leave,
-//!   patch or drop with a reason), each shown once a week per project, in the
-//!   order of the signals that a step may not be needed: every step that
-//!   depends on it is finished, the rest of its milestone is closed, only
-//!   agents wrote it; then the oldest last touch.
-//!
-//! A pure function of the projection, the ordered events, `as_of` and the
-//! local shown-cursor. Nothing here writes.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -35,39 +12,28 @@ use crate::reduce::attention::{free_for, runnable_applying, runnable_nodes};
 use crate::reduce::nudges::short_duration;
 use crate::reduce::plan::{Touch, human_decided};
 
-/// Planned-step candidates per `settle`.
 pub const CANDIDATES: usize = 5;
-/// Steps a `settle` may offer to take, at most.
 pub const TAKE_LINES: usize = 5;
-/// A candidate shown by `settle` is not shown again in this project for this
-/// long.
 pub const SHOWN_FOR_S: i64 = 7 * 24 * 60 * 60;
 
-/// One step this session holds.
 #[derive(Debug, Clone, Serialize)]
 pub struct Yours {
     pub node: NodePath,
     pub attempt: EventId,
-    /// Past its ETA bound, with no hold by a question or a pause.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub past_eta: bool,
     pub say: String,
 }
 
-/// One step this session may take.
 #[derive(Debug, Clone, Serialize)]
 pub struct Take {
     pub node: NodePath,
-    /// `free` (its claim ended), `granted` (the owner answered this agent's
-    /// takeover question) or `handed_off` (a hand-off recorded by an older
-    /// version of the app).
     pub why: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub applies: Vec<EventId>,
     pub say: String,
 }
 
-/// One of this session's questions on a closed step, before it folds.
 #[derive(Debug, Clone, Serialize)]
 pub struct Moot {
     pub ask: EventId,
@@ -75,46 +41,43 @@ pub struct Moot {
     pub say: String,
 }
 
-/// A step this session was on that the owner dropped.
 #[derive(Debug, Clone, Serialize)]
 pub struct Dropped {
     pub node: NodePath,
     pub say: String,
 }
 
-/// One planned step to look at.
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
     pub node: NodePath,
     pub title: String,
-    /// The owner wrote or decided something on it: dropping it is theirs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub owners: bool,
     pub say: String,
 }
 
-/// Everything this session can act on.
+#[derive(Debug, Clone, Serialize)]
+pub struct Watching {
+    pub node: NodePath,
+    pub attempt: EventId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_for: Option<String>,
+    pub say: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Owed {
     pub yours: Vec<Yours>,
-    /// Its deliveries waiting for the owner's review: nothing to do.
+    pub watching: Vec<Watching>,
     pub in_review: usize,
-    /// Every step it may take (the output keeps the first [`TAKE_LINES`]).
     pub take: Vec<Take>,
     pub questions: Vec<Moot>,
-    /// Its steps the owner dropped in the last [`MOOT_FOLD_S`]: nothing to
-    /// do, so never part of the debt.
     pub dropped: Vec<Dropped>,
-    /// Planned steps in the project.
     pub planned: usize,
-    /// Planned steps not shown in the last week, in the order to show them.
     pub candidates: Vec<Candidate>,
 }
 
 impl Owed {
-    /// Whether anything is owed: a held step, a step to take, a question on a
-    /// closed step, or planned steps not looked at this week. Deliveries in
-    /// review owe nothing.
     pub fn is_zero(&self) -> bool {
         self.yours.is_empty()
             && self.take.is_empty()
@@ -122,7 +85,6 @@ impl Owed {
             && self.candidates.is_empty()
     }
 
-    /// `open: 2 yours (1 past ETA), 1 free to take, 26 planned`.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if !self.yours.is_empty() {
@@ -158,13 +120,11 @@ impl Owed {
         }
     }
 
-    /// The debt line for a boundary command, when something is owed.
     pub fn line(&self) -> Option<String> {
         (!self.is_zero()).then(|| format!("{} · agendar settle", self.summary()))
     }
 }
 
-/// The ETA bound of a step in progress: when the agent said it would finish.
 fn eta_bound(feature: &FeatureState) -> Option<UtcTime> {
     feature.eta.as_ref().map(|eta| {
         eta.likely_finish
@@ -177,19 +137,53 @@ fn secs_between(from: UtcTime, to: UtcTime) -> u64 {
     u64::try_from((to.millis() - from.millis()).max(0) / 1000).unwrap_or(0)
 }
 
-/// A step this session holds open (doing or sent back), or `None`.
+fn watching_step(feature: &FeatureState, session: &SessionId, as_of: UtcTime) -> Option<Watching> {
+    if !feature.kind.is_watch()
+        || feature.session.as_ref() != Some(session)
+        || feature.progress != Progress::Doing
+        || feature.phase == Some(Phase::SentBack)
+    {
+        return None;
+    }
+    let claim = feature.claim.as_ref()?;
+    if claim.state != Lease::Held {
+        return None;
+    }
+    let attempt = feature.attempt.clone()?;
+    let node = feature.node.as_str();
+    let since = feature.watching_since.unwrap_or(claim.last_word);
+    let age = short_duration(secs_between(since, as_of));
+    let cond = feature
+        .watch_for
+        .as_deref()
+        .map(|text| format!(" ({text})"))
+        .unwrap_or_default();
+    let say = format!("{node}: watching {age}{cond}; nothing owed");
+    Some(Watching {
+        node: feature.node.clone(),
+        attempt,
+        watch_for: feature.watch_for.clone(),
+        say,
+    })
+}
+
 fn yours(feature: &FeatureState, session: &SessionId, as_of: UtcTime) -> Option<Yours> {
     if feature.session.as_ref() != Some(session) || feature.progress != Progress::Doing {
         return None;
     }
-    // In review, paused or handed off: the owner holds it.
+    if watching_step(feature, session, as_of).is_some() {
+        return None;
+    }
     let claim = feature.claim.as_ref()?;
     let attempt = feature.attempt.clone()?;
     let node = feature.node.as_str();
     let paused = feature.eta.as_ref().is_some_and(|eta| eta.paused);
     let bound = eta_bound(feature);
     let past = bound.filter(|bound| *bound <= as_of);
-    let past_eta = claim.waiting_on.is_none() && !paused && past.is_some();
+    let past_eta = claim.waiting_on.is_none()
+        && claim.waiting_on_handoff.is_none()
+        && !paused
+        && past.is_some();
     let ids = format!("--node {node} --attempt {attempt}");
     let sent_back = if feature.phase == Some(Phase::SentBack) {
         "sent back; "
@@ -198,6 +192,11 @@ fn yours(feature: &FeatureState, session: &SessionId, as_of: UtcTime) -> Option<
     };
     let say = if let Some(ask) = &claim.waiting_on {
         format!("{node}: {sent_back}held while the owner answers {ask}")
+    } else if let Some(handoff) = &claim.waiting_on_handoff {
+        format!(
+            "{node}: {sent_back}held while #{} works on handoff {}",
+            handoff.project, handoff.handoff_id
+        )
     } else if paused {
         format!("{node}: {sent_back}held, its ETA is paused")
     } else if claim.state == Lease::Free {
@@ -233,13 +232,10 @@ fn yours(feature: &FeatureState, session: &SessionId, as_of: UtcTime) -> Option<
     })
 }
 
-/// Who wrote each event, by id, for the few the lines need.
 fn writers(ordered: &[Event]) -> BTreeMap<&EventId, &Event> {
     ordered.iter().map(|event| (&event.id, event)).collect()
 }
 
-/// What this session owes in `project` at `as_of`. `shown` is the local
-/// cursor: when each planned step was last shown in this project.
 pub fn owed(
     project: &ProjectState,
     ordered: &[Event],
@@ -249,7 +245,9 @@ pub fn owed(
 ) -> Owed {
     let mut owed = Owed::default();
     for feature in project.features.values() {
-        if let Some(step) = yours(feature, session, as_of) {
+        if let Some(watch) = watching_step(feature, session, as_of) {
+            owed.watching.push(watch);
+        } else if let Some(step) = yours(feature, session, as_of) {
             owed.yours.push(step);
         } else if feature.session.as_ref() == Some(session)
             && feature.progress == Progress::Doing
@@ -259,8 +257,6 @@ pub fn owed(
         }
     }
 
-    // Its steps the owner dropped, for as long as a question on a closed
-    // step stays in view.
     for feature in project.features.values() {
         let Some(drop) = &feature.owner_drop else {
             continue;
@@ -283,8 +279,6 @@ pub fn owed(
         });
     }
 
-    // Steps to take: free, or handed off by the owner; with the answers to
-    // apply when the step's question was answered for someone else.
     let mut startable: BTreeMap<NodePath, Vec<EventId>> = runnable_nodes(session, project)
         .into_iter()
         .map(|node| (node, Vec::new()))
@@ -307,7 +301,11 @@ pub fn owed(
         } else {
             continue;
         };
-        let mut command = format!("progress started --node {node} --eta <range>");
+        let mut command = if feature.kind.is_watch() {
+            format!("progress started --node {node}")
+        } else {
+            format!("progress started --node {node} --eta <range>")
+        };
         for answer in &applies {
             command.push_str(&format!(" --applies {answer}"));
         }
@@ -327,7 +325,18 @@ pub fn owed(
         } else {
             "handed off by the owner".to_owned()
         };
-        let say = if applies.is_empty() {
+        let say = if why == "free" {
+            let suffix = if applies.is_empty() {
+                format!(
+                    "adopt: {command}; already merged (verify git): progress done --node {node} --note \"<commit/proof>\"; superseded: progress dropped --node {node} --note \"<reason>\""
+                )
+            } else {
+                format!(
+                    "apply its answer: {command}; already merged (verify git): progress done --node {node} --note \"<commit/proof>\"; superseded: progress dropped --node {node} --note \"<reason>\""
+                )
+            };
+            format!("free step {node} ({since}) — {suffix}")
+        } else if applies.is_empty() {
             format!("you may take {node} ({since}): {command}")
         } else {
             format!("you may continue {node} ({since}); apply its answer: {command}")
@@ -340,7 +349,6 @@ pub fn owed(
         });
     }
 
-    // Its questions on closed steps, inside the window before they fold.
     let by_id = writers(ordered);
     for row in &project.needs_you {
         let Some(closed) = row.closed_step.as_ref().filter(|closed| !closed.folded) else {
@@ -371,7 +379,6 @@ pub fn owed(
         });
     }
 
-    // Planned steps: the count, and the candidates not shown this week.
     let mut touches: BTreeMap<NodePath, Touch> = BTreeMap::new();
     let mut touched: BTreeSet<&NodePath> = BTreeSet::new();
     for event in ordered {
@@ -406,9 +413,6 @@ pub fn owed(
             .get(node)
             .is_some_and(|feature| matches!(feature.progress, Progress::Done | Progress::Verified))
     };
-    // Signals that a planned step may no longer be needed, strongest
-    // first: every step that depends on it is finished; the rest of its
-    // milestone is closed; only agents wrote it. Then the oldest last touch.
     let mut candidates: Vec<([bool; 3], UtcTime, &FeatureState)> = planned
         .into_iter()
         .filter(|feature| !asked.contains(&feature.node))
@@ -455,7 +459,7 @@ pub fn owed(
                 )
             } else {
                 format!(
-                    "{node} (untouched {age}): leave, patch (feature declare), or progress dropped --node {node} --note <reason>"
+                    "{node} (untouched {age}): drop if obsolete/done elsewhere (progress dropped --node {node} --note <reason>), patch, or start if active"
                 )
             };
             Candidate {

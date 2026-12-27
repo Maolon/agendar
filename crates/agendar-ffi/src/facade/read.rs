@@ -1,19 +1,16 @@
-//! Contract v1 reads: `refresh`, `now`, `projects`, `project`.
-//!
-//! Only `refresh` reads the Vault. The other calls reduce the cached index at
-//! the current time, so they show what the last refresh read. Order and
-//! filters are the desktop's: active needs by the core's cost-of-delay key,
-//! projects by the core's project key, archived projects left out.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agendar_core::guard::{guard_for, need_revision};
 use agendar_core::index::ingest::SOURCE_WAITING;
-use agendar_core::index::query::{Query, QueryResult, query, recent_project_events};
+use agendar_core::index::query::{
+    Query, QueryResult, query, recent_project_events, usage_reported_events,
+};
 use agendar_core::model::{
-    DecisionLifecycle, FeatureState, Gate, HostId, Lease, Msg, NeedsKind, NeedsYouItem, NodePath,
-    Phase, Progress, ProjectSlug, ProjectState, State, TimeRange, UtcTime,
+    DecisionLifecycle, EventPayload, FeatureState, Gate, HostId, Lease, Msg, NeedsKind,
+    NeedsYouItem, NodePath, Phase, Progress, ProjectSlug, ProjectState, State, TimeRange, UtcTime,
+    WorkStatus,
 };
 use agendar_core::reduce::activity::{self, ACTIVITY_EVENT_WINDOW};
 use agendar_core::reduce::attention::is_active_need;
@@ -27,21 +24,16 @@ use super::activity::{activity_row, calibration, delivery_rows, project_stats};
 use super::shared::{count, harness_name, project_slug, step_title, utc_time};
 use super::{
     AgentRow, DoneRow, FfiError, Freshness, Guard, HostSeen, NeedKind, NeedRow, NowBoard,
-    ProjectForecast, ProjectPage, ProjectRow, Session, StallReason, StepGate, StepPhase,
+    ProjectForecast, ProjectPage, ProjectRow, Session, StallReason, StepGate, StepKind, StepPhase,
     StepProgress, StepRow, TimeWindow,
 };
 
 impl Session {
-    /// Converge the index with the Vault and report what this device has read.
-    /// `deadline_ms` bounds the wait for the index locks, not the ingest;
-    /// past it the call is `Refused(RefreshTimeout)`.
     pub fn refresh(&self, deadline_ms: u32) -> Result<Freshness, FfiError> {
         let fresh = self.bounded_refresh(deadline_ms)?;
         self.freshness(&fresh)
     }
 
-    /// The Now screen, from the cached index. `looked_at` is when the owner
-    /// last looked; `done_since` is empty without it.
     pub fn now(&self, looked_at: Option<String>) -> Result<NowBoard, FfiError> {
         let since = looked_at
             .as_deref()
@@ -61,8 +53,6 @@ impl Session {
         for project in &projects {
             agent_rows(project, &mut moving, &mut stalled);
         }
-        // A snoozed need leaves `needs` and is listed in `snoozed`, in the
-        // same order.
         let (snoozed, needs): (Vec<NeedRow>, Vec<NeedRow>) = needs
             .into_iter()
             .map(|(project, need)| need_row(project, need))
@@ -76,7 +66,6 @@ impl Session {
         })
     }
 
-    /// Every project that is not archived, most urgent first.
     pub fn projects(&self) -> Result<Vec<ProjectRow>, FfiError> {
         let fresh = self.cached()?;
         Ok(ordered_projects(&fresh.state)
@@ -85,15 +74,27 @@ impl Session {
             .collect())
     }
 
-    /// One project's page.
     pub fn project(&self, slug: String) -> Result<ProjectPage, FfiError> {
         let slug = project_slug("/slug", &slug)?;
         let fresh = self.cached()?;
         let project = self.service.project(&fresh, &slug)?;
-        // The desktop's forecast: the statistics of the same recent events.
         let events =
             recent_project_events(&fresh.index, &slug, ACTIVITY_EVENT_WINDOW).unwrap_or_default();
-        let stats = stats::build(project, &events, fresh.now);
+        let mut stats = stats::build(project, &events, fresh.now);
+        let reports = usage_reported_events(
+            &fresh.index,
+            &slug,
+            fresh
+                .now
+                .add_millis(-agendar_core::reduce::usage_rollup::LOOKBACK_MS),
+        )
+        .unwrap_or_default();
+        stats.tokens = agendar_core::reduce::usage_rollup::project_tokens_24h(
+            Some(self.service.host()),
+            None,
+            &reports,
+            fresh.now,
+        );
         let mut needs: Vec<&NeedsYouItem> = active_needs(project).collect();
         needs.sort_by_key(|need| ordering::need_key(need));
         Ok(ProjectPage {
@@ -109,19 +110,17 @@ impl Session {
                 .into_iter()
                 .map(|need| need_row(project, need))
                 .collect(),
-            // The desktop's feed: the same events, the same builder.
             activity: activity::build(project, &events)
                 .iter()
                 .map(|item| activity_row(project, item))
                 .collect(),
+            points: super::points::rows(project),
             stats: project_stats(&stats),
             calibration: calibration(project),
             deliveries: delivery_rows(project),
         })
     }
 
-    /// What one read holds: its digest and size, the newest event read from
-    /// each host, and the writer files the core knows are not on this device.
     fn freshness(&self, fresh: &Fresh) -> Result<Freshness, FfiError> {
         let QueryResult::Health {
             event_set_digest,
@@ -168,13 +167,10 @@ impl Session {
     }
 }
 
-/// The rows of the active Needs-you list of one project, in stored order.
 fn active_needs(project: &ProjectState) -> impl Iterator<Item = &NeedsYouItem> {
     project.needs_you.iter().filter(|need| is_active_need(need))
 }
 
-/// Projects that are not archived, in the core's project order. The earliest
-/// need is the earliest active one, as in the desktop sidebar and the brief.
 fn ordered_projects(state: &State) -> Vec<&ProjectState> {
     let needs: Vec<NeedsYouItem> = state
         .projects
@@ -197,7 +193,6 @@ fn ordered_projects(state: &State) -> Vec<&ProjectState> {
 
 fn project_row(project: &ProjectState) -> ProjectRow {
     let summary = &project.summary;
-    // The same rule as the lists of `now`, not the summary's agents.
     let (moving, stalled) = motion::counts(project);
     ProjectRow {
         slug: summary.slug.as_str().to_owned(),
@@ -207,7 +202,19 @@ fn project_row(project: &ProjectState) -> ProjectRow {
         moving,
         stalled,
         stopped_steps: summary.stopped_steps,
+        watching: summary.watching_count,
+        live_points: super::shared::count(
+            project
+                .points
+                .values()
+                .filter(|p| super::points::live(project, p))
+                .count(),
+        ),
         last_event: summary.last_event.as_ref().map(ToString::to_string),
+        icon: summary
+            .icon
+            .as_ref()
+            .map(|blob| super::demo::attachment(&summary.slug, blob)),
     }
 }
 
@@ -215,12 +222,9 @@ fn msg_json(msg: Option<&Msg>) -> Option<String> {
     msg.and_then(|msg| serde_json::to_string(msg).ok())
 }
 
-/// One Needs-you row with the revision an answer or a rescue passes back.
 pub(super) fn need_row(project: &ProjectState, need: &NeedsYouItem) -> NeedRow {
     let decision = project.decisions.get(&need.source);
     let question = decision.filter(|_| need.kind == NeedsKind::Decide);
-    // As on the desktop: a default is shown only while the question is open
-    // and the project lets questions time out.
     let default_at = question
         .filter(|decision| {
             decision.lifecycle == DecisionLifecycle::Open && project.policy.value.allow_timeouts
@@ -259,18 +263,12 @@ pub(super) fn need_row(project: &ProjectState, need: &NeedsYouItem) -> NeedRow {
     }
 }
 
-/// The sessions of one project, each in at most one list, by the core's
-/// display rule (`reduce::motion`). Stalled: a Needs-you row stalls the
-/// session, since the oldest such row; or the owner sent its step back and
-/// nobody is on it, since the send-back. Moving: a live session on a step in
-/// progress it holds, since that step's start (since the send-back while it
-/// is sent back). A session whose steps are all finished or with the owner
-/// for review is in neither.
 fn agent_rows(project: &ProjectState, moving: &mut Vec<AgentRow>, stalled: &mut Vec<AgentRow>) {
     for session in project.sessions.values() {
         let row = |step: Option<&FeatureState>, since: UtcTime, stall| AgentRow {
             session: session.id.as_str().to_owned(),
             project: project.summary.slug.as_str().to_owned(),
+            node: step.map(|feature| feature.node.as_str().to_owned()),
             step_title: step.map(|feature| feature.title.clone()),
             harness: harness_name(session.harness),
             since: since.to_string(),
@@ -288,13 +286,23 @@ fn agent_rows(project: &ProjectState, moving: &mut Vec<AgentRow>, stalled: &mut 
             Motion::Neither => {}
         }
     }
+    for agent in motion::active_observed(project) {
+        moving.push(AgentRow {
+            session: format!("observed:{}", agent.observer_key),
+            project: project.summary.slug.as_str().to_owned(),
+            node: None,
+            step_title: agent.worktree.clone().or_else(|| agent.context.clone()),
+            harness: harness_name(agent.harness),
+            since: agent.since.to_string(),
+            stall: None,
+        });
+    }
 }
 
-/// Accepted deliveries after `since`, newest first (the brief's Delivered
-/// section), without those of archived projects.
 fn done_since(fresh: &Fresh, since: UtcTime) -> Vec<DoneRow> {
     let delivered = brief::build(&fresh.state, &fresh.events, Some(since)).delivered;
-    delivered
+    let mut seen: BTreeSet<(ProjectSlug, NodePath)> = BTreeSet::new();
+    let mut done: Vec<(UtcTime, DoneRow)> = delivered
         .into_iter()
         .filter_map(|row| {
             let slug = ProjectSlug::parse(&row.target.id).ok()?;
@@ -304,20 +312,76 @@ fn done_since(fresh: &Fresh, since: UtcTime) -> Vec<DoneRow> {
             }
             let delivery = row.source_ids.first()?;
             let at = fresh.events.iter().find(|event| &event.id == delivery)?.ts;
-            Some(DoneRow {
-                id: row.id,
-                text: row.text,
-                project: row.target.id,
-                at: at.to_string(),
-            })
+            let node = row
+                .source_ids
+                .iter()
+                .find_map(|id| project.deliveries.get(id))
+                .map(|delivery| delivery.node.clone());
+            if let Some(node) = &node {
+                seen.insert((slug, node.clone()));
+            }
+            Some((
+                at,
+                DoneRow {
+                    id: row.id,
+                    text: row.text,
+                    project: row.target.id,
+                    node: node.map(|node| node.as_str().to_owned()),
+                    at: at.to_string(),
+                },
+            ))
         })
-        .collect()
+        .collect();
+    let mut finished: BTreeMap<(&ProjectSlug, &NodePath), UtcTime> = BTreeMap::new();
+    for event in &fresh.events {
+        let EventPayload::WorkProgress(progress) = &event.payload else {
+            continue;
+        };
+        if !matches!(progress.status, WorkStatus::Done | WorkStatus::Verified) || event.ts <= since
+        {
+            continue;
+        }
+        let Some(node) = event.refs.node.as_ref() else {
+            continue;
+        };
+        let at = finished.entry((&event.project, node)).or_insert(event.ts);
+        *at = (*at).max(event.ts);
+    }
+    for ((slug, node), at) in finished {
+        if seen.contains(&(slug.clone(), node.clone())) {
+            continue;
+        }
+        let Some(project) = fresh
+            .state
+            .projects
+            .get(slug)
+            .filter(|project| !project.summary.archived)
+        else {
+            continue;
+        };
+        let Some(feature) = project
+            .features
+            .get(node)
+            .filter(|feature| matches!(feature.progress, Progress::Done | Progress::Verified))
+        else {
+            continue;
+        };
+        done.push((
+            at,
+            DoneRow {
+                id: format!("done:{}:{}", slug.as_str(), node.as_str()),
+                text: feature.title.clone(),
+                project: slug.as_str().to_owned(),
+                node: Some(node.as_str().to_owned()),
+                at: at.to_string(),
+            },
+        ));
+    }
+    done.sort_by(|left, right| right.0.cmp(&left.0));
+    done.into_iter().map(|(_, row)| row).collect()
 }
 
-/// Steps in the desktop's plan order (`planSteps` in `app/src/state/project.ts`):
-/// upstream dependencies first, node order inside a depth, a cycle kept at
-/// the depth where it was met instead of recursing forever.
-fn plan_order(features: &BTreeMap<NodePath, FeatureState>) -> Vec<&FeatureState> {
+pub(super) fn plan_order(features: &BTreeMap<NodePath, FeatureState>) -> Vec<&FeatureState> {
     fn depth_of<'a>(
         node: &'a NodePath,
         features: &'a BTreeMap<NodePath, FeatureState>,
@@ -355,21 +419,18 @@ fn plan_order(features: &BTreeMap<NodePath, FeatureState>) -> Vec<&FeatureState>
             )
         })
         .collect();
-    // Stable: node order inside a depth.
     steps.sort_by_key(|(depth, _)| *depth);
     steps.into_iter().map(|(_, feature)| feature).collect()
 }
 
-fn time_window(range: &TimeRange) -> TimeWindow {
+pub(super) fn time_window(range: &TimeRange) -> TimeWindow {
     TimeWindow {
         earliest: range.earliest.to_string(),
         latest: range.latest.to_string(),
     }
 }
 
-fn step_row(feature: &FeatureState) -> StepRow {
-    // A claim that ended has no holder; without a claim (a step in review,
-    // paused or handed off) only a step in progress keeps its session.
+pub(super) fn step_row(feature: &FeatureState) -> StepRow {
     let held = match &feature.claim {
         Some(claim) => claim.state != Lease::Free,
         None => feature.progress == Progress::Doing,
@@ -392,7 +453,6 @@ fn step_row(feature: &FeatureState) -> StepRow {
             .as_ref()
             .filter(|_| held)
             .map(|session| session.as_str().to_owned()),
-        // The same window as the desktop: history-adjusted when calibrated.
         expected_finish: feature
             .eta
             .as_ref()
@@ -414,6 +474,14 @@ fn step_row(feature: &FeatureState) -> StepRow {
             .map(|node| node.as_str().to_owned())
             .collect(),
         late_by_s: feature.eta.as_ref().map_or(0, |eta| eta.late_by_s),
+        kind: match feature.kind {
+            agendar_core::model::FeatureKind::Task => StepKind::Task,
+            agendar_core::model::FeatureKind::Watch => StepKind::Watch,
+        },
+        watch_for: feature.watch_for.clone(),
+        heartbeat_s: feature.heartbeat_s,
+        watching_since: feature.watching_since.as_ref().map(ToString::to_string),
+        last_word: feature.claim.as_ref().map(|c| c.last_word.to_string()),
     }
 }
 

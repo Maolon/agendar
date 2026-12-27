@@ -1,15 +1,7 @@
-//! Local, non-Vault state primitives: cross-process locks, atomic journals and
-//! the selected local configuration.
-//!
-//! Everything written here lives under the selected local data root and never
-//! inside the Vault. Files are replaced by a sibling temp file plus rename so a
-//! reader observes either the previous or the next complete journal, never a
-//! partially written one.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,46 +13,25 @@ use ulid::Ulid;
 use crate::error::{AgendarError, ErrorCode, Result};
 use crate::model::ProjectSlug;
 
-/// How long a contending process waits for a local lock before `E_BUSY`,
-/// unless it chose otherwise with [`set_lock_wait`].
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 static LOCK_WAIT_MS: AtomicU64 = AtomicU64::new(LOCK_WAIT.as_millis() as u64);
 
-/// Choose how long this process waits for a contended local lock before
-/// `E_BUSY`. A caller's own deadline still wins when it is earlier.
-///
-/// Every lock here is held for well under a second, but several processes
-/// (the app, MCP servers, waiting agents) refresh together after each Vault
-/// change, and on a loaded machine the queue can pass five seconds. An agent
-/// command that gives up then loses its work: an ack it must repeat, an answer
-/// it never sees. The CLI therefore waits longer than the app.
 pub fn set_lock_wait(wait: Duration) {
     let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
     LOCK_WAIT_MS.store(millis, Ordering::Relaxed);
 }
 
-/// The wait [`acquire_lock`] uses in this process.
 pub fn lock_wait() -> Duration {
     Duration::from_millis(LOCK_WAIT_MS.load(Ordering::Relaxed))
 }
 
-/// Bound for every local JSON journal read so a damaged file cannot allocate
-/// without limit.
 pub const MAX_LOCAL_JSON_BYTES: u64 = 1_048_576;
 
-/// Acquire an exclusive advisory file lock, retrying only for contention until
-/// [`lock_wait`] has passed.
 pub fn acquire_lock(path: &Path) -> Result<File> {
     acquire_lock_until(path, None)
 }
 
-/// Acquire an exclusive advisory file lock, never waiting past `deadline`.
-///
-/// The caller-supplied deadline bounds the ordinary [`lock_wait`] so a
-/// long-running operation with an end-to-end budget (the Claude Code Stop hook)
-/// cannot spend the budget waiting for another process. An elapsed deadline is
-/// `E_BUSY` immediately, never a lock violation.
 pub fn acquire_lock_until(path: &Path, until: Option<Instant>) -> Result<File> {
     let file = open_lock_file(path)?;
     let mut deadline = Instant::now() + lock_wait();
@@ -82,16 +53,6 @@ pub fn acquire_lock_until(path: &Path, until: Option<Instant>) -> Result<File> {
     }
 }
 
-/// Whether a refused non-blocking lock attempt means "another process holds the
-/// lock" rather than an unrelated I/O failure.
-///
-/// [`std::io::ErrorKind::WouldBlock`] is the portable signal but not the only
-/// one. On Windows `fs2` reports contention as `ERROR_LOCK_VIOLATION` (33) from
-/// `LockFileEx`, and Rust does not map that OS code to `WouldBlock`, so a
-/// kind-only test would turn ordinary Windows contention into an immediate
-/// nonretryable `E_IO` instead of the bounded wait. The platform's own contention code comes from `fs2` rather than a
-/// local table, so this comparison stays correct per platform; every other
-/// failure is still propagated immediately.
 fn is_lock_contention(error: &std::io::Error) -> bool {
     is_contention_error(error, fs2::lock_contended_error().raw_os_error())
 }
@@ -106,18 +67,6 @@ fn is_contention_error(error: &std::io::Error, contended_code: Option<i32>) -> b
     }
 }
 
-/// Open the lock file, creating it once, without following a leaf alias.
-///
-/// A lock must never be a symbolic link or a reparse point: either redirects the
-/// path to another object, so following one would lock a file outside the
-/// selected local data root, possibly inside the Vault. Creation uses
-/// `create_new`, which refuses any pre-existing leaf (including a dangling
-/// symlink) instead of following it. The
-/// reopen path does not follow the leaf either (O_NOFOLLOW on Unix,
-/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and validates the *identity of the
-/// leaf it opened* — device/inode on Unix, volume serial/file index through the
-/// safe `same_file` handle on Windows — against the leaf it checked, so an
-/// exchanged leaf is refused rather than locked.
 fn open_lock_file(path: &Path) -> Result<File> {
     match OpenOptions::new()
         .create_new(true)
@@ -136,35 +85,23 @@ fn open_lock_file(path: &Path) -> Result<File> {
     }
 }
 
-/// Identity of one lock leaf: the object the path names, not the path itself.
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct LockIdentity {
-    /// Device number.
     serial: u64,
-    /// Inode number on that device.
     index: u64,
 }
 
-/// Identity of one lock leaf on Windows.
-///
-/// Windows exposes neither the volume serial number nor the file index of an
-/// open handle through safe std, so the identity is a `same_file` handle: it
-/// compares exactly those two values for the handle it was built from, without
-/// this crate needing an `unsafe` FFI boundary.
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
 struct LockIdentity {
     handle: same_file::Handle,
 }
 
-/// Identity of one lock leaf on platforms without a file identity. Nothing is
-/// ever constructed here: every constructor refuses the platform first.
 #[cfg(not(any(unix, windows)))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct LockIdentity;
 
-/// Refuse a leaf that is not the object validated before the open.
 fn validate_lock_leaf(checked: LockIdentity, file: &File) -> Result<()> {
     if checked != handle_identity(file)? {
         return Err(alias_error());
@@ -197,8 +134,6 @@ fn not_file_error() -> AgendarError {
     )
 }
 
-/// Reject a leaf alias and report the identity of the leaf itself, without
-/// following it.
 #[cfg(unix)]
 fn leaf_identity(path: &Path) -> Result<LockIdentity> {
     let metadata = fs::symlink_metadata(path)?;
@@ -211,7 +146,6 @@ fn leaf_identity(path: &Path) -> Result<LockIdentity> {
     Ok(identity_of(&metadata))
 }
 
-/// Open an existing lock leaf without following a symbolic-link leaf.
 #[cfg(unix)]
 fn open_existing_leaf(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -222,7 +156,6 @@ fn open_existing_leaf(path: &Path) -> Result<File> {
         .open(path)
     {
         Ok(file) => Ok(file),
-        // The leaf became a symbolic link between the check and the open.
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Err(symlink_error()),
         Err(error) => Err(error.into()),
     }
@@ -237,7 +170,6 @@ fn handle_identity(file: &File) -> Result<LockIdentity> {
     Ok(identity_of(&metadata))
 }
 
-/// Device and inode of the object itself: a genuine file identity.
 #[cfg(unix)]
 fn identity_of(metadata: &fs::Metadata) -> LockIdentity {
     use std::os::unix::fs::MetadataExt as _;
@@ -247,13 +179,6 @@ fn identity_of(metadata: &fs::Metadata) -> LockIdentity {
     }
 }
 
-/// Reject a leaf alias and report the identity of the leaf itself.
-///
-/// The leaf is opened with `FILE_FLAG_OPEN_REPARSE_POINT` so a reparse point is
-/// never followed, then the opened handle is inspected with std's safe Windows
-/// metadata extensions. A reparse-point handle is an alias, never a lock, and
-/// the handle's own volume serial/file index identity must match the leaf that
-/// was checked.
 #[cfg(windows)]
 fn leaf_identity(path: &Path) -> Result<LockIdentity> {
     let metadata = fs::symlink_metadata(path)?;
@@ -270,8 +195,6 @@ fn leaf_identity(path: &Path) -> Result<LockIdentity> {
 #[cfg(windows)]
 fn open_existing_leaf(path: &Path) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open the reparse point itself, never its
-    /// target.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     Ok(OpenOptions::new()
         .read(true)
@@ -289,15 +212,10 @@ fn handle_identity(file: &File) -> Result<LockIdentity> {
     if !metadata.is_file() {
         return Err(not_file_error());
     }
-    // Genuine object identity without an `unsafe` boundary: `same_file` reports
-    // the volume serial number and file index behind this handle, and its
-    // equality is exactly that pair — the Windows counterpart of device/inode.
     let handle = same_file::Handle::from_file(file.try_clone()?)?;
     Ok(LockIdentity { handle })
 }
 
-/// `FILE_ATTRIBUTE_REPARSE_POINT`: the leaf is a symlink, junction or another
-/// reparse point rather than a plain file.
 #[cfg(windows)]
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -306,8 +224,6 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Platforms without an available file identity: a lock leaf cannot be
-/// validated here, so locking is refused rather than silently trusting a path.
 #[cfg(not(any(unix, windows)))]
 fn leaf_identity(_path: &Path) -> Result<LockIdentity> {
     Err(unsupported_lock_error())
@@ -340,8 +256,6 @@ fn busy_error() -> AgendarError {
         .with_retryable(true)
 }
 
-/// Atomically replace `path` with the compact JSON serialization of `value`
-/// plus one LF.
 pub fn write_json_atomic<T>(path: &Path, value: &T) -> Result<()>
 where
     T: Serialize + ?Sized,
@@ -357,7 +271,6 @@ where
     write_bytes_atomic(path, &bytes)
 }
 
-/// Atomically replace `path` with `bytes`.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         AgendarError::new(
@@ -380,8 +293,6 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&temporary)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    // Drop the handle before rename on platforms that refuse renaming over an
-    // open file, and before removing a failed temporary.
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
@@ -394,8 +305,6 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_dir(parent)
 }
 
-/// Read a local JSON journal. A missing file is `Ok(None)`; a symlink, an
-/// oversized file or malformed JSON is a typed local-state error.
 pub fn read_json_file<T>(path: &Path) -> Result<Option<T>>
 where
     T: DeserializeOwned,
@@ -413,9 +322,25 @@ where
     Ok(Some(typed))
 }
 
-/// Read a local JSON journal as an untyped value so callers can inspect the
-/// version before committing to a typed shape.
 pub fn read_json_value(path: &Path) -> Result<Option<serde_json::Value>> {
+    read_json_value_bounded(path, MAX_LOCAL_JSON_BYTES)
+}
+
+pub(super) fn check_json_size(size: u64, limit: u64) -> Result<()> {
+    if size > limit {
+        return Err(AgendarError::validation_at(
+            "/local-state",
+            "local_state_too_large",
+            "Local state exceeds the bounded journal size.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn read_json_value_bounded(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<serde_json::Value>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -435,14 +360,9 @@ pub fn read_json_value(path: &Path) -> Result<Option<serde_json::Value>> {
             "Local state must be a regular file.",
         ));
     }
-    if metadata.len() > MAX_LOCAL_JSON_BYTES {
-        return Err(AgendarError::validation_at(
-            "/local-state",
-            "local_state_too_large",
-            "Local state exceeds the bounded journal size.",
-        ));
-    }
+    check_json_size(metadata.len(), limit)?;
     let bytes = fs::read(path)?;
+    check_json_size(bytes.len() as u64, limit)?;
     let value = serde_json::from_slice(&bytes).map_err(|error| {
         AgendarError::validation_at(
             "/local-state",
@@ -453,12 +373,6 @@ pub fn read_json_value(path: &Path) -> Result<Option<serde_json::Value>> {
     Ok(Some(value))
 }
 
-/// Fsync a directory entry where the platform supports opening directories.
-///
-/// Only a filesystem that reports the operation itself as unsupported
-/// (`ENOTSUP`) is skipped. An access failure is a failure: a durability check
-/// that could not be performed must never be reported as durable, and callers
-/// keep their journals and pending bytes until it succeeds.
 #[cfg(unix)]
 pub fn sync_dir(path: &Path) -> Result<()> {
     let directory = File::open(path)?;
@@ -469,22 +383,11 @@ pub fn sync_dir(path: &Path) -> Result<()> {
     }
 }
 
-/// Directory fsync is not exposed by the standard library on this platform;
-/// callers still fsync every file they write.
 #[cfg(not(unix))]
 pub fn sync_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Create a directory and every missing parent, returning whether anything was
-/// created. Components are created one at a time and each new entry's parent is
-/// fsynced where the platform supports it, so a crash cannot leave a child
-/// directory entry without its parent entry.
-///
-/// The deepest already-visible component is re-synced with its own parent on
-/// every call. A component may have been left behind by an interrupted or
-/// concurrent creation whose parent sync never completed, and syncing only its
-/// children would treat that unpublished entry as durable on retry.
 pub fn ensure_dir(path: &Path) -> Result<bool> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut existing = path;
@@ -525,8 +428,6 @@ pub fn ensure_dir(path: &Path) -> Result<bool> {
     for directory in missing.iter().rev() {
         match fs::create_dir(directory) {
             Ok(()) => {}
-            // Another process may create the same component first; its entry is
-            // published by the parent sync below, exactly like our own.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
@@ -537,26 +438,19 @@ pub fn ensure_dir(path: &Path) -> Result<bool> {
     Ok(!missing.is_empty())
 }
 
-/// Version of the local configuration journal.
 pub const CONFIG_VERSION: u8 = 1;
 
-/// Selected local configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub v: u8,
     pub revision: u64,
-    /// Selected Vault path as the user supplied it (local only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    /// Selected project slug.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectSlug>,
-    /// Canonical repo root -> project mapping used by hook context resolution.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, ProjectSlug>,
-    /// Optional local path of the Codex CLI used for queue delivery. Never
-    /// synchronized and never guessed from another host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_bin: Option<String>,
 }
@@ -575,8 +469,6 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load the configuration without creating it. A missing file is the default
-    /// empty configuration; an unknown version freezes local mutation.
     pub fn load(data_root: &Path) -> Result<Option<Self>> {
         let Some(value) = read_json_value(&data_root.join("config.json"))? else {
             return Ok(None);
@@ -609,15 +501,10 @@ impl Config {
         Ok(Some(config))
     }
 
-    /// Load or return the default configuration.
     pub fn load_or_default(data_root: &Path) -> Result<Self> {
         Ok(Self::load(data_root)?.unwrap_or_default())
     }
 
-    /// Atomically update the configuration under the config lock. An update
-    /// that changes nothing writes nothing: every agent start selects its
-    /// project and links its repo again, and bumping the revision for that
-    /// would make the app's revision-guarded Settings edits fail as stale.
     pub fn update<T>(data_root: &Path, action: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
         let lock = acquire_lock(&data_root.join("config.lock"))?;
         let stored = Self::load(data_root)?;
@@ -634,7 +521,6 @@ impl Config {
         Ok(value)
     }
 
-    /// Record the selected Vault and, when supplied, the selected project.
     pub fn select(
         data_root: &Path,
         vault: Option<&Path>,
@@ -651,7 +537,6 @@ impl Config {
         })
     }
 
-    /// Map one canonical repo root to a project for hook context resolution.
     pub fn map_repo(data_root: &Path, repo: &Path, project: &ProjectSlug) -> Result<()> {
         let canonical = repo.canonicalize().map_err(|_error| {
             AgendarError::new(ErrorCode::Context, "The harness repository was not found.")
@@ -666,6 +551,7 @@ impl Config {
                 "The harness repository must be a directory.",
             ));
         }
+        refuse_broad_link(&canonical, home_folder().as_deref())?;
         let key = canonical.to_string_lossy().into_owned();
         Self::update(data_root, |config| {
             config.repos.insert(key, project.clone());
@@ -673,27 +559,186 @@ impl Config {
         })
     }
 
-    /// Remove one repository link by its stored key (the canonical path the
-    /// link was recorded under). Returns whether a link was removed; the
-    /// repository itself is never touched.
-    pub fn unmap_repo(data_root: &Path, key: &str) -> Result<bool> {
-        Self::update(data_root, |config| Ok(config.repos.remove(key).is_some()))
-    }
-
-    /// Find the longest registered repo root that contains `cwd`.
     pub fn project_for_cwd(&self, cwd: &Path) -> Option<ProjectSlug> {
         let canonical = cwd.canonicalize().ok()?;
+        self.project_for_path(&canonical).or_else(|| {
+            let (worktree, main) = linked_worktree(&canonical)?;
+            let inside = canonical.strip_prefix(&worktree).ok()?;
+            self.project_for_path(&main.join(inside))
+        })
+    }
+
+    pub fn project_for_path_lexical(&self, cwd: &Path) -> Option<ProjectSlug> {
+        let cwd = normalize_lexical_path(cwd);
         self.repos
             .iter()
             .filter_map(|(root, project)| {
-                let root = PathBuf::from(root);
-                canonical
-                    .starts_with(&root)
+                let root = normalize_lexical_path(Path::new(root));
+                cwd.starts_with(&root)
                     .then_some((root.components().count(), project.clone()))
             })
             .max_by_key(|(depth, _)| *depth)
             .map(|(_, project)| project)
     }
+
+    fn project_for_path(&self, path: &Path) -> Option<ProjectSlug> {
+        self.repos
+            .iter()
+            .filter_map(|(root, project)| {
+                let root = PathBuf::from(root);
+                path.starts_with(&root)
+                    .then_some((root.components().count(), project.clone()))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, project)| project)
+    }
+}
+
+fn home_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+    PathBuf::from(home).canonicalize().ok()
+}
+
+fn refuse_broad_link(canonical: &Path, home: Option<&Path>) -> Result<()> {
+    let is_root = canonical.parent().is_none();
+    let is_home = home.is_some_and(|home| home == canonical);
+    if !is_root && !is_home {
+        return Ok(());
+    }
+    let what = if is_root {
+        "the filesystem root"
+    } else {
+        "your home folder"
+    };
+    Err(AgendarError::new(
+        ErrorCode::Usage,
+        format!("Refusing to link {what} as a repository: every unlinked repository below it would report into this project."),
+    )
+    .with_detail(if is_root { "repo_is_root" } else { "repo_is_home" })
+    .with_hint("Link the repository folder itself (the folder that holds .git).")
+    .with_retryable(false))
+}
+
+const PRIVATE_ALIASES: &[&str] = &["var", "tmp", "etc"];
+
+#[cfg(windows)]
+fn without_verbatim_disk(path: &Path) -> PathBuf {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let path = &*without_verbatim_disk(path);
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(component),
+            },
+            other => parts.push(other),
+        }
+    }
+    if let [
+        Component::RootDir,
+        Component::Normal(private),
+        Component::Normal(alias),
+        ..,
+    ] = parts.as_slice()
+        && *private == "private"
+        && PRIVATE_ALIASES.iter().any(|name| alias == name)
+    {
+        parts.remove(1);
+    }
+    let normalized: PathBuf = parts.into_iter().map(Component::as_os_str).collect();
+    if normalized.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    normalized
+}
+
+fn git_entry(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    path.ancestors().find_map(|folder| {
+        let entry = folder.join(".git");
+        fs::symlink_metadata(&entry)
+            .ok()
+            .map(|_| (folder.to_path_buf(), entry))
+    })
+}
+
+fn gitdir_of(folder: &Path, file: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(file).ok()?;
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return None;
+    }
+    let text = fs::read_to_string(file).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    folder.join(target).canonicalize().ok()
+}
+
+fn linked_worktree(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (worktree, entry) = git_entry(path)?;
+    let gitdir = gitdir_of(&worktree, &entry)?;
+    let common = fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|text| {
+            let relative = text.lines().next()?.trim().to_owned();
+            gitdir.join(relative).canonicalize().ok()
+        })
+        .or_else(|| {
+            gitdir
+                .ancestors()
+                .find(|folder| folder.file_name().is_some_and(|name| name == ".git"))
+                .map(Path::to_path_buf)
+        })?;
+    if common.file_name().is_none_or(|name| name != ".git") {
+        return None;
+    }
+    let main = common.parent()?.canonicalize().ok()?;
+    (main != worktree).then_some((worktree, main))
+}
+
+pub fn worktree_label(cwd: &Path) -> Option<String> {
+    let canonical = cwd.canonicalize().ok()?;
+    let (root, entry) = git_entry(&canonical)?;
+    let gitdir = if fs::metadata(&entry).ok()?.is_dir() {
+        entry
+    } else {
+        gitdir_of(&root, &entry)?
+    };
+    let branch = fs::read_to_string(gitdir.join("HEAD"))
+        .ok()
+        .and_then(|head| {
+            head.lines()
+                .next()?
+                .strip_prefix("ref: refs/heads/")
+                .map(|branch| branch.trim().to_owned())
+        });
+    let folder = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    branch
+        .into_iter()
+        .chain(folder)
+        .map(|label| {
+            label
+                .chars()
+                .take(crate::model::MAX_OBSERVED_LABEL_CHARS)
+                .collect::<String>()
+        })
+        .find(|label| crate::model::is_safe_worktree_label(label))
 }
 
 #[cfg(test)]
@@ -702,6 +747,19 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().expect("temporary directory")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_folder_equals_the_plain_path_an_agent_reports() {
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"\\?\C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
     }
 
     #[test]
@@ -735,6 +793,183 @@ mod tests {
     }
 
     #[test]
+    fn the_home_folder_and_the_filesystem_root_cannot_be_linked() {
+        let root = root();
+        let home = root.path().join("home").join("someone");
+        let repo = home.join("code").join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let home = home.canonicalize().expect("canonical home");
+        let repo = repo.canonicalize().expect("canonical repo");
+
+        let error = refuse_broad_link(&home, Some(&home)).expect_err("home refused");
+        assert_eq!(error.code(), ErrorCode::Usage);
+        assert_eq!(error.code().as_str(), "E_USAGE");
+        let filesystem_root = repo.ancestors().last().expect("root").to_path_buf();
+        let error = refuse_broad_link(&filesystem_root, Some(&home)).expect_err("root refused");
+        assert_eq!(error.code(), ErrorCode::Usage);
+        refuse_broad_link(&repo, Some(&home)).expect("a repository below home is fine");
+        refuse_broad_link(&repo, None).expect("no home known");
+
+        let project = ProjectSlug::parse("everything").expect("slug");
+        let error = Config::map_repo(root.path(), &filesystem_root, &project)
+            .expect_err("root link refused");
+        assert_eq!(error.code(), ErrorCode::Usage);
+        assert!(
+            Config::load(root.path())
+                .expect("config")
+                .is_none_or(|config| config.repos.is_empty())
+        );
+    }
+
+    #[test]
+    fn lexical_normalization_never_touches_the_filesystem() {
+        let cases = [
+            ("/work/app/", "/work/app"),
+            ("/work//app/./src/..", "/work/app"),
+            ("/work/app/../../..", "/"),
+            ("/private/var/folders/x/repo", "/var/folders/x/repo"),
+            ("/private/tmp/repo/", "/tmp/repo"),
+            ("/private/etc", "/etc"),
+            ("/private/home/a", "/private/home/a"),
+            ("/var/private/var", "/var/private/var"),
+            ("work/../../app", "../app"),
+            ("./", "."),
+        ];
+        for (raw, normalized) in cases {
+            assert_eq!(
+                normalize_lexical_path(Path::new(raw)),
+                PathBuf::from(normalized),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lexical_project_match_needs_no_folder_on_disk() {
+        let parent = ProjectSlug::parse("parent").expect("slug");
+        let child = ProjectSlug::parse("child").expect("slug");
+        let config = Config {
+            repos: [
+                ("/private/var/folders/q/repo".to_owned(), parent.clone()),
+                (
+                    "/private/var/folders/q/repo/nested/".to_owned(),
+                    child.clone(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Config::default()
+        };
+        let lookup = |path: &str| config.project_for_path_lexical(Path::new(path));
+        assert_eq!(lookup("/var/folders/q/repo/src").as_ref(), Some(&parent));
+        assert_eq!(lookup("/var/folders/q/repo/").as_ref(), Some(&parent));
+        assert_eq!(
+            lookup("/var/folders/q/repo/nested/deep").as_ref(),
+            Some(&child),
+            "the deepest root wins"
+        );
+        assert_eq!(
+            lookup("/var/folders/q/repo/nested/../src").as_ref(),
+            Some(&parent)
+        );
+        assert_eq!(lookup("/var/folders/q/repo-other"), None, "a sibling");
+        assert_eq!(lookup("/var/folders/q"), None, "a parent is not inside");
+        assert_eq!(lookup("/"), None);
+    }
+
+    fn fake_worktree(main: &Path, worktree: &Path, name: &str, branch: &str) {
+        let gitdir = main.join(".git").join("worktrees").join(name);
+        fs::create_dir_all(&gitdir).expect("worktree gitdir");
+        fs::create_dir_all(main.join("src")).expect("main tree");
+        fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("head");
+        fs::create_dir_all(worktree.join("src")).expect("worktree");
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .expect("worktree .git file");
+        fs::write(gitdir.join("commondir"), "../..\n").expect("commondir");
+        fs::write(gitdir.join("HEAD"), format!("ref: refs/heads/{branch}\n")).expect("head");
+    }
+
+    #[test]
+    fn a_linked_worktree_inside_the_repo_resolves_to_its_project() {
+        let root = root();
+        let main = root.path().join("repo");
+        let worktree = main.join(".worktrees").join("foo");
+        fake_worktree(&main, &worktree, "foo", "feat/foo");
+        let project = ProjectSlug::parse("demo").expect("slug");
+        Config::map_repo(root.path(), &main, &project).expect("link");
+        let config = Config::load(root.path()).expect("config").expect("present");
+
+        assert_eq!(config.project_for_cwd(&worktree.join("src")), Some(project));
+        assert_eq!(
+            worktree_label(&worktree.join("src")).as_deref(),
+            Some("feat/foo")
+        );
+        assert_eq!(worktree_label(&main).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn an_external_sibling_worktree_resolves_to_its_project() {
+        let root = root();
+        let main = root.path().join("repo");
+        let worktree = root.path().join("repo-feature");
+        fake_worktree(&main, &worktree, "repo-feature", "feature");
+        let other = root.path().join("unrelated");
+        fs::create_dir_all(&other).expect("unrelated");
+        let project = ProjectSlug::parse("demo").expect("slug");
+        Config::map_repo(root.path(), &main, &project).expect("link");
+        let config = Config::load(root.path()).expect("config").expect("present");
+
+        assert_eq!(config.project_for_cwd(&worktree.join("src")), Some(project));
+        assert_eq!(config.project_for_cwd(&other), None);
+
+        let sub = ProjectSlug::parse("sub").expect("slug");
+        let config = Config {
+            repos: [(
+                main.join("src")
+                    .canonicalize()
+                    .expect("src")
+                    .to_string_lossy()
+                    .into_owned(),
+                sub.clone(),
+            )]
+            .into(),
+            ..Config::default()
+        };
+        assert_eq!(config.project_for_cwd(&worktree.join("src")), Some(sub));
+        assert_eq!(config.project_for_cwd(&worktree), None);
+    }
+
+    #[test]
+    fn a_worktree_label_is_never_a_path() {
+        let root = root();
+        let main = root.path().join("repo");
+        let worktree = root.path().join("wt");
+        fake_worktree(&main, &worktree, "wt", "feat/x");
+        let gitdir = main.join(".git").join("worktrees").join("wt");
+        fs::write(gitdir.join("HEAD"), "0123456789abcdef\n").expect("detached");
+        assert_eq!(worktree_label(&worktree).as_deref(), Some("wt"));
+        fs::write(
+            gitdir.join("HEAD"),
+            format!("ref: refs/heads/{}\n", "b".repeat(100)),
+        )
+        .expect("long");
+        let label = worktree_label(&worktree).expect("label");
+        assert_eq!(
+            label.chars().count(),
+            crate::model::MAX_OBSERVED_LABEL_CHARS
+        );
+        assert!(!label.starts_with('/'));
+        let plain = root.path().join("plain");
+        fs::create_dir_all(&plain).expect("plain");
+        if git_entry(&plain.canonicalize().expect("plain")).is_none() {
+            assert_eq!(worktree_label(&plain), None);
+        }
+    }
+
+    #[test]
     fn an_update_that_changes_nothing_keeps_the_revision() {
         let root = root();
         let repo = root.path().join("repo");
@@ -745,7 +980,6 @@ mod tests {
         Config::map_repo(root.path(), &repo, &project).expect("link");
         let before = Config::load(root.path()).expect("config").expect("present");
 
-        // What every agent start does again: select and link the same values.
         Config::select(root.path(), Some(&vault), Some(&project)).expect("select again");
         Config::map_repo(root.path(), &repo, &project).expect("link again");
         let after = Config::load(root.path()).expect("config").expect("present");
@@ -766,32 +1000,20 @@ mod tests {
 
     #[test]
     fn lock_contention_is_recognised_by_kind_or_platform_code() {
-        // The portable signal and the platform's own contention error.
         assert!(is_lock_contention(&std::io::Error::from(
             std::io::ErrorKind::WouldBlock
         )));
         assert!(is_lock_contention(&fs2::lock_contended_error()));
 
-        // An unrelated failure is never retried, so contention handling cannot
-        // swallow real I/O errors.
         assert!(!is_lock_contention(&std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         )));
         assert!(!is_lock_contention(&std::io::Error::from_raw_os_error(2)));
 
-        // The Windows shape: contention arrives as a raw OS code whose kind is
-        // not `WouldBlock` (Rust leaves `ERROR_LOCK_VIOLATION` = 33
-        // uncategorized), so the classifier must fall back to the platform's
-        // contention code instead of trusting the kind.
         let uncategorized = std::io::Error::from_raw_os_error(33);
-        // 33 is `ERROR_LOCK_VIOLATION` on Windows and `EDOM` on Unix; std maps
-        // neither to `WouldBlock`, so the raw-code comparison is what has to
-        // recognise it.
         assert_ne!(uncategorized.kind(), std::io::ErrorKind::WouldBlock);
         assert!(is_contention_error(&uncategorized, Some(33)));
 
-        // A different failure is never retried, whether it arrives as a kind or
-        // as another raw OS code.
         assert!(!is_contention_error(
             &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             Some(33)
@@ -823,13 +1045,9 @@ mod tests {
         let root = root();
         let path = root.path().join("writer.lock");
         fs::write(&path, b"").expect("lock leaf");
-        // Hold the original object open so its identity cannot be reused by the
-        // replacement file.
         let held = File::open(&path).expect("hold the original leaf");
         let checked = leaf_identity(&path).expect("checked leaf");
 
-        // The exchange happens between the identity check and the open: the
-        // leaf is replaced by a real file that already lives in the Vault.
         let replacement = root.path().join("operator.jsonl");
         fs::write(&replacement, b"{\"v\":1}\n").expect("event file");
         fs::rename(&replacement, &path).expect("exchange the leaf");
@@ -858,8 +1076,6 @@ mod tests {
         fs::remove_file(&path).expect("remove the leaf");
         symlink(&target, &path).expect("exchange the leaf for a symlink");
 
-        // Both the no-follow open and the identity check refuse the alias, and
-        // nothing is locked through it.
         let error = open_existing_leaf(&path).expect_err("the symlink leaf is refused");
         assert_eq!(error.code(), ErrorCode::Validation);
         assert_eq!(error.detail(), Some("local_state_symlink"));
@@ -905,14 +1121,11 @@ mod tests {
         permissions.set_mode(0o333);
         fs::set_permissions(&parent, permissions).expect("withhold read access");
 
-        // The interrupted creation: `visible/child` cannot publish `visible`.
         let child = parent.join("visible").join("child");
         let error = ensure_dir(&child).expect_err("the visible entry cannot be synced");
         assert_eq!(error.code(), ErrorCode::Io);
         assert!(parent.join("visible").is_dir());
 
-        // The retry stops at the already-visible component, so it must refresh
-        // that component's own entry instead of assuming it is durable.
         let error = ensure_dir(&child).expect_err("the retry re-syncs the visible entry");
         assert_eq!(error.code(), ErrorCode::Io);
 

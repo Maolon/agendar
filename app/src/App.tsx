@@ -1,15 +1,19 @@
+import { Skeleton } from "./components/Skeleton";
+import { crossfade } from "./motion/crossfade";
 import { needQuestion } from "./i18n/msg";
 import { I18nProvider, tx } from "./i18n";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { AgendarClient, Surface } from "./api/client";
-import { cardRisk, formatDayClock, guardFor, newRequestId, optionById } from "./api/format";
-import { ClientContext, StoreContext, type SnapshotStore, useStoreState } from "./api/store";
+import { decisionGuard, formatDayClock, newRequestId, optionById } from "./api/format";
+import { ClientContext, StoreContext, type SnapshotStore, useGuardedStoreState } from "./api/store";
 import type {
   AnswerDecisionData,
   DecisionState,
+  LayoutMode,
   NeedsYouItem,
   ProjectState,
   ReportState,
+  ThemePack,
 } from "./api/types";
 import { ErrorState } from "./components/ErrorState";
 import { graphNodeElementId } from "./components/Graph";
@@ -23,7 +27,10 @@ import { useKeyboard } from "./hooks/useKeyboard";
 import { useWindowChrome } from "./hooks/useWindowChrome";
 import { useAnswerAction } from "./state/answer";
 import { useMotionAllowed, usePulseFeed } from "./state/motion";
+import { MotionProvider, PresenceSurface, useTransitionGuard, useViewTransition, viewTransitionKey, ViewStage } from "./motion";
 import { openedMessage } from "./state/setup";
+import { applySkinToDocument, isPackSkin } from "./state/themes";
+import { resolveStudioPack } from "./studio/packs";
 import {
   SnoozeContext,
   activeNeeds,
@@ -34,14 +41,21 @@ import {
   type SnoozeChoice,
 } from "./state/snooze";
 import type { SearchTarget } from "./state/search";
-import { initialUiState, uiReducer, type Selection } from "./state/ui";
+import { initialUiState, uiReducer, type InboxSelection, type Selection, type UiState } from "./state/ui";
+import { loadLastPage, saveLastPage, saveProjectPage, withRememberedTab } from "./state/lastPage";
+import { DeepLinkContext, type OpenDeepLink } from "./state/deepLinks";
+import { safeHref } from "./state/markdown";
+import { InboxNavContext, type OpenInbox } from "./state/mailbox";
 import type { MessageKey } from "./i18n/messages";
 import { Brief } from "./views/Brief";
 import { Decision } from "./views/Decision";
 import { Delivery } from "./views/Delivery";
 import { Project } from "./views/Project";
+import { Resources } from "./views/Resources";
+import { MailboxView } from "./views/MailboxView";
 import { Settings } from "./views/Settings";
 import { Rescue } from "./views/Rescue";
+import { StudioShell } from "./views/StudioShell";
 
 const SNOOZED_TOAST: Record<SnoozeChoice, MessageKey> = {
   hour: "snooze.done.hour",
@@ -57,11 +71,6 @@ interface AppProps {
 
 const SETUP_CODES = new Set(["E_CONTEXT", "E_NOT_CONFIGURED", "E_SETUP_REQUIRED"]);
 
-/**
- * A `decide` need points at its ask; a `confirm` need may point at the assumed
- * event instead, so resolve through the receipt and then the node before giving
- * up with an honest "not in this snapshot".
- */
 export function decisionForNeed(
   project: ProjectState | undefined,
   need: NeedsYouItem,
@@ -83,10 +92,18 @@ export function decisionForNeed(
 }
 
 export function App({ client, store, surface }: AppProps) {
-  const state = useStoreState(store);
-  const [ui, dispatch] = useReducer(uiReducer, initialUiState);
+  const transitions = useTransitionGuard();
+  const state = useGuardedStoreState(store, transitions.isTransitioning);
+  const [ui, dispatch] = useReducer(uiReducer, surface, (of): UiState =>
+    of === "popover" ? initialUiState : { ...initialUiState, selection: loadLastPage() },
+  );
+  useEffect(() => {
+    if (surface === "popover") return;
+    saveLastPage(ui.selection);
+    if (ui.selection?.kind === "project") saveProjectPage(ui.selection.id, { tab: ui.selection.tab ?? "radar" });
+  }, [surface, ui.selection]);
+  const stage = useViewTransition(ui.selection);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  /** Vault folder configured in this session; setup stays up for its optional step. */
   const [configuredVault, setConfiguredVault] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const toastSeq = useRef(0);
@@ -94,30 +111,39 @@ export function App({ client, store, surface }: AppProps) {
   const chrome = useWindowChrome(client, true);
   const markedRef = useRef<Set<string>>(new Set());
   const previousNeeds = useRef<string[]>([]);
-  /** Accept action of the delivery view, for Cmd/Ctrl-Enter. */
   const reviewPrimary = useRef<(() => void) | null>(null);
-  /** A report opened from search, read in the in-app panel over its project. */
   const [searchReport, setSearchReport] = useState<{ project: string; report: ReportState } | null>(null);
-  /** Pending scroll to a search result once its view has rendered. */
   const revealFrame = useRef<number | null>(null);
 
   const snapshot = state.snapshot;
+  const restoreChecked = useRef(surface === "popover");
+  useEffect(() => {
+    if (restoreChecked.current || !snapshot) return;
+    restoreChecked.current = true;
+    const slug = ui.selection?.kind === "project" ? ui.selection.id : ui.selection?.kind === "inbox" ? ui.selection.project : undefined;
+    if (slug && !snapshot.state.projects[slug]) dispatch({ type: "select", selection: null });
+  }, [snapshot, ui.selection]);
   const canMutate = state.phase === "ready" && snapshot !== null;
   const setupRequired =
     state.phase === "error" && state.error !== null && SETUP_CODES.has(state.error.code);
-  /** Main-window setup, including the optional step after the snapshot has loaded. */
   const setupShown =
     surface !== "popover" &&
     (setupRequired || (configuredVault !== null && snapshot !== null));
-  /** After Open, move focus to the main window once Setup has unmounted. */
   const restoreMainFocus = useRef(false);
-  // The Motion setting lives on the Settings page; the system's reduce-motion
-  // setting, window visibility and data freshness still win.
   const motion = useMotionAllowed(
     snapshot?.preferences.motion ?? false,
     state.phase === "ready",
   );
   const pulseFeed = usePulseFeed(state.change, snapshot, motion);
+  const skin = snapshot?.preferences.skin;
+  const snapshotReady = snapshot !== null;
+  const [themePacks, setThemePacks] = useState<ThemePack[] | null>(null);
+  const studioPack = resolveStudioPack(snapshot?.preferences.studio_pack, themePacks);
+  const studioLayout = surface === "main" && snapshot?.preferences.layout === "studio" && studioPack !== null;
+  const awaitingStudio = surface === "main" && snapshot?.preferences.layout === "studio" && themePacks === null;
+  const needPacks = isPackSkin(skin) || snapshot?.preferences.layout === "studio" || (snapshot?.preferences.studio_mode ?? "off") !== "off";
+  const [studioOverview, setStudioOverview] = useState(false);
+  const studioDrawerOpen = studioOverview || ui.selection !== null;
 
   const answer = useAnswerAction(client, {
     onAnswered: (data) => handleAnswered(data),
@@ -144,9 +170,6 @@ export function App({ client, store, surface }: AppProps) {
     [],
   );
 
-  // A costly or irreversible answer asks twice. The second step says why, out
-  // loud, instead of a small hint beside the buttons.
-  // The warning stays up for as long as the confirm step is open.
   const confirmLabel = answer.state.confirm?.label;
   useEffect(() => {
     if (confirmLabel) {
@@ -156,7 +179,25 @@ export function App({ client, store, surface }: AppProps) {
     setToast((current) => (current?.tone === "warn" ? null : current));
   }, [confirmLabel, showToast]);
 
-  /** Write one snooze event, then read the state that now carries it. */
+  useEffect(() => {
+    if (surface === "popover") return;
+    function onLinkClick(event: MouseEvent): void {
+      if (event.defaultPrevented || event.button !== 0) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const anchor = target?.closest<HTMLAnchorElement>('a[href][target="_blank"]');
+      if (!anchor) return;
+      const href = anchor.getAttribute("href");
+      const url = href ? safeHref(href) : null;
+      if (!url) return;
+      event.preventDefault();
+      void client.openUrl({ url }).catch((cause: unknown) => {
+        showToast(cause instanceof Error ? cause.message : tx("mb.send_failed"), { tone: "alert" });
+      });
+    }
+    document.addEventListener("click", onLinkClick);
+    return () => document.removeEventListener("click", onLinkClick);
+  }, [client, surface, showToast]);
+
   const writeSnooze = useCallback(
     async (itemId: string, until: string): Promise<string> => {
       const data = await client.snoozeNeed({ request_id: newRequestId(), item_id: itemId, until });
@@ -176,7 +217,6 @@ export function App({ client, store, surface }: AppProps) {
           try {
             const until = await writeSnooze(id, offer.until);
             dispatch({ type: "set_snooze_dialog", item: null });
-            // The host's time is the one that holds: it may have cut the snooze.
             const cut = offer.cut || Date.parse(until) < Date.parse(offer.until);
             showToast(cut ? tx("snooze.done.until", { t: formatDayClock(until) }) : tx(SNOOZED_TOAST[offer.choice]));
           } catch (cause) {
@@ -195,7 +235,6 @@ export function App({ client, store, surface }: AppProps) {
         },
         restore: async (id) => {
           try {
-            // A time already passed ends the snooze.
             await writeSnooze(id, snapshot.state.evaluated_at);
             showToast(tx("snooze.restored"));
           } catch (cause) {
@@ -216,21 +255,55 @@ export function App({ client, store, surface }: AppProps) {
     return () => store.stop();
   }, [store]);
 
-  // Theme follows the preference; `system` removes the explicit override.
   useEffect(() => {
     const theme = snapshot?.preferences.theme ?? "system";
     if (theme === "system") delete document.documentElement.dataset.theme;
     else document.documentElement.dataset.theme = theme;
   }, [snapshot?.preferences.theme]);
 
-  // Motion off (preference, reduced motion, hidden window or stale data) is a
-  // document-wide switch, so CSS animations stop even outside this subtree.
+  useEffect(() => {
+    if (!snapshotReady) return;
+    const onReload = (event: Event) => {
+      const detail = (event as CustomEvent<ThemePack[]>).detail;
+      if (Array.isArray(detail)) setThemePacks(detail);
+    };
+    window.addEventListener("agendar:themes-reloaded", onReload);
+    return () => window.removeEventListener("agendar:themes-reloaded", onReload);
+  }, [snapshotReady]);
+
+  useEffect(() => {
+    if (!snapshotReady || !needPacks) return;
+    let live = true;
+    const keep = (packs: ThemePack[]) => {
+      if (live) setThemePacks(packs);
+    };
+    try {
+      client.listThemePacks().then(keep, () => keep([]));
+    } catch {
+      keep([]);
+    }
+    return () => {
+      live = false;
+    };
+  }, [client, snapshotReady, skin, needPacks]);
+
+  const reloadPacks = useCallback(async (): Promise<void> => {
+    try {
+      const packs = await client.listThemePacks();
+      setThemePacks(packs);
+      window.dispatchEvent(new CustomEvent("agendar:themes-reloaded", { detail: packs }));
+    } catch {
+    }
+  }, [client]);
+
+  useEffect(() => {
+    applySkinToDocument(document.documentElement, skin, themePacks ?? []);
+  }, [skin, themePacks]);
+
   useEffect(() => {
     document.documentElement.classList.toggle("still", !motion);
   }, [motion]);
 
-  // Mark read only after a rendered, focused review — never a background event,
-  // and never while Setup is covering the board.
   useEffect(() => {
     if (setupShown) return;
     if (!snapshot || !ui.selection || ui.selection.kind !== "need") return;
@@ -247,12 +320,9 @@ export function App({ client, store, surface }: AppProps) {
       })
       .then((data) => store.applyPreferences(data.preferences))
       .catch(() => {
-        /* A local watermark failure never blocks the view. */
       });
   }, [client, setupShown, store, snapshot, ui.selection]);
 
-  // Process-navigation ordering: apply only a newer (epoch, sequence) target.
-  // Setup owns the window until Open, so a notification must not navigate under it.
   useEffect(() => {
     if (setupShown) return;
     const focus = state.focus;
@@ -262,8 +332,9 @@ export function App({ client, store, surface }: AppProps) {
       return;
     }
     const need = snapshot.needs.find((item) => item.id === focus.item_id);
-    if (focus.item_id === `project:${focus.project}` && snapshot.state.projects[focus.project]) {
-      // A progress notice opens its project.
+    if (focus.item_id.startsWith("point:") && snapshot.state.projects[focus.project]?.points?.[focus.item_id.slice(6)]) {
+      dispatch({ type: "select", selection: { kind: "project", id: focus.project, point: focus.item_id.slice(6) } });
+    } else if (focus.item_id === `project:${focus.project}` && snapshot.state.projects[focus.project]) {
       dispatch({ type: "select", selection: { kind: "project", id: focus.project } });
     } else if (need) {
       dispatch({ type: "select", selection: { kind: "need", id: need.id } });
@@ -277,10 +348,12 @@ export function App({ client, store, surface }: AppProps) {
     store.acknowledgeFocus(focus.sequence);
   }, [setupShown, showToast, snapshot, state.focus, store]);
 
-  // The tray's Update button: open Settings › About here.
   useEffect(() => {
     if (setupShown || !state.navigate) return;
-    dispatch({ type: "select", selection: { kind: "settings", id: state.navigate.tab } });
+    dispatch({
+      type: "select",
+      selection: "view" in state.navigate ? { kind: "inbox" } : { kind: "settings", id: state.navigate.tab },
+    });
     store.clearNavigate();
   }, [setupShown, state.navigate, store]);
 
@@ -297,9 +370,6 @@ export function App({ client, store, surface }: AppProps) {
     frame.focus();
   }, [setupShown, surface]);
 
-  // A real unblock event is the only trigger for the "See it unblock" toast.
-  // `answered` opens the one orchestrated moment; a later `acked` updates it and
-  // never plays a second pulse.
   useEffect(() => {
     const unblock = state.unblock;
     if (!unblock) return;
@@ -328,8 +398,6 @@ export function App({ client, store, surface }: AppProps) {
     store.clearUnblock();
   }, [showToast, state.unblock, store]);
 
-  // Follow a removed selected row to the next ranked visible need, else Brief.
-  // A row just snoozed counts as removed; one opened from "N snoozed" stays.
   useEffect(() => {
     if (!snapshot) return;
     const active = activeNeeds(snapshot);
@@ -367,7 +435,7 @@ export function App({ client, store, surface }: AppProps) {
     need && snapshot ? decisionForNeed(snapshot.state.projects[need.project], need) : undefined;
   const chosenOptionId = decision
     ? (ui.option_by_ask[decision.id] ??
-      (guardFor(cardRisk(decision.card)) === "confirm"
+      (decisionGuard(decision) === "confirm"
         ? undefined
         : decision.card.recommended.option))
     : undefined;
@@ -394,11 +462,19 @@ export function App({ client, store, surface }: AppProps) {
     scrollRowIntoView(selection);
   }
 
-  /**
-   * Scroll the first element found to the middle of the view. The project page
-   * loads its plan and opens the lane after the selection, so look for up to
-   * about two seconds of frames.
-   */
+  function navigate(next: Selection | null, afterSelect?: () => void): void {
+    const change = () => {
+      select(next);
+      afterSelect?.();
+    };
+    if (viewTransitionKey(next) === stage.key) change();
+    else crossfade("page", change);
+  }
+
+  const openPage = (next: Selection | null): void => navigate(withRememberedTab(next, ui.selection));
+
+  const openInbox: OpenInbox = (target) => navigate({ kind: "inbox", ...target });
+
   function reveal(finders: (() => Element | null | undefined)[]): void {
     if (revealFrame.current !== null) window.cancelAnimationFrame(revealFrame.current);
     let frames = 0;
@@ -424,19 +500,13 @@ export function App({ client, store, surface }: AppProps) {
       ) ?? null;
   }
 
-  /** Show one project with a plan node selected (its lane opens) and in view. */
   function revealInPlan(project: string, node: string, first?: () => Element | null): void {
-    select({ kind: "project", id: project });
-    dispatch({ type: "select_graph_node", project, node });
-    reveal([...(first ? [first] : []), () => document.getElementById(graphNodeElementId(node))]);
+    navigate({ kind: "project", id: project }, () => {
+      dispatch({ type: "select_graph_node", project, node });
+      reveal([...(first ? [first] : []), () => document.getElementById(graphNodeElementId(node))]);
+    });
   }
 
-  /**
-   * Each search result opens the best view that already exists: a need its
-   * card, a step its node in the plan, a decision its card while it waits,
-   * else its step in the plan, a report the in-app reader, a delivery its
-   * review while pending, else its card under Activity.
-   */
   function openSearchResult(target: SearchTarget): void {
     if (!snapshot) return;
     switch (target.kind) {
@@ -449,6 +519,9 @@ export function App({ client, store, surface }: AppProps) {
       case "step":
         revealInPlan(target.project, `feature:${target.node}`, byData("step-node", target.node));
         return;
+      case "thread":
+        select({ kind: "inbox", project: target.project, threadId: target.threadId });
+        return;
       case "decision": {
         const project = snapshot.state.projects[target.project];
         const need = snapshot.needs.find(
@@ -458,8 +531,6 @@ export function App({ client, store, surface }: AppProps) {
           select({ kind: "need", id: need.id });
           return;
         }
-        // The plan draws a decision only while it waits on someone (a need or
-        // an assumption); an answered one shows through the step it decided.
         const decision = project?.decisions[target.id];
         if (!decision) select({ kind: "project", id: target.project });
         else if (decision.mode === "assume") revealInPlan(target.project, `decision:${decision.id}`);
@@ -478,8 +549,6 @@ export function App({ client, store, surface }: AppProps) {
           select({ kind: "need", id: need.id });
           return;
         }
-        // A reviewed delivery is not drawn in the plan: its card under
-        // Activity comes into view and its step is selected in the plan.
         const delivery = snapshot.state.projects[target.project]?.deliveries[target.id];
         if (!delivery) select({ kind: "project", id: target.project });
         else revealInPlan(target.project, `feature:${delivery.node}`, byData("delivery", delivery.id));
@@ -487,6 +556,26 @@ export function App({ client, store, surface }: AppProps) {
       }
     }
   }
+
+  const openDeepLink: OpenDeepLink = (target) => {
+    if (!snapshot) return;
+    switch (target.kind) {
+      case "decision":
+      case "delivery":
+      case "step":
+        openSearchResult(target);
+        return;
+      case "report": {
+        const report = snapshot.state.projects[target.project]?.reports?.find((item) => item.id === target.id);
+        if (report) setSearchReport({ project: target.project, report });
+        else select({ kind: "project", id: target.project });
+        return;
+      }
+      case "thread":
+        openInbox({ project: target.project, threadId: target.id });
+        return;
+    }
+  };
 
   useEffect(
     () => () => {
@@ -497,7 +586,6 @@ export function App({ client, store, surface }: AppProps) {
 
   function selectOption(optionId: string): void {
     if (!decision) return;
-    // A new selection is a new action: it disarms the prepared token.
     if (optionId !== chosenOptionId) action.invalidate(decision.id);
     dispatch({ type: "choose_option", ask: decision.id, option: optionId, explicit: true });
   }
@@ -546,6 +634,7 @@ export function App({ client, store, surface }: AppProps) {
           return;
         }
       }
+      if (studioLayout) setStudioOverview(false);
       dispatch({ type: "select", selection: null });
     },
     focusSearch: () => {
@@ -558,8 +647,6 @@ export function App({ client, store, surface }: AppProps) {
   });
 
   function handleAnswered(data: AnswerDecisionData): void {
-    // The unblock transition already owns the toast when it arrived with the
-    // persisted answer; otherwise say honestly that the ack is still missing.
     if (ui.unblock_play?.answer_id !== data.receipt.id) {
       const listening = Object.values(snapshot?.state.projects ?? {})
         .map((project) => project.listening?.[data.receipt.ask])
@@ -596,7 +683,7 @@ export function App({ client, store, surface }: AppProps) {
     if (!snapshot) {
       return (
         <div className="view">
-          <p className="muted-note">{tx("app.loading")}</p>
+          <Skeleton shape="page" label={tx("app.loading")} />
         </div>
       );
     }
@@ -605,9 +692,27 @@ export function App({ client, store, surface }: AppProps) {
         <Settings
           key={ui.selection.id}
           snapshot={snapshot}
-          initialTab={ui.selection.id === "about" ? "about" : "general"}
+          themePacks={themePacks}
+          initialTab={ui.selection.id === "about" ? "about" : ui.selection.id === "agents" ? "agents" : "general"}
           onPreferences={(preferences) => store.applyPreferences(preferences)}
           onRefresh={() => void store.refresh()}
+        />
+      );
+    }
+    if (ui.selection?.kind === "resources") {
+      return <div className="view"><Resources now={snapshot.state.evaluated_at} projects={Object.values(snapshot.state.projects)} canMutate={canMutate}
+        refresh={()=>void store.refresh()} openProject={id=>navigate({kind:"project",id,tab:"resources"})}/></div>;
+    }
+    if (ui.selection?.kind === "inbox") {
+      return (
+        <MailboxView
+          snapshot={snapshot}
+          selection={ui.selection}
+          canMutate={canMutate}
+          onNavigate={(next: InboxSelection) => select(next)}
+          onOpenProject={(slug) => navigate({ kind: "project", id: slug, tab: "threads" })}
+          onOpenStep={(slug, node) => revealInPlan(slug, `feature:${node}`, byData("feat", node))}
+          onRefresh={() => store.refresh()}
         />
       );
     }
@@ -653,7 +758,7 @@ export function App({ client, store, surface }: AppProps) {
       if (!project) {
         return (
           <div className="view">
-            <p className="muted-note">Project {need.project} is not available.</p>
+            <p className="muted-note">{tx("app.project_unavailable", { project: need.project })}</p>
           </div>
         );
       }
@@ -714,13 +819,19 @@ export function App({ client, store, surface }: AppProps) {
       if (!projectState) {
         return (
           <div className="view">
-            <p className="muted-note">Project {ui.selection.id} was not found.</p>
+            <p className="muted-note">{tx("app.project_not_found", { project: ui.selection.id })}</p>
           </div>
         );
       }
       return (
         <Project
           key={projectState.summary.slug}
+          snapshot={snapshot}
+          pointFocus={ui.selection.point}
+          tab={ui.selection.tab ?? "radar"}
+          onTabChange={(next) =>
+            dispatch({ type: "select", selection: { kind: "project", id: projectState.summary.slug, tab: next } })
+          }
           project={projectState}
           presence={(snapshot.presence ?? []).filter((row) => row.project === projectState.summary.slug)}
           anchor={snapshot.state.evaluated_at}
@@ -729,7 +840,7 @@ export function App({ client, store, surface }: AppProps) {
           onToggleAgents={() =>
             dispatch({ type: "toggle_agents", project: projectState.summary.slug })
           }
-          onOpenNeed={(needId) => select({ kind: "need", id: needId })}
+          onOpenNeed={(needId) => navigate({ kind: "need", id: needId })}
           onRefresh={() => void store.refresh()}
           selectedNode={ui.selected_graph_node_by_project[projectState.summary.slug]}
           onSelectNode={(node) =>
@@ -739,7 +850,7 @@ export function App({ client, store, surface }: AppProps) {
               node,
             })
           }
-          onOpenCard={(needId) => select({ kind: "need", id: needId })}
+          onOpenCard={(needId) => navigate({ kind: "need", id: needId })}
           action={action}
           motion={motion}
           pulses={pulseFeed.pulses}
@@ -752,7 +863,38 @@ export function App({ client, store, surface }: AppProps) {
         />
       );
     }
-    return <Brief snapshot={snapshot} onSelect={select} motion={motion} />;
+    return (
+      <Brief
+        snapshot={snapshot}
+        onSelect={openPage}
+        motion={motion}
+        canMutate={canMutate}
+        onRefresh={() => void store.refresh()}
+        activePack={studioPack ?? undefined}
+        onPreferences={(preferences) => store.applyPreferences(preferences)}
+        hideStudio={studioLayout || studioPack === null}
+      />
+    );
+  }
+
+  async function setLayout(layout: LayoutMode): Promise<void> {
+    if (!snapshot || !canMutate) return;
+    try {
+      const data = await client.setPreferences({
+        request_id: newRequestId(),
+        expected_revision: snapshot.preferences.revision,
+        layout,
+      });
+      store.applyPreferences(data.preferences);
+    } catch (cause) {
+      showToast(cause instanceof Error ? cause.message : tx("sshell.layout_failed"), { tone: "alert" });
+      void store.refresh();
+    }
+  }
+
+  function closeStudioDrawer(): void {
+    setStudioOverview(false);
+    select(null);
   }
 
   const setupDetail = (field: string): string | undefined =>
@@ -764,13 +906,25 @@ export function App({ client, store, surface }: AppProps) {
       <ClientContext.Provider value={client}>
         <StoreContext.Provider value={store}>
         <SnoozeContext.Provider value={snoozeApi}>
-          <div className="app">
+          <MotionProvider enabled={motion} guard={transitions}>
+          <div className="app" data-motion={motion ? "on" : "off"}>
             {snapshot ? (
               <TrayPopover
                 snapshot={snapshot}
                 chrome={chrome}
                 canMutate={canMutate}
                 onOpen={openFromTray}
+                onOpenPoint={(project, id) =>
+                  void client.showMain({ project, item_id: `point:${id}` })
+                    .catch(() => undefined)
+                    .finally(() => void client.hidePopover().catch(() => undefined))
+                }
+                onOpenProject={(slug) =>
+                  void client
+                    .showMain({ project: slug, item_id: `project:${slug}` })
+                    .catch(() => undefined)
+                    .finally(() => void client.hidePopover().catch(() => undefined))
+                }
                 onAnswered={handleAnswered}
                 onNeedsMain={(need, label, guard) =>
                   showToast(
@@ -798,12 +952,11 @@ export function App({ client, store, surface }: AppProps) {
                 onRetry={() => void store.refresh()}
               />
             ) : (
-              <p className="muted" style={{ padding: 16 }}>
-                Loading…
-              </p>
+              <Skeleton shape="list" label={tx("shell.loading")} />
             )}
             <Toast toast={toast} />
           </div>
+          </MotionProvider>
         </SnoozeContext.Provider>
         </StoreContext.Provider>
       </ClientContext.Provider>
@@ -811,14 +964,13 @@ export function App({ client, store, surface }: AppProps) {
     );
   }
 
-  // The optional connection step stays on screen after the Vault is configured,
-  // even once the snapshot loads, until the user opens Agendar.
   if (setupShown) {
     return (
       <I18nProvider preference={snapshot?.preferences.language}>
       <ClientContext.Provider value={client}>
         <StoreContext.Provider value={store}>
-          <div className="app">
+          <MotionProvider enabled={motion} guard={transitions}>
+          <div className="app" data-motion={motion ? "on" : "off"}>
             <Setup
               configRevision={setupDetail("expected_config_revision")}
               preferencesRevision={
@@ -844,6 +996,7 @@ export function App({ client, store, surface }: AppProps) {
             />
             <Toast toast={toast} />
           </div>
+          </MotionProvider>
         </StoreContext.Provider>
       </ClientContext.Provider>
       </I18nProvider>
@@ -855,7 +1008,8 @@ export function App({ client, store, surface }: AppProps) {
       <I18nProvider preference={undefined}>
       <ClientContext.Provider value={client}>
         <StoreContext.Provider value={store}>
-          <div className="app">
+          <MotionProvider enabled={motion} guard={transitions}>
+          <div className="app" data-motion={motion ? "on" : "off"}>
             <ErrorState
               title={tx("app.unreachable")}
               message={state.error.message}
@@ -865,6 +1019,7 @@ export function App({ client, store, surface }: AppProps) {
             />
             <Toast toast={toast} />
           </div>
+          </MotionProvider>
         </StoreContext.Provider>
       </ClientContext.Provider>
       </I18nProvider>
@@ -876,39 +1031,83 @@ export function App({ client, store, surface }: AppProps) {
       <ClientContext.Provider value={client}>
       <StoreContext.Provider value={store}>
       <SnoozeContext.Provider value={snoozeApi}>
-        <div className="app">
-          <Shell
-            snapshot={snapshot}
-            phase={state.phase}
-            error={state.error}
-            filter={ui.filter}
-            selection={ui.selection}
-            quietOpen={ui.quiet_open}
-            devFixture={client.mode === "fixture"}
-            motion={motion}
-            pulses={pulseFeed.flashes}
-            searchRef={searchRef}
-            onFilter={(text) => dispatch({ type: "filter", text })}
-            onSearchOpen={openSearchResult}
-            onSelect={select}
-            onToggleQuiet={() => dispatch({ type: "toggle_quiet" })}
-            onOpenSettings={() => select({ kind: "settings", id: "local" })}
-            settingsOpen={ui.selection?.kind === "settings"}
-            onRefresh={() => void store.refresh()}
-            chrome={chrome}
-          >
-            {renderView()}
-          </Shell>
-          {searchReport ? (
-            <ReportPanel
-              project={searchReport.project}
-              blob={searchReport.report.report}
-              title={searchReport.report.title}
-              onClose={() => setSearchReport(null)}
-            />
-          ) : null}
+      <InboxNavContext.Provider value={openInbox}>
+      <DeepLinkContext.Provider value={openDeepLink}>
+        <MotionProvider enabled={motion} guard={transitions}>
+          <div className="app" data-motion={motion ? "on" : "off"}>
+          {awaitingStudio ? (
+            <Skeleton shape="page" label={tx("app.loading")} />
+          ) : studioLayout && snapshot ? (
+            <StudioShell
+              snapshot={snapshot}
+              phase={state.phase}
+              motion={motion}
+              studioPack={studioPack}
+              selection={ui.selection}
+              drawerOpen={studioDrawerOpen}
+              onOpenOverview={() => {
+                setStudioOverview(true);
+                select(null);
+              }}
+              onCloseDrawer={closeStudioDrawer}
+              onSelect={openPage}
+              onOpenInbox={openInbox}
+              searchRef={searchRef}
+              filter={ui.filter}
+              onFilter={(text) => dispatch({ type: "filter", text })}
+              onSearchOpen={openSearchResult}
+              onSetLayout={(layout) => void setLayout(layout)}
+              onReloadPacks={reloadPacks}
+              overlayTitlebar={chrome?.overlay_titlebar === true}
+              onRefresh={() => void store.refresh()}
+            >
+              <ViewStage transitionKey={stage.key} kind={stage.kind} className="view-stage">
+                {renderView()}
+              </ViewStage>
+            </StudioShell>
+          ) : (
+            <Shell
+              snapshot={snapshot}
+              phase={state.phase}
+              error={state.error}
+              filter={ui.filter}
+              selection={ui.selection}
+              quietOpen={ui.quiet_open}
+              devFixture={client.mode === "fixture"}
+              motion={motion}
+              pulses={pulseFeed.flashes}
+              searchRef={searchRef}
+              onFilter={(text) => dispatch({ type: "filter", text })}
+              onSearchOpen={openSearchResult}
+              onSelect={openPage}
+              onSelectStep={(project, node) => revealInPlan(project, `feature:${node}`, byData("feat", node))}
+              onToggleQuiet={() => dispatch({ type: "toggle_quiet" })}
+              onOpenSettings={() => navigate({ kind: "settings", id: "local" })}
+              settingsOpen={ui.selection?.kind === "settings"}
+              onRefresh={() => void store.refresh()}
+              chrome={chrome}
+            >
+              <ViewStage transitionKey={stage.key} kind={stage.kind} className="view-stage">
+                {renderView()}
+              </ViewStage>
+            </Shell>
+          )}
+          <PresenceSurface open={searchReport !== null} preset="panel" panelSelector=".report" portal>
+            {searchReport ? (
+              <ReportPanel
+                project={searchReport.project}
+                blob={searchReport.report.report}
+                title={searchReport.report.title}
+                onClose={() => setSearchReport(null)}
+                annotate={{ reportId: searchReport.report.id, session: searchReport.report.session }}
+              />
+            ) : null}
+          </PresenceSurface>
           <Toast toast={toast} />
         </div>
+        </MotionProvider>
+      </DeepLinkContext.Provider>
+      </InboxNavContext.Provider>
       </SnoozeContext.Provider>
       </StoreContext.Provider>
     </ClientContext.Provider>

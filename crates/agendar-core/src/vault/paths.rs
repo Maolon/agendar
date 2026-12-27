@@ -1,10 +1,3 @@
-//! Contained Vault paths for writer segments and content-addressed blobs.
-//!
-//! This module owns the Vault root and its create-once manifest: only a
-//! user-selected canonical root is trusted, every path below it is joined
-//! component by component with symlink/escape rejection, and every directory
-//! this code creates is durably published entry by entry.
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,7 +16,6 @@ const MANIFEST_FILE: &str = "vault.json";
 const MANIFEST_VERSION: u8 = 1;
 const MAX_MANIFEST_BYTES: u64 = 4_096;
 
-/// Create-once Vault manifest written by `init`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultManifest {
@@ -32,18 +24,15 @@ pub struct VaultManifest {
     pub created_at: UtcTime,
 }
 
-/// A verified, opened Vault rooted at one canonical directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vault {
     root: PathBuf,
     manifest: VaultManifest,
     created: bool,
+    overlay_root: Option<PathBuf>,
 }
 
 impl Vault {
-    /// Initialize a Vault or open the existing one. The manifest is created
-    /// with `create_new`; initialization never changes an existing id or
-    /// timestamp.
     pub fn init(root: &Path, clock: &dyn Clock, ids: &mut dyn IdSource) -> Result<Self> {
         ensure_dir(root)?;
         let canonical = root.canonicalize()?;
@@ -76,8 +65,6 @@ impl Vault {
                 bytes.push(b'\n');
                 if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
                     drop(file);
-                    // The manifest was created by this call and never held a
-                    // usable id; remove the partial file so a retry can init.
                     let _ = fs::remove_file(&manifest_path);
                     return Err(error.into());
                 }
@@ -88,6 +75,7 @@ impl Vault {
                     root: canonical,
                     manifest,
                     created: true,
+                    overlay_root: None,
                 })
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -97,8 +85,6 @@ impl Vault {
         }
     }
 
-    /// Open a Vault from its canonical root and validate the create-once
-    /// manifest.
     pub fn open(root: &Path) -> Result<Self> {
         let canonical = root
             .canonicalize()
@@ -164,11 +150,56 @@ impl Vault {
             root: canonical,
             manifest,
             created: false,
+            overlay_root: None,
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn overlay_root(&self) -> Option<&Path> {
+        self.overlay_root.as_deref()
+    }
+
+    pub fn with_overlay_root(mut self, overlay_root: impl AsRef<Path>) -> Result<Self> {
+        let validated = validate_overlay_root(&self.root, overlay_root.as_ref())?;
+        self.overlay_root = Some(validated);
+        Ok(self)
+    }
+
+    pub fn without_overlay_root(mut self) -> Self {
+        self.overlay_root = None;
+        self
+    }
+
+    pub(crate) fn existing_overlay_root(&self) -> Result<Option<&Path>> {
+        let Some(overlay) = self.overlay_root.as_deref() else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(overlay) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "overlay_symlink",
+                        "The overlay root must not be a symbolic link.",
+                    ));
+                }
+                if !metadata.is_dir() {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "not_a_directory",
+                        "The overlay root must be a directory.",
+                    ));
+                }
+                let canonical = overlay.canonicalize()?;
+                check_overlay_disjoint(&self.root, &canonical)?;
+                Ok(Some(overlay))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn id(&self) -> &VaultId {
@@ -179,29 +210,19 @@ impl Vault {
         &self.manifest
     }
 
-    /// True only for the call that created the manifest.
     pub const fn created(&self) -> bool {
         self.created
     }
 
-    /// Contained project directory. It is not created here; the caller creates
-    /// it through the checked helpers when writing.
     pub fn project_dir(&self, project: &ProjectSlug) -> Result<PathBuf> {
         contained_path(&self.root, &format!("projects/{}", project.as_str()))
     }
 }
 
-/// True when `root` already holds a Vault manifest entry. A data directory in
-/// such a place would put local config inside a Vault tree, so setup commands
-/// reject it even when no Vault was selected. Any entry named `vault.json`
-/// counts, including an unreadable or malformed one; only a missing entry means
-/// "not a Vault".
 pub fn contains_vault_manifest(root: &Path) -> bool {
     fs::symlink_metadata(root.join(MANIFEST_FILE)).is_ok()
 }
 
-/// `detail` says what is missing: the folder (`vault_root_missing`) or the
-/// manifest in it (`vault_missing`).
 fn vault_not_found(error: std::io::Error, detail: &str) -> AgendarError {
     if error.kind() == std::io::ErrorKind::NotFound {
         AgendarError::new(ErrorCode::NotFound, "Vault was not found.")
@@ -215,7 +236,6 @@ fn vault_not_found(error: std::io::Error, detail: &str) -> AgendarError {
     }
 }
 
-/// Exact writer base name for a role: `operator`, `steward` or `s-<SessionId>`.
 fn writer_base(writer: &WriterId) -> String {
     match writer.role() {
         WriterRole::Operator => "operator".to_owned(),
@@ -224,7 +244,6 @@ fn writer_base(writer: &WriterId) -> String {
     }
 }
 
-/// `operator.jsonl` for segment 1, `operator.2.jsonl` and up for later segments.
 pub fn writer_file_name(writer: &WriterId, segment: u32) -> Result<String> {
     if segment == 0 {
         return Err(AgendarError::validation_at(
@@ -241,7 +260,6 @@ pub fn writer_file_name(writer: &WriterId, segment: u32) -> Result<String> {
     })
 }
 
-/// Relative path of one writer segment, verified against the model grammar.
 pub fn writer_relative_path(
     project: &ProjectSlug,
     writer: &WriterId,
@@ -260,12 +278,10 @@ pub fn writer_relative_path(
     Ok(relative)
 }
 
-/// Relative directory holding one host's writer streams and blobs.
 pub fn host_relative_path(project: &ProjectSlug, host: &HostId) -> String {
     format!("projects/{}/{host}", project.as_str())
 }
 
-/// Relative content-addressed blob target.
 pub fn blob_relative_path(
     project: &ProjectSlug,
     host: &HostId,
@@ -279,8 +295,6 @@ pub fn blob_relative_path(
     )
 }
 
-/// Join `relative` below `root`, rejecting traversal, separators in
-/// components, existing symlinks and pre-existing non-directory components.
 pub fn contained_path(root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.is_empty() {
         return Err(path_error("Vault path must not be empty."));
@@ -340,10 +354,6 @@ pub fn contained_path(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(current)
 }
 
-/// Create a directory below the Vault, verifying containment before and after
-/// creation and fsyncing every new parent entry where supported. Each component
-/// is created separately so `<new-project>` and `<host>` both publish the entry
-/// that names them.
 pub fn ensure_directory(root: &Path, relative: &str) -> Result<PathBuf> {
     let directory = contained_path(root, relative)?;
     ensure_dir(&directory)?;
@@ -355,7 +365,6 @@ pub fn ensure_directory(root: &Path, relative: &str) -> Result<PathBuf> {
             "A Vault directory resolves outside the Vault root.",
         ));
     }
-    // Re-check the assembled path now that every component exists.
     let verified = contained_path(root, relative)?;
     if verified != directory {
         return Err(AgendarError::validation_at(
@@ -367,12 +376,10 @@ pub fn ensure_directory(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(directory)
 }
 
-/// Create the host directory (`projects/<slug>/<host>`) for a writer or blob.
 pub fn ensure_host_directory(root: &Path, project: &ProjectSlug, host: &HostId) -> Result<PathBuf> {
     ensure_directory(root, &host_relative_path(project, host))
 }
 
-/// Read the final byte of a file, if any. Used to detect an unfinished tail.
 pub fn last_byte_is_lf(path: &Path) -> Result<Option<bool>> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -393,4 +400,124 @@ pub fn last_byte_is_lf(path: &Path) -> Result<Option<bool>> {
 
 fn path_error(message: &str) -> AgendarError {
     AgendarError::new(ErrorCode::Validation, message).with_detail("vault_path")
+}
+
+pub fn validate_overlay_root(vault_root: &Path, overlay_root: &Path) -> Result<PathBuf> {
+    if overlay_root.as_os_str().is_empty() {
+        return Err(AgendarError::validation_at(
+            "/overlay",
+            "empty_path",
+            "The overlay root must not be empty.",
+        ));
+    }
+    let canonical_vault = vault_root.canonicalize()?;
+    let absolute = if overlay_root.is_absolute() {
+        overlay_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(overlay_root)
+    };
+
+    match fs::symlink_metadata(&absolute) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(AgendarError::validation_at(
+                    "/overlay",
+                    "overlay_symlink",
+                    "The overlay root must not be a symbolic link.",
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(AgendarError::validation_at(
+                    "/overlay",
+                    "not_a_directory",
+                    "The overlay root must be a directory.",
+                ));
+            }
+            let canonical = absolute.canonicalize()?;
+            check_overlay_disjoint(&canonical_vault, &canonical)?;
+            return Ok(canonical);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut prefix = absolute;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) => {
+                if !missing.is_empty() && metadata.file_type().is_symlink() {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "overlay_symlink",
+                        "The overlay root must not traverse a symbolic link.",
+                    ));
+                }
+                let canonical = prefix.canonicalize()?;
+                if !canonical.is_dir() {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "not_a_directory",
+                        "The overlay root must be a directory.",
+                    ));
+                }
+                let mut resolved = canonical;
+                for component in missing.iter().rev() {
+                    let text = component.to_string_lossy();
+                    if text.is_empty() || text == "." || text == ".." {
+                        return Err(AgendarError::validation_at(
+                            "/overlay",
+                            "invalid_path",
+                            "The overlay root must not contain `.` or `..` components.",
+                        ));
+                    }
+                    resolved.push(component);
+                }
+                check_overlay_disjoint(&canonical_vault, &resolved)?;
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = prefix.file_name() else {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "invalid_path",
+                        "The overlay root has no existing ancestor.",
+                    ));
+                };
+                missing.push(name.to_os_string());
+                if !prefix.pop() {
+                    return Err(AgendarError::validation_at(
+                        "/overlay",
+                        "invalid_path",
+                        "The overlay root has no existing ancestor.",
+                    ));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn check_overlay_disjoint(vault_root: &Path, overlay_root: &Path) -> Result<()> {
+    if overlay_root == vault_root {
+        return Err(overlay_separation_error(
+            "The overlay root and the Vault must be different directories.",
+        ));
+    }
+    if overlay_root.starts_with(vault_root) {
+        return Err(overlay_separation_error(
+            "The overlay root must not be inside the Vault.",
+        ));
+    }
+    if vault_root.starts_with(overlay_root) {
+        return Err(overlay_separation_error(
+            "The Vault must not be inside the overlay root.",
+        ));
+    }
+    Ok(())
+}
+
+fn overlay_separation_error(message: &str) -> AgendarError {
+    AgendarError::validation_at("/overlay", "overlay_vault_overlap", message)
+        .with_hint("Choose an overlay directory strictly outside the Vault.")
 }

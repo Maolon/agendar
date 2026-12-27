@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Moving and stalled on a mobile client's Now (`agendar_core::reduce::motion`). A
-//! session is moving only on a step in progress it holds: a step delivered
-//! and waiting for the owner's review is the owner's, an accepted one is
-//! finished. A sent-back step nobody is on is stalled, as on the desktop. The
-//! Mac is a core `Service` on the same Vault; the agent writes raw lines, as
-//! its host would.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -29,14 +22,11 @@ struct World {
     mac: Service,
     mobile: Session,
     next_id: Cell<u64>,
-    /// How long ago the next raw line is written, in seconds.
     ago: Cell<i64>,
     seqs: RefCell<BTreeMap<String, u64>>,
 }
 
 impl World {
-    /// One project with the planned steps `steps` (node, title), all
-    /// independent.
     fn new(steps: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = dir.path().join("vault");
@@ -71,7 +61,6 @@ impl World {
         world
     }
 
-    /// Append one raw line as a writer of the Mac; returns the event id.
     fn line(&self, writer: &str, kind: &str, refs: Value, body: Value) -> String {
         self.next_id.set(self.next_id.get() + 1);
         let number = self.next_id.get();
@@ -108,12 +97,19 @@ impl World {
         self.line(&format!("s-{SESSION}"), kind, refs, body)
     }
 
-    /// The agent starts `node`; returns the attempt.
     fn start(&self, node: &str) -> String {
         self.agent_line(
             "work.progress",
             json!({"node": node}),
             json!({"eta": {"max_s": 900, "min_s": 300}, "evidence": [], "status": "started"}),
+        )
+    }
+
+    fn start_for(&self, node: &str, max_s: i64) -> String {
+        self.agent_line(
+            "work.progress",
+            json!({"node": node}),
+            json!({"eta": {"max_s": max_s, "min_s": 300}, "evidence": [], "status": "started"}),
         )
     }
 
@@ -130,7 +126,6 @@ impl World {
         )
     }
 
-    /// The agent sets a new ETA on `node`: a work signal.
     fn pulse(&self, node: &str, attempt: &str) -> String {
         self.agent_line(
             "pulse",
@@ -139,7 +134,6 @@ impl World {
         )
     }
 
-    /// The owner's verdict on `delivery`, from the mobile client.
     fn review(&self, delivery: &str, verdict: Verdict) {
         self.mobile.refresh(2_000).expect("refresh");
         let read = self.mobile.delivery(delivery.to_owned()).expect("delivery");
@@ -148,7 +142,6 @@ impl World {
             .expect("review");
     }
 
-    /// The mobile client's Now and its one project row, after a refresh.
     fn mobile_reads(&self) -> (NowBoard, ProjectRow) {
         self.mobile.refresh(2_000).expect("refresh");
         let board = self.mobile.now(None).expect("now");
@@ -157,7 +150,6 @@ impl World {
         (board, rows.remove(0))
     }
 
-    /// The project as the Mac's core reduces it now: what agents are told from.
     fn core(&self) -> ProjectState {
         let fresh = self.mac.refresh(SystemClock.now(), false).expect("refresh");
         fresh.state.projects[&slug()].clone()
@@ -177,7 +169,6 @@ fn step<'a>(core: &'a ProjectState, title: &str) -> &'a FeatureState {
     found.expect("step")
 }
 
-/// When the owner sent `delivery` back, as the core read it.
 fn sent_back_at(core: &ProjectState, delivery: &str) -> UtcTime {
     let delivery = core.deliveries.values().find(|d| d.id.as_str() == delivery);
     delivery
@@ -186,8 +177,6 @@ fn sent_back_at(core: &ProjectState, delivery: &str) -> UtcTime {
         .at
 }
 
-/// What an agent is told from: the session, the summary's agents, what the
-/// session owes and its nudges.
 fn agent_facts(world: &World) -> String {
     let core = world.core();
     let owed = world.mac.owed(&slug(), &session(), false).expect("owed");
@@ -210,8 +199,6 @@ fn send_back() -> Verdict {
     }
 }
 
-/// The fault as it was seen: the agent delivered, another step is still open
-/// to it, so the core does not stall it, and it was listed as moving.
 #[test]
 fn a_step_waiting_for_review_is_not_moving() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -230,8 +217,6 @@ fn a_step_waiting_for_review_is_not_moving() {
     assert!(board.stalled.is_empty(), "{:?}", board.stalled);
     assert_eq!((row.needs, row.moving, row.stalled), (1, 0, 0));
 
-    // The core still has the session live and not stalled: only the lists of
-    // the owner's screen changed.
     let core = world.core();
     assert_eq!(core.sessions[&session()].liveness, Liveness::Live);
     assert!(core.sessions[&session()].stalled_on.is_empty());
@@ -241,8 +226,6 @@ fn a_step_waiting_for_review_is_not_moving() {
     );
 }
 
-/// What agents read stays as it was: the state they are told from, what the
-/// session owes and its nudges.
 #[test]
 fn what_agents_read_about_a_step_in_review_is_unchanged() {
     let world = World::new(&[("shots", "Screens")]);
@@ -260,7 +243,6 @@ fn what_agents_read_about_a_step_in_review_is_unchanged() {
     assert_eq!(step.progress, Progress::Doing);
     assert_eq!(step.phase, Some(Phase::InReview));
     assert_eq!(step.session.as_ref(), Some(&session()));
-    // One delivery in review, nothing owed, no nudge.
     let owed = world.mac.owed(&slug(), &session(), false).expect("owed");
     assert_eq!(owed.in_review, 1);
     assert!(owed.yours.is_empty() && owed.take.is_empty());
@@ -268,11 +250,6 @@ fn what_agents_read_about_a_step_in_review_is_unchanged() {
     assert!(nudges.expect("nudges").is_empty());
 }
 
-/// The core stalls a session on a review row when the session has nothing it
-/// may run (its step in review is on hold, or the row is upstream of its
-/// step). Stalled on the review of its own current step it is in neither
-/// list; stalled on the review of another step it is stalled as before. The
-/// stall is set on a reduced state here: the rule reads nothing else.
 #[test]
 fn a_stall_on_the_review_of_its_own_step_is_not_shown_and_another_is() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -288,7 +265,6 @@ fn a_stall_on_the_review_of_its_own_step_is_not_shown_and_another_is() {
     core.sessions.insert(session(), stalled.clone());
     assert_eq!(motion::counts(&core), (0, 0));
 
-    // On another step, waiting for that review: stalled since the row.
     stalled.current_node = Some(NodePath::parse("links").expect("node"));
     let links = core.features.values().find(|step| step.title == "Links");
     assert_eq!(
@@ -300,12 +276,9 @@ fn a_stall_on_the_review_of_its_own_step_is_not_shown_and_another_is() {
         }
     );
     core.sessions.insert(session(), stalled);
-    // Live and stalled: counted where its row is, not in both numbers.
     assert_eq!(motion::counts(&core), (0, 1));
 }
 
-/// Accepted and nothing else held: the session is live but not moving on a
-/// finished step. It is back with the next step it starts.
 #[test]
 fn an_agent_whose_step_was_accepted_is_not_moving() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -319,7 +292,6 @@ fn an_agent_whose_step_was_accepted_is_not_moving() {
     assert!(board.stalled.is_empty(), "{:?}", board.stalled);
     assert_eq!((row.moving, row.stalled), (0, 0));
 
-    // What agents are told from still has the session live, on that step.
     let core = world.core();
     let agent = &core.sessions[&session()];
     assert_eq!(agent.liveness, Liveness::Live);
@@ -348,8 +320,6 @@ fn an_agent_whose_step_was_accepted_is_not_moving() {
     assert_eq!((row.moving, row.stalled), (1, 0));
 }
 
-/// Accepted with another step in progress: moving on that one, though the
-/// session's current step is the accepted one.
 #[test]
 fn an_agent_with_an_accepted_step_and_another_in_progress_is_moving_on_the_other() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -370,8 +340,6 @@ fn an_agent_with_an_accepted_step_and_another_in_progress_is_moving_on_the_other
     assert_eq!((row.moving, row.stalled), (1, 0));
 }
 
-/// Sent back and live: the step is the agent's again, moving since the
-/// send-back, not since the step's start.
 #[test]
 fn a_sent_back_step_is_the_agents_again() {
     for steps in [
@@ -400,7 +368,6 @@ fn a_sent_back_step_is_the_agents_again() {
         assert!(sent_back > screens.eta.as_ref().expect("eta").anchor);
         assert_eq!(board.moving[0].since, sent_back.to_string());
 
-        // Delivered again: with the owner again.
         let again = world.agent_line(
             "delivery",
             json!({"node": "shots", "attempt": attempt, "supersedes": delivery}),
@@ -418,11 +385,6 @@ fn a_sent_back_step_is_the_agents_again() {
     }
 }
 
-/// Sent back and quiet: stalled as sent back, since the send-back, whether
-/// the claim is still held inside its ETA (`late` false: the review wait
-/// extended it) or has stalled past it. The facts asserted on the step are
-/// the ones the desktop's `isStalled` reads for the same answer. When the
-/// agent picks the step up it is moving again.
 #[test]
 fn a_sent_back_step_whose_agent_went_quiet_is_stalled_as_sent_back() {
     for late in [false, true] {
@@ -430,7 +392,6 @@ fn a_sent_back_step_whose_agent_went_quiet_is_stalled_as_sent_back() {
         world.ago.set(7_200);
         let attempt = world.start("shots");
         if late {
-            // Delivered an hour after its ETA passed.
             world.ago.set(3_600);
         }
         let delivery = world.deliver("shots", &attempt);
@@ -457,9 +418,6 @@ fn a_sent_back_step_whose_agent_went_quiet_is_stalled_as_sent_back() {
         assert_eq!(lease, if late { Lease::Stalled } else { Lease::Held });
         assert!(motion::sent_back_unattended(screens));
 
-        // The send-back is the owner's event: the session, the summary's
-        // agents and the Needs-you rows other than the review are as before
-        // it, and the core does not stall the session.
         let agent = &core.sessions[&session()];
         assert_eq!(agent.liveness, Liveness::Quiet);
         assert!(agent.stalled_on.is_empty());
@@ -471,7 +429,6 @@ fn a_sent_back_step_whose_agent_went_quiet_is_stalled_as_sent_back() {
         let owed = world.mac.owed(&slug(), &session(), false).expect("owed");
         assert_eq!((owed.yours.len(), owed.in_review), (1, 0));
 
-        // Picked up: a work signal now.
         world.ago.set(0);
         world.pulse("shots", &attempt);
         let (board, row) = world.mobile_reads();
@@ -482,8 +439,6 @@ fn a_sent_back_step_whose_agent_went_quiet_is_stalled_as_sent_back() {
     }
 }
 
-/// A live session at work on another step is moving on that one; its
-/// sent-back step that it left is not a second row.
 #[test]
 fn a_live_agent_on_another_step_is_moving_not_stalled_on_its_sent_back_one() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -497,7 +452,7 @@ fn a_live_agent_on_another_step_is_moving_not_stalled_on_its_sent_back_one() {
 
     let core = world.core();
     let screens = step(&core, "Screens");
-    assert_eq!(screens.claim.as_ref().expect("claim").state, Lease::Stalled);
+    assert_eq!(screens.claim.as_ref().expect("claim").state, Lease::Free);
     assert!(
         motion::sent_back_unattended(screens),
         "live, claim not held"
@@ -509,8 +464,6 @@ fn a_live_agent_on_another_step_is_moving_not_stalled_on_its_sent_back_one() {
     assert_eq!((row.moving, row.stalled), (1, 0));
 }
 
-/// The lists are a display rule: computing them leaves what agents are told
-/// from as it is, in every state after a verdict.
 #[test]
 fn what_agents_read_after_a_verdict_is_what_the_core_says_without_the_rule() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
@@ -521,7 +474,6 @@ fn what_agents_read_after_a_verdict_is_what_the_core_says_without_the_rule() {
     let (board, _) = world.mobile_reads();
     assert!(board.moving.is_empty());
     assert_eq!(agent_facts(&world), before);
-    // The accepted step is not owed and draws no nudge about it.
     let owed = world.mac.owed(&slug(), &session(), false).expect("owed");
     assert!(owed.yours.is_empty());
     assert_eq!(owed.in_review, 0);
@@ -532,7 +484,6 @@ fn a_session_with_another_step_in_progress_is_moving_on_that_one() {
     let world = World::new(&[("shots", "Screens"), ("links", "Links")]);
     let links = world.start("links");
     let shots = world.start("shots");
-    // The session's current step is the one it started last.
     world.deliver("shots", &shots);
 
     let (board, row) = world.mobile_reads();
@@ -556,10 +507,46 @@ fn a_session_with_another_step_in_progress_is_moving_on_that_one() {
     assert_eq!(board.moving[0].since, anchor.to_string());
     assert_eq!((row.moving, row.stalled), (1, 0));
 
-    // Both delivered: nothing of it is moving.
     world.deliver("links", &links);
     let (board, row) = world.mobile_reads();
     assert_eq!(board.needs.len(), 2);
     assert!(board.moving.is_empty() && board.stalled.is_empty());
     assert_eq!((row.moving, row.stalled), (0, 0));
+}
+
+#[test]
+fn a_quiet_agent_inside_its_eta_is_moving_and_past_it_is_not() {
+    let world = World::new(&[("shots", "Screens")]);
+    world.ago.set(51 * 60);
+    world.start_for("shots", 7_200);
+    let (board, row) = world.mobile_reads();
+    let core = world.core();
+    assert_eq!(core.sessions[&session()].liveness, Liveness::Quiet);
+    let screens = step(&core, "Screens");
+    assert_eq!(screens.liveness, Liveness::Quiet);
+    assert_eq!(screens.claim.as_ref().expect("claim").state, Lease::Held);
+    assert!(motion::is_moving(screens));
+    assert!(board.stalled.is_empty(), "{:?}", board.stalled);
+    assert_eq!(board.moving.len(), 1, "{:?}", board.moving);
+    assert_eq!(board.moving[0].session, SESSION);
+    assert_eq!(board.moving[0].step_title.as_deref(), Some("Screens"));
+    assert_eq!(board.moving[0].stall, None);
+    let anchor = screens.eta.as_ref().expect("eta").anchor;
+    assert_eq!(board.moving[0].since, anchor.to_string());
+    assert_eq!((row.moving, row.stalled), (1, 0));
+
+    let world = World::new(&[("shots", "Screens")]);
+    world.ago.set(3 * 3_600);
+    world.start_for("shots", 900);
+    let (board, row) = world.mobile_reads();
+    let core = world.core();
+    let screens = step(&core, "Screens");
+    assert_ne!(
+        screens.claim.as_ref().map(|claim| claim.state),
+        Some(Lease::Held)
+    );
+    assert!(!motion::is_moving(screens));
+    assert!(board.moving.is_empty(), "{:?}", board.moving);
+    assert_eq!(row.moving, 0);
+    assert_eq!(row.moving as usize, board.moving.len());
 }

@@ -1,16 +1,14 @@
+import { Skeleton } from "./Skeleton";
 import { tx } from "../i18n";
 import { shortcut } from "../state/shortcut";
 import { useEffect, useRef, useState } from "react";
 import type { BlobRef, DecisionOption } from "../api/types";
-import { useBlob } from "../hooks/useBlob";
+import { useMediaBlob } from "../hooks/useBlob";
+import { useNearViewport } from "../hooks/useNearViewport";
+import { useSwipeNav, useWheelSwipe } from "../hooks/useWheelSwipe";
 import { mediaUrl } from "../state/delivery";
 import { Icon } from "./Icon";
-
-/**
- * Option images (a visual choice). They are what is being decided, so they
- * stay at full colour, unlike evidence thumbnails. Each image is read through
- * `read_report` like any other referenced blob.
- */
+import { isGifBlob } from "./VideoPlayer";
 
 interface PictureProps {
   project: string;
@@ -19,7 +17,6 @@ interface PictureProps {
   onOpen: () => void;
 }
 
-/** The tile above one option card; an option without an image keeps the row aligned. */
 export function OptionPicture({ project, option, selected, onOpen }: PictureProps) {
   if (!option.image) return <div className="opt-pic none" aria-hidden="true" />;
   return (
@@ -30,7 +27,7 @@ export function OptionPicture({ project, option, selected, onOpen }: PictureProp
       aria-label={tx("oi.view", { x: option.label })}
       onClick={onOpen}
     >
-      <BlobImage project={project} blob={option.image} alt={option.label} />
+      <BlobImage project={project} blob={option.image} alt={option.label} lazy={false} />
     </button>
   );
 }
@@ -38,33 +35,76 @@ export function OptionPicture({ project, option, selected, onOpen }: PictureProp
 const RETRY_MS = 5_000;
 const RETRIES = 24;
 
-function BlobImage({ project, blob, alt }: { project: string; blob: BlobRef; alt: string }) {
-  const [attempt, setAttempt] = useState(0);
-  const view = useBlob(project, blob, attempt);
-  const failed = view.phase === "error" || (view.phase === "ready" && !view.token);
-  useEffect(() => {
-    // The image may still be syncing from the machine that asked.
-    if (!failed || attempt >= RETRIES) return;
-    const timer = window.setTimeout(() => setAttempt((value) => value + 1), RETRY_MS);
-    return () => window.clearTimeout(timer);
-  }, [failed, attempt]);
+export function BlobImage({
+  project,
+  blob,
+  alt,
+  lazy = false,
+}: {
+  project: string;
+  blob: BlobRef;
+  alt: string;
+  lazy?: boolean;
+}) {
+  const placeholder = useRef<HTMLSpanElement | null>(null);
+  const near = useNearViewport(placeholder, { enabled: lazy });
+  const { view, broken, syncAttempt, onLoad, onError } = useMediaBlob(project, blob, near, {
+    syncRetries: RETRIES,
+    retryMs: RETRY_MS,
+  });
+  const failed = broken || view.phase === "error" || (view.phase === "ready" && !view.token);
+  if (broken) {
+    return <span className="pic-state">{tx("oi.unavailable")}</span>;
+  }
   if (view.phase === "loading") {
-    return <span className="pic-state">{attempt > 0 ? "Waiting for the image to sync…" : ""}</span>;
+    return (
+      <span ref={placeholder} className="pic-state">
+        {syncAttempt > 0 ? "Waiting for the image to sync…" : <Skeleton shape="media" />}
+      </span>
+    );
   }
   if (failed || !view.token) {
     return (
       <span className="pic-state">
-        {attempt < RETRIES ? tx("oi.syncing") : (view.message ?? tx("oi.unavailable"))}
+        {syncAttempt < RETRIES ? tx("oi.syncing") : (view.message ?? tx("oi.unavailable"))}
       </span>
     );
   }
-  return <img src={mediaUrl(view.token)} alt={alt} draggable={false} />;
+  const img = lazy ? (
+    <img
+      src={mediaUrl(view.token)}
+      alt={alt}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onLoad={onLoad}
+      onError={onError}
+    />
+  ) : (
+    <img
+      src={mediaUrl(view.token)}
+      alt={alt}
+      draggable={false}
+      onLoad={onLoad}
+      onError={onError}
+    />
+  );
+  if (isGifBlob(blob)) {
+    return (
+      <span className="ag-gif-wrap">
+        {img}
+        <span className="ag-media-badge ag-gif-badge" aria-hidden="true">
+          GIF
+        </span>
+      </span>
+    );
+  }
+  return img;
 }
 
 interface CompareProps {
   project: string;
   options: DecisionOption[];
-  /** Index into `options` of the image to show first. */
   start: number;
   selected: string | undefined;
   recommended: string;
@@ -72,11 +112,6 @@ interface CompareProps {
   onClose: () => void;
 }
 
-/**
- * Full-size viewer. Every image is mounted at once in the same frame and only
- * the current one is visible, so flipping with ← → shows the difference in
- * place without a loading flash.
- */
 export function ImageCompare({
   project,
   options,
@@ -96,6 +131,14 @@ export function ImageCompare({
     ),
   );
   const dialogRef = useRef<HTMLElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const swipeNav = useSwipeNav();
+  const count = pictured.length;
+  useWheelSwipe(stageRef, swipeNav, {
+    enabled: count > 1,
+    canStep: (step) => at + step >= 0 && at + step < count,
+    onStep: (step) => setAt(Math.min(Math.max(at + step, 0), count - 1)),
+  });
 
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -105,7 +148,6 @@ export function ImageCompare({
 
   const current = pictured[at];
   if (!current) return null;
-  const count = pictured.length;
   const go = (step: number) => setAt((value) => (value + step + count) % count);
   const choose = () => {
     onSelect(current.option.id);
@@ -116,7 +158,6 @@ export function ImageCompare({
     <div
       className="compare-backdrop"
       onKeyDown={(event) => {
-        // The view behind must not react to keys meant for the viewer.
         const key = event.key;
         if (key === "Escape") {
           event.preventDefault();
@@ -148,7 +189,6 @@ export function ImageCompare({
           return;
         }
         if (key === "Tab") {
-          // Keep focus inside the viewer.
           const stops = [...event.currentTarget.querySelectorAll<HTMLElement>("button")];
           const first = stops[0];
           const last = stops[stops.length - 1];
@@ -168,6 +208,7 @@ export function ImageCompare({
         }
       }}
     >
+      <div className="overlay-drag" data-tauri-drag-region="deep" aria-hidden="true" />
       <section
         className="compare"
         role="dialog"
@@ -176,7 +217,7 @@ export function ImageCompare({
         tabIndex={-1}
         ref={dialogRef}
       >
-        <header className="compare-h">
+        <header className="compare-h" data-tauri-drag-region="deep">
           <span className="key" aria-hidden="true">
             {current.index + 1}
           </span>
@@ -200,7 +241,7 @@ export function ImageCompare({
             <Icon name="x" />
           </button>
         </header>
-        <div className="compare-stage">
+        <div className="compare-stage" ref={stageRef}>
           {pictured.map((entry, index) => (
             <div
               key={entry.option.id}
@@ -209,7 +250,7 @@ export function ImageCompare({
               aria-hidden={index === at ? undefined : true}
             >
               {entry.option.image ? (
-                <BlobImage project={project} blob={entry.option.image} alt={entry.option.label} />
+                <BlobImage project={project} blob={entry.option.image} alt={entry.option.label} lazy={false} />
               ) : null}
             </div>
           ))}

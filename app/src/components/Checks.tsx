@@ -17,11 +17,6 @@ interface CheckPanelProps {
   onRefresh: () => void;
 }
 
-/**
- * A check the delivery proposes. Nothing is executed from
- * this view before `approve_check` resolves for the exact argv, cwd and
- * timeout shown here; the run then goes through `run_check` with that approval.
- */
 export function CheckPanel({
   project,
   delivery,
@@ -37,8 +32,6 @@ export function CheckPanel({
   const approval = useRef<{ id: string; revision: string } | null>(null);
   const approveRequest = useRef<string | null>(null);
   const runRequest = useRef<string | null>(null);
-  // Approval is exact for one profile: a different argv, cwd or timeout (even
-  // on the same delivery) drops the cached approval and its pending requests.
   const shownProfile = proposalKey(proposal);
   const lastProfile = useRef(shownProfile);
   useEffect(() => {
@@ -63,8 +56,6 @@ export function CheckPanel({
         const requestId = approveRequest.current ?? newRequestId();
         approveRequest.current = requestId;
         const profile = profileFor(proposal);
-        // The first approval reports the exact absence revision this profile
-        // hashes to, never a bare placeholder.
         const absent = await absentApprovalRevision({
           argv: proposal.argv,
           cwd: proposal.cwd,
@@ -77,8 +68,6 @@ export function CheckPanel({
           consent: true,
         });
         approveRequest.current = null;
-        // `approve_check` returns the profile digest, which `run_check` accepts
-        // as the current approval revision (no approval projection needed).
         current = { id: approved.approval_id, revision: approved.approval_id };
         approval.current = current;
       }
@@ -100,7 +89,6 @@ export function CheckPanel({
     } catch (cause) {
       const code = errorCode(cause);
       if (code === "E_STALE_ANSWER" || code === "E_NOT_IMPLEMENTED") {
-        // The approval no longer matches: the next click must approve again.
         approval.current = null;
         approveRequest.current = null;
         runRequest.current = null;

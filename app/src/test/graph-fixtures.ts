@@ -1,11 +1,9 @@
 import type { Graph, ProjectState } from "../api/types";
 import { easyCard, makeDecision, makeGraph, makeNeed, makeProject, ulid } from "./fixtures";
 
-/** One project/graph pair shared by the graph view and motion tests. */
 export const ASK = ulid(150);
 const TAINT = ulid(151);
 
-/** The prototype's agendar plan plus one tainted and one assumed feature. */
 export function planProject(): ProjectState {
   const base = makeProject("alpha");
   const feature = base.features["core/one"]!;

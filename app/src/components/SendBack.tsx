@@ -1,5 +1,5 @@
 import { tx } from "../i18n";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Demo, ReviewComment } from "../api/types";
 import { CommentList } from "./Comments";
 import { Icon } from "./Icon";
@@ -7,9 +7,7 @@ import { Icon } from "./Icon";
 interface SendBackProps {
   project: string;
   pending: boolean;
-  /** Reason problem reported by the API, shown above the buttons. */
   error?: { message: string; hint?: string } | null;
-  /** Anchored comments placed on the demos; with any, the note is optional. */
   comments?: ReviewComment[];
   demos?: Demo[];
   onRemoveComment?: (index: number) => void;
@@ -17,17 +15,11 @@ interface SendBackProps {
   onCancel: () => void;
 }
 
-/** "Send back with N comments", or plain "Send back" without any. */
 export function sendBackLabel(count: number): string {
   if (count === 0) return tx("sb.send");
   return count === 1 ? tx("cm.send.one") : tx("cm.send.other", { n: count });
 }
 
-/**
- * Send-back form. A rejection requires a non-blank note unless comments are
- * pinned to the demos; the house-rule checkbox is opt-in, saves the note, and
- * never starts work on its own.
- */
 export function SendBack({
   project,
   pending,
@@ -41,6 +33,10 @@ export function SendBack({
   const [note, setNote] = useState("");
   const [saveRule, setSaveRule] = useState(false);
   const [local, setLocal] = useState<string | null>(null);
+  const form = useRef<HTMLFormElement | null>(null);
+  useEffect(() => {
+    form.current?.scrollIntoView?.({ block: "nearest" });
+  }, []);
   const inputId = `send-back-note-${project}`;
   const ruleId = `send-back-rule-${project}`;
 
@@ -57,7 +53,7 @@ export function SendBack({
 
   const what = comments.length ? tx("cm.optional") : tx("sb.what");
   return (
-    <form className="sendback" onSubmit={submit} aria-label={tx("sb.label")}>
+    <form className="sendback" ref={form} onSubmit={submit} aria-label={tx("sb.label")}>
       <CommentList
         comments={comments}
         demos={demos}

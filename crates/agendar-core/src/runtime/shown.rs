@@ -1,8 +1,3 @@
-//! The local cursor of planned steps `agendar settle` showed, per project, so
-//! a shown step is not shown again for a week and the whole backlog is looked
-//! at over a few sessions. Local only (data dir): looking is not a Vault fact.
-//! A missing or unreadable file reads as nothing shown.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +33,6 @@ fn load(local: &LocalPaths, vault: &VaultId) -> ShownFile {
     }
 }
 
-/// When each planned step of `project` was last shown.
 pub fn shown(
     local: &LocalPaths,
     vault: &VaultId,
@@ -50,8 +44,6 @@ pub fn shown(
         .unwrap_or_default()
 }
 
-/// Remember that `nodes` were shown at `at`; entries older than `keep_s` are
-/// dropped.
 pub fn mark_shown(
     local: &LocalPaths,
     vault: &Vault,

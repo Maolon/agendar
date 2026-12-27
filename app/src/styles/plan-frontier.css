@@ -1,0 +1,58 @@
+.pfront-done .plane-name {
+  color: var(--fg2);
+  font-weight: 500;
+}
+.pfront-done-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 3px;
+  max-width: 50%;
+}
+.pfront-done-strip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--st-done);
+}
+.pfront-done-list {
+  padding-top: 2px;
+}
+.pfront-done-list .plane {
+  margin-bottom: 4px;
+}
+.pfront-done-list .plane .plane-dot {
+  transform: scale(0.8);
+}
+.pfront-only {
+  color: var(--fg2);
+}
+.plane-dot.gd.stale {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  gap: 0;
+  border-radius: 50%;
+  flex: none;
+  justify-content: center;
+  border-color: var(--red);
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, var(--win));
+}
+.plane-dot.gd.watching {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  gap: 0;
+  border-radius: 50%;
+  flex: none;
+  justify-content: center;
+  border-color: color-mix(in srgb, var(--green) 72%, transparent);
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, var(--win));
+}
+.plane-status.watching {
+  color: var(--green);
+}

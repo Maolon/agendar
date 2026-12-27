@@ -1,16 +1,3 @@
-//! Locked, crash-recoverable writer appends and explicit sealing.
-//!
-//! One local writer lock and one local journal exist per `(Vault, project,
-//! writer)`. The journal record is the five fields;
-//! the exact pending line bytes are stored beside it and referenced by digest,
-//! so a partially written suffix can be completed without guessing and without
-//! ever truncating a Vault file.
-//!
-//! Recovery refuses to guess: bytes beyond the journalled suffix, a suffix that
-//! conflicts with the journalled bytes and unverifiable committed pending bytes
-//! all freeze the writer instead of admitting a new draft. A readable suffix is
-//! flushed to durable storage before the recovery material is cleared.
-
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -35,27 +22,21 @@ use crate::vault::paths::{
 };
 use crate::vault::reader::{MAX_LINE_BYTES, read_complete_lines};
 
-/// Segment seal threshold in bytes (1 MiB).
 pub const SEGMENT_SEAL_THRESHOLD: u64 = 1_048_576;
 
-/// Largest JavaScript-safe sequence number.
 pub const MAX_SAFE_SEQ: u64 = 9_007_199_254_740_991;
 
 const JOURNAL_VERSION: u8 = 1;
 const ID_ATTEMPTS: usize = 16;
 
-/// Clock used by I/O callers. The reducer never reads it.
 pub trait Clock {
     fn now(&self) -> UtcTime;
 }
 
-/// Event-ID generator used by I/O callers. The model decoder never generates
-/// IDs.
 pub trait IdSource {
     fn next_event_id(&mut self) -> EventId;
 }
 
-/// Wall clock for CLI, steward and app processes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -68,7 +49,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Fresh ULID event IDs, generated only at the I/O boundary.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UlidIdSource;
 
@@ -99,19 +79,12 @@ fn safe_os_reason(error: &std::io::Error) -> String {
     }
 }
 
-/// Logical writer stream inside one project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterKey {
     pub project: ProjectSlug,
     pub writer: WriterId,
 }
 
-/// Caller-supplied event content. Envelope identity, sequence, timestamp,
-/// writer and project are assigned by the Vault.
-///
-/// The draft is serializable so a multi-event service operation can persist its
-/// immutable payload before appending. Serializing a draft never persists the
-/// generated event envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventDraft {
@@ -133,8 +106,6 @@ pub enum SealReason {
     SessionEnded,
 }
 
-/// The durable pending record The serialized line
-/// bytes live beside the journal and must match `bytes` and `digest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingAppend {
@@ -205,15 +176,11 @@ struct Scan {
     partial_offset: Option<u64>,
 }
 
-/// The events of one completed pending append, with each event's exact line.
 struct Recovered {
     results: Vec<AppendResult>,
     lines: Vec<Vec<u8>>,
 }
 
-/// The drafts that follow the first event of one append, each with its
-/// optionally reserved ID. They are built from the first event's ID so a
-/// follower can cite it.
 pub type Following<'a> = &'a dyn Fn(&EventId) -> Vec<(EventDraft, Option<EventId>)>;
 
 enum Slot {
@@ -225,8 +192,6 @@ thread_local! {
     static SEGMENT_WRITES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How many write calls this thread has made to writer segments. Tests count
-/// appends with it; nothing reads it to decide anything.
 #[doc(hidden)]
 pub fn segment_write_calls() -> u64 {
     SEGMENT_WRITES.with(Cell::get)
@@ -236,18 +201,10 @@ fn count_segment_write() {
     SEGMENT_WRITES.with(|count| count.set(count.get().saturating_add(1)));
 }
 
-/// Whether appending `line_len` bytes to a nonempty segment would exceed the
-/// seal threshold. An exact fit stays in the current segment.
 pub const fn segment_would_seal(current_size: u64, line_len: u64) -> bool {
     current_size > 0 && current_size.saturating_add(line_len) > SEGMENT_SEAL_THRESHOLD
 }
 
-/// Validate and append one event, recovering a crashed append first.
-///
-/// If the pending journal already holds a fully durable event whose content
-/// matches `draft`, that original event is returned instead of writing a
-/// duplicate. A different draft is appended after the previous append is
-/// completed.
 pub fn append_event(
     vault: &Vault,
     local: &LocalPaths,
@@ -259,12 +216,6 @@ pub fn append_event(
     append_event_reserved(vault, local, key, draft, None, clock, ids)
 }
 
-/// Append one event with an optionally reserved ID (see [`append_event`]).
-///
-/// A reserved ID that already appears in this writer's segments is returned as
-/// the original event when its content matches the draft, so a retried operation
-/// cannot append a duplicate. A reserved ID used by different content freezes the
-/// writer instead of guessing.
 pub fn append_event_reserved(
     vault: &Vault,
     local: &LocalPaths,
@@ -287,22 +238,6 @@ pub fn append_event_reserved(
     Ok(results.remove(0))
 }
 
-/// Append the events of one command in one write call: `draft`, then the
-/// drafts `following` builds from its event ID, in that order and with
-/// consecutive sequence numbers. One event is returned per draft.
-///
-/// Every line of a write is validated before that write. The lines are one
-/// pending record and one buffer, so the segment grows once; a write that stops
-/// in the middle leaves whole lines and at most one unfinished line, which the
-/// next append of this writer completes from the pending record. One write is
-/// never split over two segments. Lines that together exceed
-/// [`MAX_LINE_BYTES`] take more than one write, each as large as fits, so a
-/// pending record keeps the bound it has for one line.
-///
-/// A draft whose reserved ID is already in this writer's segments is returned
-/// as the original event and not written again (see [`append_event_reserved`]);
-/// the other drafts are still appended. When the pending record just completed
-/// holds exactly these drafts, its events are returned and nothing is written.
 #[allow(clippy::too_many_arguments)]
 pub fn append_events_reserved(
     vault: &Vault,
@@ -342,8 +277,6 @@ pub fn append_events_reserved(
     let mut queue = VecDeque::from([(draft, reserved)]);
     let mut results = Vec::new();
     while !queue.is_empty() {
-        // Each write takes at least one draft, so only the first one has no
-        // result yet; the followers are built once, from its event ID.
         let following = results.is_empty().then_some(following);
         results.extend(append_pending(
             vault,
@@ -361,10 +294,6 @@ pub fn append_events_reserved(
     Ok(results)
 }
 
-/// One write call under the writer lock: the drafts at the head of `queue`
-/// whose lines together fit [`MAX_LINE_BYTES`] (always at least one), so a
-/// pending record never exceeds the length of one line. A draft that does not
-/// fit stays in `queue` with its ID for the next write.
 #[allow(clippy::too_many_arguments)]
 fn append_pending(
     vault: &Vault,
@@ -432,7 +361,6 @@ fn append_pending(
                 break;
             }
             batch_bytes = batch_bytes.saturating_add(line.len());
-            // A later draft of this batch never takes this ID again.
             scan.ids
                 .insert(event.id.clone(), Sha256::from_bytes(line.as_bytes()));
             next_seq = next_seq.saturating_add(1);
@@ -449,7 +377,6 @@ fn append_pending(
         }
         slots.push(slot);
     }
-    // Whole lines only, in draft order: the one buffer the segment receives.
     let line: String = slots
         .iter()
         .filter_map(|slot| match slot {
@@ -470,7 +397,6 @@ fn append_pending(
     let (segment, abandoned) = choose_segment(&scan, journal, line.len() as u64);
     let relative_path = writer_relative_path(&key.project, &key.writer, segment)?;
     let source = SourcePath::from_relative_path(&relative_path)?;
-    // Full model validation before any journal or Vault write.
     for slot in &slots {
         if let Slot::New { line, .. } = slot {
             parse_event(line.as_bytes(), &source)?;
@@ -573,8 +499,6 @@ fn append_pending(
         .collect())
 }
 
-/// Complete any durable pending append for this writer without consuming a new
-/// draft, and return its last event. Used by service startup and recovery tests.
 pub fn recover_writer(
     vault: &Vault,
     local: &LocalPaths,
@@ -599,8 +523,6 @@ pub fn recover_writer(
     .and_then(|recovered| recovered.results.into_iter().next_back()))
 }
 
-/// Seal a writer. `SessionEnded` is permanent and refuses later appends;
-/// `Size` closes the current segment so the next append starts a new one.
 pub fn seal_writer(
     vault: &Vault,
     local: &LocalPaths,
@@ -644,12 +566,10 @@ pub fn seal_writer(
     Ok(())
 }
 
-/// Path of the writer lock file. Callers must have created the local layout.
 pub fn writer_lock_path(local: &LocalPaths, vault: &Vault, key: &WriterKey) -> PathBuf {
     local.locks_dir(vault.id()).join(lock_file_name(vault, key))
 }
 
-/// Path of the writer journal file. Callers must have created the local layout.
 pub fn writer_journal_path(local: &LocalPaths, vault: &Vault, key: &WriterKey) -> PathBuf {
     local
         .pending_dir(vault.id())
@@ -726,8 +646,6 @@ fn recover_locked(
     journal: &mut WriterJournal,
 ) -> Result<Option<Recovered>> {
     let Some(pending) = journal.pending.clone() else {
-        // A payload without a journal record is an unreferenced temporary; it
-        // is never authoritative.
         if fs::symlink_metadata(payload_path).is_ok() {
             remove_if_present(payload_path)?;
         }
@@ -770,8 +688,6 @@ fn recover_locked(
     }
     let available = size - pending.offset;
     if available > pending.bytes {
-        // Bytes past the journalled suffix are not this append; a matching line
-        // followed by anything else is a conflicting history, never a success.
         freeze(
             journal,
             journal_path,
@@ -782,10 +698,6 @@ fn recover_locked(
         ));
     }
 
-    // A durable pending record is committed intent. Missing, unreadable or
-    // mismatching bytes must never be silently treated as an abandoned append:
-    // a transient read error preserves the reservation for a later retry and a
-    // corrupt reservation freezes the writer.
     let line = match read_pending_line(payload_path, &pending)? {
         PendingBytes::Verified(line) => line,
         PendingBytes::Unverifiable(detail) => {
@@ -847,13 +759,6 @@ fn recover_locked(
             "writer suffix does not match the pending append",
         ));
     }
-    // Readable bytes prove the write reached the page cache, not the medium. The
-    // dead append may have stopped between `write_all` and `sync_data`, and a
-    // segment created by that process may have a readable prefix whose directory
-    // entry was never published. The verified segment is therefore flushed
-    // together with its parent entry before the journal and payload are dropped,
-    // regardless of which process created it or whether this recovery appended
-    // the missing suffix. A flush failure keeps the recovery material.
     sync_segment(&target)?;
 
     let mut results = Vec::new();
@@ -885,9 +790,6 @@ fn freeze(journal: &mut WriterJournal, journal_path: &Path, detail: &str) -> Res
     write_json_atomic(journal_path, journal)
 }
 
-/// The exact pending line bytes, or a description of why the committed
-/// reservation cannot be verified. A `Verified` line is safe to complete; an
-/// `Unverifiable` reservation freezes the writer.
 enum PendingBytes {
     Verified(Vec<u8>),
     Unverifiable(&'static str),
@@ -920,8 +822,6 @@ fn read_pending_line(payload_path: &Path, pending: &PendingAppend) -> Result<Pen
                 "pending append bytes are missing",
             ));
         }
-        // A temporarily unreadable payload is a transient condition, not proof
-        // that the reservation was abandoned.
         Err(error)
             if matches!(
                 error.kind(),
@@ -957,8 +857,6 @@ fn unreadable_pending_bytes(error: std::io::Error) -> AgendarError {
     .with_retryable(true)
 }
 
-/// Flush an existing segment and its directory entry. A segment that cannot be
-/// opened for flushing fails recovery without clearing its journal.
 fn sync_segment(path: &Path) -> Result<()> {
     let file = OpenOptions::new().append(true).open(path)?;
     file.sync_data()?;
@@ -969,7 +867,6 @@ fn sync_segment(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the completed pending append holds exactly these drafts, in order.
 fn batch_matches(
     recovered: &Recovered,
     key: &WriterKey,
@@ -1012,12 +909,6 @@ fn draft_matches(event: &Event, line: &[u8], key: &WriterKey, draft: &EventDraft
     Ok(canonical_event_line(&candidate)?.as_bytes() == line)
 }
 
-/// Return an already durable event for a reserved ID without appending it again.
-///
-/// The reserved line is found by decoding this writer's own complete lines only;
-/// the candidate line is rebuilt from the observed envelope and the supplied draft
-/// and compared byte for byte. A reserved ID whose content differs is a fork, not
-/// a retry, so the writer is frozen rather than silently accepting the draft.
 fn existing_draft_event(
     vault: &Vault,
     key: &WriterKey,
@@ -1263,8 +1154,6 @@ fn scan_writer(vault: &Vault, key: &WriterKey) -> Result<Scan> {
     Ok(scan)
 }
 
-/// Minimal `"seq"` extraction for a malformed or oversized line so sequence
-/// allocation stays monotonic even when one line is damaged.
 fn scan_seq_prefix(bytes: &[u8]) -> Option<u64> {
     let needle = b"\"seq\"";
     let mut index = 0;

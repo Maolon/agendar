@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Delivery review from a mobile client: read one delivery with every kind of demo,
-//! accept it, send it back, and the refusals. The Mac is a core `Service` on
-//! the same Vault; the agent writes raw lines and demo files, as its host
-//! would.
-
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,7 +10,8 @@ use agendar_core::service::Service;
 use agendar_core::vault::{Clock, SystemClock};
 use agendar_ffi::{
     CommentPlace, Demo, DemoText, DiffLineKind, FfiError, NeedKind, NewComment, RefusalCode,
-    ReviewRound, ReviewState, RoundComment, SendBackDetail, Session, TEXT_MAX_LINES, Verdict,
+    ReviewRound, ReviewState, RoundComment, SendBackDetail, Session, TEXT_MAX_BYTES,
+    TEXT_MAX_LINES, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -31,12 +27,10 @@ struct World {
     mobile: Session,
     next_id: Cell<u64>,
     seqs: std::cell::RefCell<BTreeMap<String, u64>>,
-    /// The attempt `with_delivery` delivered; a redelivery continues it.
     attempt: std::cell::RefCell<String>,
 }
 
 impl World {
-    /// One project with two started steps, `shots` and `links`.
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let vault = dir.path().join("vault");
@@ -83,7 +77,6 @@ impl World {
         ProjectSlug::parse(PROJECT).expect("slug")
     }
 
-    /// Append one raw line as a writer of the Mac; returns the event id.
     fn line(&self, writer: &str, kind: &str, refs: Value, body: Value) -> String {
         self.next_id.set(self.next_id.get() + 1);
         let number = self.next_id.get();
@@ -122,7 +115,6 @@ impl World {
         )
     }
 
-    /// A demo file of the Mac in the Vault, and its reference.
     fn blob(&self, ext: &str, bytes: &[u8]) -> Value {
         let sha = Sha256::from_bytes(bytes);
         let dir = self
@@ -165,7 +157,6 @@ impl World {
         self.agent_line("delivery", refs, body)
     }
 
-    /// The three demos the desktop renders: a screenshot, a transcript, a diff.
     fn shown_demos(&self) -> Value {
         json!([
             {"kind": "screenshot", "body": {"blob": self.blob("png", b"png bytes"), "alt": "The settings screen"}},
@@ -183,7 +174,6 @@ impl World {
         ])
     }
 
-    /// A delivery of `shots` with the three shown demos, read by the mobile client.
     fn with_delivery() -> (Self, String) {
         let world = Self::new();
         let attempt = world.start("shots");
@@ -193,7 +183,6 @@ impl World {
         (world, delivery)
     }
 
-    /// The delivery's status and revision, as the Mac reads them now.
     fn mac_reads(&self, delivery: &str) -> (ReviewStatus, String) {
         let fresh = self.mac.refresh(SystemClock.now(), false).expect("refresh");
         let project = &fresh.state.projects[&Self::slug()];
@@ -202,9 +191,8 @@ impl World {
         (state.review, revision.as_str().to_owned())
     }
 
-    /// Every line the mobile client wrote, oldest first.
     fn mobile_lines(&self) -> Vec<Value> {
-        let host = self.mobile.health().expect("health").host;
+        let host = self.mobile.refresh(2_000).expect("refresh").this_host;
         let file = self
             .vault()
             .join("projects")
@@ -233,7 +221,6 @@ fn send_back(reason: &str) -> Verdict {
     }
 }
 
-/// A send-back that says everything in its comments.
 fn commented(comments: Vec<NewComment>) -> Verdict {
     Verdict::SendBack {
         reason: None,
@@ -248,8 +235,6 @@ fn on(place: CommentPlace, text: &str) -> NewComment {
     }
 }
 
-/// A line of the diff of `shown_demos` (demo 2); the quote is what a caller
-/// must not be believed about.
 fn diff_line(file: &str, old_side: bool, line: u32) -> CommentPlace {
     CommentPlace::DiffLine {
         demo: 2,
@@ -272,9 +257,6 @@ fn region(demo: u8, x: u16, y: u16, w: u16, h: u16) -> CommentPlace {
     CommentPlace::Region { demo, x, y, w, h }
 }
 
-/// A refused send-back with `detail` and the comment at fault as fields. The
-/// message is unchanged: it starts with `starts` and ends with the core's
-/// detail code.
 fn invalid<T: std::fmt::Debug>(
     result: Result<T, FfiError>,
     expected: SendBackDetail,
@@ -299,8 +281,6 @@ fn invalid<T: std::fmt::Debug>(
     }
 }
 
-/// Move a demo file of the Mac aside, as a sync app that has not downloaded
-/// it leaves it.
 fn evict(world: &World, ext: &str, bytes: &[u8]) {
     let sha = Sha256::from_bytes(bytes);
     let blobs = world
@@ -318,7 +298,6 @@ fn a_delivery_reads_with_its_screenshot_transcript_and_diff() {
     let (world, delivery_id) = World::with_delivery();
     let (_, revision) = world.mac_reads(&delivery_id);
 
-    // The review need points at the delivery.
     let now = world.mobile.now(None).expect("now");
     let need = now
         .needs
@@ -368,7 +347,6 @@ fn a_delivery_reads_with_its_screenshot_transcript_and_diff() {
     let [screenshot, transcript, diff] = delivery.demos.as_slice() else {
         panic!("three demos in order: {:?}", delivery.demos);
     };
-    // A screenshot is its alt text and where its bytes are.
     let Demo::Screenshot { file, alt } = screenshot else {
         panic!("{screenshot:?}");
     };
@@ -416,7 +394,6 @@ fn a_delivery_reads_with_its_screenshot_transcript_and_diff() {
         ),
         ("Cargo.lock", 7, 2)
     );
-    // Each hunk the agent picked, in its order, with its reason.
     let hunks: Vec<_> = diff
         .hunks
         .iter()
@@ -449,7 +426,6 @@ fn a_delivery_reads_with_its_screenshot_transcript_and_diff() {
     );
     assert_eq!(diff.hunks[1].lines_total, 1);
     assert_eq!(diff.hunks[1].lines[0].text, "added");
-    // The excerpt holds two hunks: the third listed one has no lines.
     assert_eq!(
         (diff.hunks[2].header.as_ref(), diff.hunks[2].lines_total),
         (None, 0)
@@ -479,6 +455,26 @@ fn a_preview_url_and_a_recording_read_as_what_they_are() {
 }
 
 #[test]
+fn transcripts_over_the_inline_cap_stay_too_large() {
+    let world = World::new();
+    let attempt = world.start("shots");
+    let huge = vec![b'x'; TEXT_MAX_BYTES as usize + 1];
+    let demos = json!([
+        {"kind": "cli_transcript", "body": {"blob": world.blob("txt", &huge)}},
+    ]);
+    let delivery_id = world.deliver("shots", &attempt, "Logs", demos);
+    world.mobile.refresh(2_000).expect("refresh");
+
+    let delivery = world.mobile.delivery(delivery_id).expect("delivery");
+    let [Demo::CliTranscript { transcript }] = delivery.demos.as_slice() else {
+        panic!("{:?}", delivery.demos);
+    };
+    assert_eq!(transcript.state, DemoText::TooLarge);
+    assert_eq!(transcript.text, "");
+    assert_eq!(transcript.file.bytes, TEXT_MAX_BYTES + 1);
+}
+
+#[test]
 fn text_that_is_not_here_or_too_long_says_so() {
     let world = World::new();
     let attempt = world.start("shots");
@@ -492,7 +488,6 @@ fn text_that_is_not_here_or_too_long_says_so() {
     ]);
     let delivery_id = world.deliver("shots", &attempt, "Logs", demos);
     world.mobile.refresh(2_000).expect("refresh");
-    // The sync app has not downloaded the second file.
     let evicted = Sha256::from_bytes(b"evicted\n");
     let blobs = world
         .vault()
@@ -518,7 +513,6 @@ fn text_that_is_not_here_or_too_long_says_so() {
     assert_eq!(first.lines_total as usize, TEXT_MAX_LINES + 25);
     assert_eq!(first.text.lines().count(), TEXT_MAX_LINES);
     assert!(first.text.starts_with("line 0\nline 1\n"));
-    // Still named, so a mobile client can ask the sync app for it.
     assert_eq!(transcripts[1].state, DemoText::NotOnDevice);
     assert_eq!(transcripts[1].text, "");
     assert_eq!(transcripts[1].file.sha256, evicted.as_str());
@@ -534,7 +528,6 @@ fn accept_writes_one_review_and_a_second_verdict_is_refused() {
         .expect("delivery");
     assert!(world.mobile_lines().is_empty());
 
-    // A revision that is not the one on screen writes nothing.
     refused(
         world
             .mobile
@@ -552,7 +545,6 @@ fn accept_writes_one_review_and_a_second_verdict_is_refused() {
     assert_eq!(receipt.review, ReviewState::Accepted);
     assert_eq!(receipt.next_need_id, None);
 
-    // One human event by the mobile client's operator, shaped like the desktop's.
     let lines = world.mobile_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     let line = &lines[0];
@@ -564,13 +556,12 @@ fn accept_writes_one_review_and_a_second_verdict_is_refused() {
         json!({"node": "shots", "delivery": delivery_id})
     );
     assert_eq!(line["ts"], json!(receipt.written_at));
-    let host = world.mobile.health().expect("health").host;
+    let host = world.mobile.refresh(2_000).expect("refresh").this_host;
     assert_eq!(
         receipt.writer_file,
         format!("projects/{PROJECT}/{host}/operator.jsonl")
     );
 
-    // The Mac reads the verdict; the need is gone on the mobile client.
     let (status, revision) = world.mac_reads(&delivery_id);
     assert_eq!(status, ReviewStatus::Accepted);
     assert_ne!(revision, read.revision, "a verdict changes the revision");
@@ -583,8 +574,6 @@ fn accept_writes_one_review_and_a_second_verdict_is_refused() {
     let now = world.mobile.now(None).expect("now");
     assert!(now.needs.iter().all(|need| need.source != delivery_id));
 
-    // A second verdict on the revision that was on screen is refused the way
-    // the desktop refuses it: the delivery changed. Nothing more is written.
     for verdict in [Verdict::Accept, send_back("On second thought, no.")] {
         refused(
             world
@@ -604,7 +593,6 @@ fn send_back_carries_the_owners_words_and_the_redelivery_shows_the_round() {
         .delivery(delivery_id.clone())
         .expect("delivery");
 
-    // Sending back needs words.
     match world
         .mobile
         .review(delivery_id.clone(), read.revision.clone(), send_back("  "))
@@ -642,7 +630,6 @@ fn send_back_carries_the_owners_words_and_the_redelivery_shows_the_round() {
         RefusalCode::StaleRevision,
     );
 
-    // The agent delivers again and replies to the reason.
     let attempt = world.attempt.borrow().clone();
     let again = world.redeliver(
         "shots",
@@ -695,8 +682,6 @@ fn send_back_carries_the_owners_words_and_the_redelivery_shows_the_round() {
 #[test]
 fn the_desktops_line_comments_come_back_with_the_agents_replies() {
     let (world, delivery_id) = World::with_delivery();
-    // The Mac sends back with comments pinned to a transcript line, a diff
-    // line and an area of the screenshot.
     let comments = serde_json::from_value(json!([
         {"anchor": {"kind": "transcript_line", "demo": 1, "line": 2, "quote": "ok"}, "text": "Which tests?"},
         {"anchor": {"kind": "diff_line", "demo": 2, "file": "src/a.rs", "side": "new", "line": 11, "quote": "new"}, "text": "Name it."},
@@ -798,7 +783,6 @@ fn the_mac_reviews_first_and_an_unknown_delivery_is_not_synced() {
             Vec::new(),
         )
         .expect("the Mac accepts");
-    // The write refreshes first, so the mobile client sees the Mac's verdict.
     refused(
         world
             .mobile
@@ -823,9 +807,6 @@ fn the_mac_reviews_first_and_an_unknown_delivery_is_not_synced() {
     }
 }
 
-/// The two ids of a verdict are checked before anything is read: each is
-/// `E_VALIDATION` with its own detail and the argument at fault. Everything
-/// else a send-back can get wrong is `SendBackRefused`.
 #[test]
 fn a_verdict_with_a_bad_id_or_revision_names_which() {
     let (world, delivery) = World::with_delivery();
@@ -876,7 +857,6 @@ fn a_send_back_carries_comments_and_each_line_is_quoted_from_its_file() {
         .delivery(delivery_id.clone())
         .expect("delivery");
 
-    // No reason: the comments say it. One of each kind, both sides of a diff.
     let receipt = world
         .mobile
         .review(
@@ -898,8 +878,6 @@ fn a_send_back_carries_comments_and_each_line_is_quoted_from_its_file() {
     let lines = world.mobile_lines();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["kind"], "review.result");
-    // The quotes are the files' lines (the carriage return dropped), never
-    // the caller's; a region has none; a blank reason is no reason.
     assert_eq!(
         lines[0]["body"],
         json!({"verdict": "send_back", "comments": [
@@ -912,7 +890,6 @@ fn a_send_back_carries_comments_and_each_line_is_quoted_from_its_file() {
     );
     assert_eq!(world.mac_reads(&delivery_id).0, ReviewStatus::SentBack);
 
-    // The agent answers them, and the mobile client reads its own comments back.
     let attempt = world.attempt.borrow().clone();
     let again = world.redeliver(
         "shots",
@@ -971,11 +948,8 @@ fn a_reason_and_comments_go_together_in_one_review() {
     );
 }
 
-/// The reason and the comments of one send-back.
 type Input = (Option<String>, Vec<NewComment>);
 
-/// Every refusal of a send-back's input says what is wrong and which comment
-/// as fields, and writes nothing. `DemoNotOnDevice` has its own test below.
 #[test]
 fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written() {
     use SendBackDetail as D;
@@ -989,9 +963,7 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
     let words = |reason: &str| (Some(reason.to_owned()), Vec::new());
     let only = |comments: Vec<NewComment>| (None, comments);
 
-    // (reason and comments, detail, comment at fault, start of the message)
     let table: Vec<(Input, D, Option<u32>, &str)> = vec![
-        // The send-back as a whole: no words, too many comments, the reason.
         (
             only(Vec::new()),
             D::SendBackRequiresReason,
@@ -1013,7 +985,6 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
             None,
             "/reason is 700",
         ),
-        // One comment on its own: text, file, place.
         (
             only(vec![on(region(0, 0, 0, 10, 10), "  ")]),
             D::BlankString,
@@ -1068,7 +1039,6 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
             Some(1),
             "Comment 1: ",
         ),
-        // Against the delivery: the kind of the demo, and the lines it shows.
         (
             only(vec![on(region(1, 0, 0, 10, 10), "x")]),
             D::AnchorKindMismatch,
@@ -1099,7 +1069,6 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
             Some(1),
             "Comment 1: ",
         ),
-        // `src/c.rs` is listed, but the excerpt has no hunk of it.
         (
             only(vec![
                 fine(),
@@ -1128,7 +1097,6 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
     assert!(world.mobile_lines().is_empty(), "nothing was written");
     assert_eq!(world.mac_reads(&delivery_id).0, ReviewStatus::Pending);
 
-    // A delivery with fewer demos, one that takes no comment, one not text.
     let world = World::new();
     let attempt = world.start("links");
     let delivery_id = world.deliver(
@@ -1175,7 +1143,6 @@ fn a_send_back_that_does_not_fit_is_refused_with_fields_and_nothing_is_written()
     }
     assert!(world.mobile_lines().is_empty(), "nothing was written");
 
-    // The table covers every detail but the one that needs a file moved away.
     for detail in SendBackDetail::ALL {
         assert_eq!(
             seen.contains(&detail),
@@ -1209,7 +1176,6 @@ fn a_sent_back_delivery_reads_with_its_round_however_it_is_opened() {
         )
         .expect("send back");
 
-    // Opened by its own id, before any redelivery.
     let sent = world
         .mobile
         .delivery(delivery_id.clone())
@@ -1248,8 +1214,6 @@ fn a_sent_back_delivery_reads_with_its_round_however_it_is_opened() {
         }
     );
 
-    // The agent delivers again; the old delivery, opened by its id, shows
-    // the same round with the replies, as the redelivery does.
     let attempt = world.attempt.borrow().clone();
     let again = world.redeliver(
         "shots",
@@ -1299,7 +1263,6 @@ fn a_sent_back_delivery_reads_with_its_round_however_it_is_opened() {
 #[test]
 fn a_line_comment_waits_for_its_demo_file_and_an_area_comment_does_not() {
     let (world, delivery_id) = World::with_delivery();
-    // The sync app has downloaded neither the transcript nor the image.
     evict(&world, "txt", b"$ cargo test\r\nok\n");
     evict(&world, "png", b"png bytes");
     let read = world
@@ -1311,7 +1274,6 @@ fn a_line_comment_waits_for_its_demo_file_and_an_area_comment_does_not() {
     };
     assert_eq!(transcript.state, DemoText::NotOnDevice);
 
-    // The line cannot be quoted: refused whole, the area comment with it.
     let result = world.mobile.review(
         delivery_id.clone(),
         read.revision.clone(),
@@ -1338,7 +1300,6 @@ fn a_line_comment_waits_for_its_demo_file_and_an_area_comment_does_not() {
     }
     assert!(world.mobile_lines().is_empty(), "nothing was written");
 
-    // An area needs no quote, so it does not need the image either.
     world
         .mobile
         .review(

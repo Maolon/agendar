@@ -18,7 +18,6 @@ function step(node: string, overrides: Partial<FeatureState>): FeatureState {
   return { ...base, node, title: node, depends_on: [], unblocks: [], gate: "open", progress: "doing", ...overrides };
 }
 
-/** In progress, live, held because the agent waits on its own open question. */
 const asking = (session: string, node = "ask") =>
   step(node, { liveness: "live", session, claim: { ...HELD, waiting_on: ulid(830) } });
 const atWork = (session: string) => step("work", { liveness: "live", session, claim: HELD });
@@ -45,10 +44,15 @@ function tray(snapshot: Snapshot) {
       <TrayPopover snapshot={snapshot} canMutate onOpen={vi.fn()} onAnswered={vi.fn()} onRefresh={vi.fn()} />
     </ClientContext.Provider>,
   );
+  const status = container.querySelector(".pop-status")!;
   const seen = {
-    status: container.querySelector(".pop-status")!.textContent!.split(" · ").slice(0, -1).join(" · "),
-    names: [...container.querySelectorAll(".tray-proj-name")].map((row) => row.textContent),
-    lines: [...container.querySelectorAll(".tray-proj-line")].map((row) => row.textContent),
+    status: status.getAttribute("title") ?? status.textContent,
+    names: [...container.querySelectorAll(".tray-card .tray-card-name")].map((row) => row.textContent),
+    stillNames: [...container.querySelectorAll("[data-testid='tray-still'] .tray-card-name")].map((row) => row.textContent),
+    stillLines: [...container.querySelectorAll("[data-testid='tray-still'] .tray-quiet-line")].map((row) => row.textContent),
+    quietNames: [...container.querySelectorAll(".tray-quiet-list .tray-card-name")].map((row) => row.textContent),
+    toggle: container.querySelector(".tray-quiet-toggle")?.textContent ?? null,
+    lines: [...container.querySelectorAll(".tray-card-step-t")].map((row) => row.textContent),
     quiet: container.querySelector(".pop-quiet") !== null,
   };
   unmount();
@@ -80,18 +84,24 @@ describe("an agent waiting on its own question is counted as waiting on the owne
     const seen = tray(snapshotOf(value));
     expect(seen.status).toBe("1 agent waiting on you");
     expect(seen.quiet).toBe(false);
-    expect(seen.lines).toEqual(["1 agent waiting on you"]);
+    expect(seen.names).toEqual([]);
+    expect(seen.stillLines).toEqual(["1 agent waiting on you"]);
     expect(sidebar(snapshotOf(value))).toBe("1 agent waiting on you");
   });
 
-  it("lists the project with those that need the owner, before working and idle ones", () => {
+  it("lists only the moving project as moving, the waiting and idle ones under Not moving, the quiet one folded", () => {
     const idle = project([], 1, "aaa");
     const busy = project([atWork(TWO)], 1, "bbb");
     const waits = project([asking(ONE)], 1, "zzz");
-    const seen = tray(snapshotOf(idle, busy, waits));
-    expect(seen.names).toEqual(["zzz", "bbb", "aaa"]);
-    expect(seen.lines[0]).toBe("1 agent waiting on you");
-    expect(seen.lines[2]).toMatch(/^Idle/);
+    const hushed = project([], 0, "qqq");
+    hushed.summary = { ...hushed.summary, variance: "quiet" };
+    const seen = tray(snapshotOf(idle, busy, waits, hushed));
+    expect(seen.names).toEqual(["bbb"]);
+    expect(seen.lines).toEqual(["work"]);
+    expect(seen.stillNames).toEqual(["aaa", "zzz"]);
+    expect(seen.stillLines).toContain("1 agent waiting on you");
+    expect(seen.toggle).toBe("1 quiet project");
+    expect(seen.quietNames).toEqual([]);
     expect(seen.status).toBe("1 agent working · 1 agent waiting on you");
   });
 
@@ -103,11 +113,11 @@ describe("an agent waiting on its own question is counted as waiting on the owne
     inLanguage("zh-Hans", () => {
       expect(agentsLine(one)).toBe("1 个 agent 在等你");
       expect(agentsLine(mixed)).toBe("1 个 agent 在工作 · 2 个 agent 在等你 · 2 个 agent 卡住了");
-      expect(tray(snapshotOf(project([asking(ONE)], 1))).lines).toEqual(["1 个 agent 在等你"]);
+      expect(tray(snapshotOf(project([asking(ONE)], 1))).stillLines).toEqual(["1 个 agent 在等你"]);
     });
     inLanguage("zh-Hant", () => {
-      expect(agentsLine(one)).toBe("1 個 AI 代理在等你");
-      expect(agentsLine(mixed)).toBe("1 個 AI 代理運作中 · 2 個 AI 代理在等你 · 2 個 AI 代理卡住了");
+      expect(agentsLine(one)).toBe("1 個 agent 在等你");
+      expect(agentsLine(mixed)).toBe("1 個 agent 運作中 · 2 個 agent 在等你 · 2 個 agent 卡住了");
     });
   });
 
@@ -121,7 +131,7 @@ describe("an agent waiting on its own question is counted as waiting on the owne
     const value = project([silent(ONE), asking(TWO)], 2);
     expect(agentCounts(value)).toEqual({ working: 0, stalled: 1, waiting: 1, idle: 0 });
     expect(sidebar(snapshotOf(value))).toBe("1 agent waiting on you · 1 agent stalled");
-    expect(tray(snapshotOf(value)).lines).toEqual(["1 agent waiting on you"]);
+    expect(tray(snapshotOf(value)).stillLines).toEqual(["1 agent waiting on you"]);
   });
 
   it("still says no agents are connected when none is", () => {

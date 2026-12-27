@@ -5,7 +5,6 @@ import { SnapshotStore } from "../api/store";
 import { detectMac, resetShortcutPlatform, shortcut } from "../state/shortcut";
 import { FakeClient, makeSnapshot } from "./fixtures";
 
-/** Stub the platform on the navigator instance; the prototype getters stay. */
 function stubPlatform(nav: { platform: string; userAgent: string }): void {
   for (const [key, value] of Object.entries(nav)) {
     Object.defineProperty(navigator, key, { value, configurable: true });
@@ -54,7 +53,7 @@ describe("shortcut labels", () => {
     resetShortcutPlatform();
     const client = new FakeClient(makeSnapshot());
     render(<App client={client} store={new SnapshotStore(client)} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     expect(document.querySelector(".search kbd")).toHaveTextContent(searchKey);
     expect(screen.getByRole("button", { name: new RegExp(startKey.replace(/[+\\]/g, "\\$&")) })).toBeInTheDocument();
   });

@@ -1,22 +1,3 @@
-//! How the index decodes one Vault line, and which rejected lines a newer
-//! version could still read.
-//!
-//! A line this version cannot decode for a reason a newer version could cure
-//! (an unknown kind, an unknown field, an unknown enum value, a newer event
-//! version) is kept as a *placeholder* row in `raw_events`: its canonical JSON,
-//! `status = 'quarantined'`, `reason = 'undecodable'`, with its source
-//! occurrences. It is never folded. The index records which decoder last
-//! committed (`decoder_version`, `decoder_generation` in `meta`); when that
-//! differs from the running binary, the next commit decodes the stored
-//! placeholders again (see `ingest::redecode_stored`). Every other rejection
-//! (corrupt JSON, a failed semantic rule, an oversized line) stays an
-//! `invalid_line` diagnostic exactly as before.
-//!
-//! The placeholders are the cheap path, not the guarantee: the list of
-//! curable rejections need not be complete. On the same version change the
-//! sources that have an `invalid_line` diagnostic are read again from the
-//! start, in the same ingest call (`ingest::reread_after`).
-
 use std::cell::RefCell;
 
 use rusqlite::Connection;
@@ -24,20 +5,13 @@ use rusqlite::Connection;
 use crate::error::{AgendarError, Result};
 use crate::model::{Event, EventId, Sha256, SourcePath, canonical_json, parse_event};
 
-/// The decoder of this binary. Wire changes ship in a release, and every
-/// release has its own version, so a changed version is the signal to read
-/// the placeholders again.
-pub const DECODER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DECODER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+w16");
 
 const MAX_SEQ: u64 = 9_007_199_254_740_991;
 
-/// Meta key: the decoder version of the last commit.
 pub const META_DECODER_VERSION: &str = "decoder_version";
-/// Meta key: the generation that commit wrote. A binary that predates the
-/// stamp bumps `generation` without it, which shows up as a mismatch.
 pub const META_DECODER_GENERATION: &str = "decoder_generation";
 
-/// The decoder version in effect on this thread.
 pub fn decoder_version() -> String {
     OLDER.with(|older| {
         older
@@ -47,8 +21,6 @@ pub fn decoder_version() -> String {
     })
 }
 
-/// A line kept for a newer version: the envelope columns `raw_events` needs
-/// and the canonical JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placeholder {
     pub id: EventId,
@@ -61,14 +33,12 @@ pub(crate) struct Placeholder {
     pub json: String,
 }
 
-/// What one line decodes to.
 pub(crate) enum LineOutcome {
     Event(Box<Event>),
     Deferred(Box<Placeholder>),
     Rejected(AgendarError),
 }
 
-/// Decode one complete line (with its terminator) read from `source`.
 pub(crate) fn decode_line_bytes(bytes: &[u8], source: &SourcePath) -> LineOutcome {
     match decode_event(bytes, source) {
         Ok(event) => LineOutcome::Event(Box::new(event)),
@@ -80,8 +50,6 @@ pub(crate) fn decode_line_bytes(bytes: &[u8], source: &SourcePath) -> LineOutcom
     }
 }
 
-/// `parse_event`, made stricter on this thread while a test simulates an
-/// older reader.
 pub(crate) fn decode_event(bytes: &[u8], source: &SourcePath) -> Result<Event> {
     let event = parse_event(bytes, source)?;
     OLDER.with(|older| match older.borrow().as_ref() {
@@ -90,8 +58,6 @@ pub(crate) fn decode_event(bytes: &[u8], source: &SourcePath) -> Result<Event> {
     })
 }
 
-/// A rejection a newer decoder could cure: the line is well-formed JSON and
-/// only names something this version does not know.
 fn curable(error: &AgendarError) -> bool {
     match error.detail() {
         Some(
@@ -110,7 +76,6 @@ fn curable(error: &AgendarError) -> bool {
     }
 }
 
-/// The envelope columns of a curable line, or `None` when they are missing.
 fn placeholder(bytes: &[u8]) -> Option<Placeholder> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -142,23 +107,15 @@ fn placeholder(bytes: &[u8]) -> Option<Placeholder> {
     })
 }
 
-/// The envelope id of a line, best effort (`None` unless the line is JSON
-/// with a valid `id`).
 pub(crate) fn envelope_id(bytes: &[u8]) -> Option<EventId> {
     let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     EventId::parse(value.get("id")?.as_str()?).ok()
 }
 
-/// Why the last commit's decoding may be out of date. On either change the
-/// placeholders are decoded again and the files with rejected lines are read
-/// again: `curable` need not be complete for an upgrade to catch up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Redecode {
-    /// This decoder made the last commit.
     Current,
-    /// Another stamped decoder made it.
     Stored,
-    /// A binary without the stamp committed (or none ever did).
     Legacy,
 }
 
@@ -174,8 +131,6 @@ pub(crate) fn redecode_due(connection: &Connection) -> Result<Redecode> {
     })
 }
 
-/// The stored source cursor, unless the stored decoding is out of date: then
-/// the index is not current for this binary and the caller must commit.
 pub(crate) fn current_cursor(connection: &Connection) -> Result<Option<Sha256>> {
     if redecode_due(connection)? != Redecode::Current {
         return Ok(None);
@@ -188,12 +143,6 @@ thread_local! {
     static OLDER: RefCell<Option<OlderReader>> = const { RefCell::new(None) };
 }
 
-/// Test support: an older reader, simulated on the calling thread. It reports
-/// `version` as its decoder version and rejects, the way the real decoder
-/// rejects what it does not know, every event of `unknown_kinds` and every
-/// event whose body carries one of `unknown_body_fields` (`(kind, field)`).
-/// Events of `rejected_kinds` fail a rule instead: a rejection that is not
-/// curable, so the line is not kept. It can only make decoding stricter.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct OlderReader {
@@ -201,6 +150,7 @@ pub struct OlderReader {
     pub unknown_kinds: Vec<String>,
     pub unknown_body_fields: Vec<(String, String)>,
     pub rejected_kinds: Vec<String>,
+    pub unknown_artifact_kinds: Vec<String>,
 }
 
 impl OlderReader {
@@ -221,6 +171,24 @@ impl OlderReader {
             ));
         }
         let value = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
+        let artifact_kinds = value["body"]["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|artifact| artifact["kind"].as_str());
+        for artifact_kind in artifact_kinds {
+            if self
+                .unknown_artifact_kinds
+                .iter()
+                .any(|unknown| unknown == artifact_kind)
+            {
+                return Err(AgendarError::validation_at(
+                    "/body",
+                    "invalid_body",
+                    format!("Invalid {kind} body: unknown variant `{artifact_kind}`."),
+                ));
+            }
+        }
         for (field_kind, field) in &self.unknown_body_fields {
             if field_kind == kind && value["body"].get(field).is_some() {
                 return Err(AgendarError::validation_at(
@@ -234,7 +202,6 @@ impl OlderReader {
     }
 }
 
-/// Restores the real decoder on this thread when dropped.
 #[doc(hidden)]
 pub struct OlderReaderGuard(());
 
@@ -244,7 +211,6 @@ impl Drop for OlderReaderGuard {
     }
 }
 
-/// Simulate `reader` on this thread until the guard drops.
 #[doc(hidden)]
 pub fn simulate_older_reader(reader: OlderReader) -> OlderReaderGuard {
     OLDER.with(|older| *older.borrow_mut() = Some(reader));

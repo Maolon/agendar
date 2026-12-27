@@ -1,21 +1,9 @@
-/**
- * Shared answer-action state for one surface.
- *
- * The keyboard handler, the decision view and the receipt editor all read the
- * same authoritative guard: the stricter of the client-derived card risk and
- * the guard the backend returned from `prepare_answer`. A token, the request
- * payload and the edited criteria live here so a retry can re-send an immutable
- * request under the same request ID and so drafts cannot
- * leak between asks.
- */
-
 import { tx } from "../i18n";
 import { shortcut } from "./shortcut";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { errorCode, isApiError, type AgendarClient } from "../api/client";
 import {
-  cardRisk,
-  guardFor as clientGuardFor,
+  decisionGuard,
   isRecommendation,
   newRequestId,
   OWN_OPTION,
@@ -31,7 +19,6 @@ import type {
 
 const GUARD_ORDER: Record<Guard, number> = { easy: 0, choose: 1, confirm: 2 };
 
-/** The stricter of the client-derived and the backend-prepared guard. */
 export function stricterGuard(client: Guard, prepared: Guard | null | undefined): Guard {
   if (!prepared || GUARD_ORDER[prepared] <= GUARD_ORDER[client]) return client;
   return prepared;
@@ -52,21 +39,18 @@ export interface AnswerConfirm {
 }
 
 export interface AnswerState {
-  /** Ask whose backend guard and edited criteria this state belongs to. */
   ask: string | null;
-  /** Backend-prepared guard retained for `ask`; never weaker than the card. */
   preparedGuard: Guard | null;
   pending: boolean;
   error: AnswerError | null;
   confirm: AnswerConfirm | null;
-  /** Edited done-when drafts, isolated per ask id. */
   criteria: Readonly<Record<string, Criterion[] | undefined>>;
+  answered: { ask: string; revision: string } | null;
 }
 
 export interface AnswerSubmitInput {
   decision: DecisionState;
   option: DecisionOption;
-  /** The human's own words when `option` is the reserved `own`. */
   ownAnswer?: string;
   explicit: boolean;
   source: SubmitSource;
@@ -87,9 +71,7 @@ interface Reservation {
   ask: string;
   revision: string;
   option: string;
-  /** The own-words text baked into the token, for option `own`. */
   own?: string;
-  /** Signature of the edited criteria that were baked into `request`. */
   criteria: string;
   label: string;
   expiresAt: string;
@@ -103,6 +85,7 @@ const INITIAL: AnswerState = {
   error: null,
   confirm: null,
   criteria: {},
+  answered: null,
 };
 
 function criteriaSignature(criteria: Criterion[] | undefined): string {
@@ -126,11 +109,6 @@ export function staleHint(code: string): string | undefined {
   }
 }
 
-/**
- * One answer action per surface. It never commits optimistically: a receipt
- * exists only after `answer_decision` resolves, and the row disappears only
- * when the refreshed snapshot says so.
- */
 export class AnswerAction {
   private state: AnswerState = INITIAL;
   private readonly listeners = new Set<() => void>();
@@ -161,16 +139,14 @@ export class AnswerAction {
     for (const listener of this.listeners) listener();
   }
 
-  /** Effective guard: the backend may only ever make a card stricter. */
   guard = (decision: DecisionState): Guard => {
     const prepared = this.state.ask === decision.id ? this.state.preparedGuard : null;
-    return stricterGuard(clientGuardFor(cardRisk(decision.card)), prepared);
+    return stricterGuard(decisionGuard(decision), prepared);
   };
 
   criteria = (decision: DecisionState): Criterion[] =>
     this.state.criteria[decision.id] ?? decision.card.done_when;
 
-  /** A deliberate edit of the criteria is a new action: disarm the token. */
   setCriteria = (ask: string, next: Criterion[] | null): void => {
     this.disarm(ask);
     const criteria = { ...this.state.criteria };
@@ -179,7 +155,6 @@ export class AnswerAction {
     this.set({ criteria });
   };
 
-  /** Changing the option or the revision invalidates the prepared token. */
   invalidate = (ask: string): void => {
     this.disarm(ask);
   };
@@ -189,26 +164,25 @@ export class AnswerAction {
     this.set({ error: null });
   };
 
-  /** Selection changed to another ask: drafts stay, tokens and guards do not. */
   askChanged = (ask: string | null): void => {
     if (this.state.ask === ask) return;
     this.reservation = null;
     this.clearExpiry();
-    this.set({ ask, preparedGuard: null, confirm: null, error: null });
+    this.set({ ask, preparedGuard: null, confirm: null, error: null, answered: null });
   };
 
-  /** A decision revision change disarms the prepared token, never the guard. */
+  isAnswered = (decision: DecisionState): boolean =>
+    this.state.answered?.ask === decision.id &&
+    this.state.answered.revision === decision.revision;
+
   revisionChanged = (ask: string, revision: string): void => {
+    const answered = this.state.answered;
+    if (answered?.ask === ask && answered.revision !== revision) this.set({ answered: null });
     if (!this.reservation || this.reservation.ask !== ask) return;
     if (this.reservation.revision === revision) return;
     this.disarm(ask);
   };
 
-  /**
-   * Plain-Enter eligibility for one resolved guard. Deliberately ignores the
-   * `pending`/`confirm` state so the post-preparation re-check can reuse the
-   * same rule without disabling every submission while this action is running.
-   */
   private plainEnterAllowed(
     decision: DecisionState,
     option: DecisionOption,
@@ -222,20 +196,19 @@ export class AnswerAction {
     );
   }
 
-  /** Plain Enter is only ever the guarded shortcut for the current easy recommendation. */
   canPlainEnter = (
     decision: DecisionState | undefined,
     option: DecisionOption | undefined,
   ): boolean => {
     if (!decision || !option) return false;
-    if (this.state.pending || this.state.confirm) return false;
+    if (this.state.pending || this.state.confirm || this.isAnswered(decision)) return false;
     return this.plainEnterAllowed(decision, option, this.guard(decision));
   };
 
   async submit(input: AnswerSubmitInput): Promise<void> {
     const { decision, option, explicit, source, enabled = true } = input;
     const own = option.id === OWN_OPTION ? (input.ownAnswer ?? "").trim() : undefined;
-    if (this.inflight) return;
+    if (this.inflight || this.isAnswered(decision)) return;
     if (!enabled) {
       this.set({
         error: {
@@ -258,7 +231,6 @@ export class AnswerAction {
       return;
     }
     if (source === "enter" && !this.canPlainEnter(decision, option)) {
-      // Plain Enter never submits a costed, escalated or non-recommended card.
       return;
     }
 
@@ -304,13 +276,11 @@ export class AnswerAction {
             ...(option.eta ? { expected_eta: option.eta } : {}),
           },
         };
-        // Retain the complete immutable request before any commit attempt.
         this.reservation = reservation;
       }
 
       const effective = this.guard(decision);
       if (effective !== "easy" && !explicit) {
-        // The backend escalated above the card; an implicit default is not a choice.
         this.armExpiry(reservation);
         this.set({
           pending: false,
@@ -322,9 +292,6 @@ export class AnswerAction {
         return;
       }
       if (source === "enter" && !this.plainEnterAllowed(decision, option, effective)) {
-        // The backend tightened the guard after the source was checked: plain
-        // Enter stays inert even when the recommendation was already selected.
-        // The prepared transaction is retained for a deliberate submit.
         this.armExpiry(reservation);
         this.set({
           pending: false,
@@ -336,7 +303,6 @@ export class AnswerAction {
         return;
       }
       if (effective === "confirm" && this.state.confirm?.token !== reservation.request.token) {
-        // Arm the echoed confirmation; only a second deliberate step commits.
         this.armExpiry(reservation);
         this.set({
           pending: false,
@@ -353,7 +319,12 @@ export class AnswerAction {
       const data = await this.client.answerDecision(reservation.request);
       this.reservation = null;
       this.clearExpiry();
-      this.set({ pending: false, confirm: null, error: null });
+      this.set({
+        pending: false,
+        confirm: null,
+        error: null,
+        answered: { ask: decision.id, revision: decision.revision },
+      });
       this.handlers.current?.onAnswered(data);
     } catch (cause) {
       const code = errorCode(cause);

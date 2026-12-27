@@ -1,6 +1,3 @@
-//! `agendar prune`: the usage and reclaimable listing. It lists; it never
-//! deletes and never writes to the Vault.
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -19,8 +16,6 @@ fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write json");
 }
 
-/// A project with one delivery (a transcript demo and one criterion's
-/// evidence) and one attachment no event cites.
 fn delivered() -> CliEnv {
     let mut env = CliEnv::new(PROJECT);
     env.init();
@@ -116,7 +111,6 @@ fn delivered() -> CliEnv {
     env
 }
 
-/// `prune` without `--project`: every project.
 fn prune_all(env: &CliEnv, extra: &[&str]) -> Value {
     let mut command = env.command();
     command
@@ -129,7 +123,6 @@ fn prune_all(env: &CliEnv, extra: &[&str]) -> Value {
     expect_success(&command.output().expect("run agendar"), "prune")
 }
 
-/// The operator archives the project (an app action, not an agent command).
 fn archive(env: &CliEnv) {
     let service = env.service();
     let project = ProjectSlug::parse(PROJECT).expect("project");
@@ -150,7 +143,6 @@ fn archive(env: &CliEnv) {
         .expect("archive");
 }
 
-/// Every file below `root`: relative path to bytes.
 fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(directory).expect("read dir").flatten() {
@@ -196,7 +188,6 @@ fn prune_lists_usage_and_what_an_archived_project_could_free() {
     assert_eq!(project["title"], "Delivery");
     assert_eq!(project["archived"], false);
 
-    // "demo transcript\n" 16, "aggregate: passed\n" 18, "nobody cites this\n" 18.
     assert_eq!(
         project["attachments"],
         json!({"count": 3, "bytes": 52, "local_bytes": 52})
@@ -222,7 +213,6 @@ fn prune_lists_usage_and_what_an_archived_project_could_free() {
     assert_eq!(project["total_bytes"], event_bytes + 52);
     assert_eq!(data["total"]["total_bytes"], event_bytes + 52);
 
-    // A live project: its delivery is current, so both attachments are kept.
     let kept = blobs_with(project, "kept");
     assert_eq!(kept.len(), 2);
     assert!(kept.iter().all(|blob| blob["reason"] == "current_delivery"));
@@ -234,7 +224,6 @@ fn prune_lists_usage_and_what_an_archived_project_could_free() {
         assert!(path.is_file(), "listed blob exists: {}", path.display());
     }
 
-    // Archived: the delivery's attachments could go; the stray is still only listed.
     archive(&env);
     let listed = expect_success(&env.run(&["prune"]), "prune");
     let project = &listed["data"]["projects"][0];
@@ -261,7 +250,6 @@ fn prune_lists_usage_and_what_an_archived_project_could_free() {
     );
     assert_eq!(blobs_with(project, "unreferenced").len(), 1);
 
-    // An unknown project is an error, not an empty listing.
     let mut command = env.command();
     command
         .arg("--vault")
@@ -289,7 +277,6 @@ fn prune_deletes_nothing_and_leaves_the_vault_byte_identical() {
     prune_all(&env, &["--cached"]);
     assert_eq!(tree(&env.vault), before, "prune must not change the Vault");
 
-    // There is nothing to delete with: no flag, no subcommand.
     for flag in ["--delete", "--yes", "--apply", "--force"] {
         let output = env.run(&["prune", flag]);
         assert_ne!(output.status.code(), Some(0), "{flag} must not be accepted");

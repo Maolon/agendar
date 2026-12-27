@@ -1,0 +1,237 @@
+{
+  "format": "agendar-plugin-vocab/1",
+  "api": 1,
+  "slot": "studio.actors",
+  "slotMajor": 1,
+  "postures": [
+    {
+      "name": "stand",
+      "status": "v1-frozen"
+    },
+    {
+      "name": "sit",
+      "status": "v1-frozen"
+    }
+  ],
+  "facings": [
+    {
+      "name": "up",
+      "status": "v1-frozen"
+    },
+    {
+      "name": "down",
+      "status": "v1-frozen"
+    },
+    {
+      "name": "left",
+      "status": "v1-frozen"
+    },
+    {
+      "name": "right",
+      "status": "v1-frozen"
+    }
+  ],
+  "clips": [
+    {
+      "name": "idle",
+      "status": "may-grow"
+    },
+    {
+      "name": "chat",
+      "status": "may-grow"
+    },
+    {
+      "name": "walk",
+      "status": "may-grow"
+    },
+    {
+      "name": "sit_work",
+      "status": "may-grow"
+    },
+    {
+      "name": "sit_idle",
+      "status": "may-grow"
+    },
+    {
+      "name": "sit_chat",
+      "status": "may-grow"
+    },
+    {
+      "name": "tea",
+      "status": "may-grow"
+    },
+    {
+      "name": "read",
+      "status": "may-grow"
+    },
+    {
+      "name": "browse",
+      "status": "may-grow"
+    },
+    {
+      "name": "gaze",
+      "status": "may-grow"
+    },
+    {
+      "name": "alert",
+      "status": "may-grow"
+    },
+    {
+      "name": "wave",
+      "status": "may-grow"
+    },
+    {
+      "name": "jump",
+      "status": "may-grow"
+    }
+  ],
+  "events": [
+    {
+      "name": "tea_steam",
+      "status": "may-grow",
+      "fx": "steam",
+      "defaultSocket": "mouth"
+    },
+    {
+      "name": "steam",
+      "status": "may-grow",
+      "fx": "steam",
+      "defaultSocket": "mouth"
+    },
+    {
+      "name": "footstep",
+      "status": "may-grow",
+      "fx": "dust",
+      "defaultSocket": "feet"
+    },
+    {
+      "name": "step",
+      "status": "may-grow",
+      "fx": "dust",
+      "defaultSocket": "feet"
+    },
+    {
+      "name": "dust",
+      "status": "may-grow",
+      "fx": "dust",
+      "defaultSocket": "feet"
+    },
+    {
+      "name": "sparkle",
+      "status": "may-grow",
+      "fx": "glint",
+      "defaultSocket": "head_top"
+    },
+    {
+      "name": "glint",
+      "status": "may-grow",
+      "fx": "glint",
+      "defaultSocket": "head_top"
+    },
+    {
+      "name": "star",
+      "status": "may-grow",
+      "fx": "glint",
+      "defaultSocket": "head_top"
+    }
+  ],
+  "sockets": [
+    {
+      "name": "hand_r",
+      "status": "may-grow"
+    },
+    {
+      "name": "hand_l",
+      "status": "may-grow"
+    },
+    {
+      "name": "head_top",
+      "status": "may-grow"
+    },
+    {
+      "name": "mouth",
+      "status": "may-grow"
+    },
+    {
+      "name": "back",
+      "status": "may-grow"
+    },
+    {
+      "name": "feet",
+      "status": "may-grow"
+    },
+    {
+      "name": "bubble",
+      "status": "may-grow"
+    }
+  ],
+  "props": [],
+  "rigKeys": [
+    {
+      "name": "claude_code",
+      "status": "may-grow",
+      "kind": "character+harness"
+    },
+    {
+      "name": "codex",
+      "status": "may-grow",
+      "kind": "character+harness"
+    },
+    {
+      "name": "dsh",
+      "status": "may-grow",
+      "kind": "character+harness"
+    },
+    {
+      "name": "gemini",
+      "status": "may-grow",
+      "kind": "character+harness"
+    },
+    {
+      "name": "agy",
+      "status": "may-grow",
+      "kind": "character+harness"
+    },
+    {
+      "name": "generic",
+      "status": "may-grow",
+      "kind": "harness"
+    },
+    {
+      "name": "pi",
+      "status": "may-grow",
+      "kind": "harness"
+    },
+    {
+      "name": "herdr",
+      "status": "may-grow",
+      "kind": "harness"
+    },
+    {
+      "name": "opencode",
+      "status": "may-grow",
+      "kind": "harness"
+    },
+    {
+      "name": "cursor",
+      "status": "may-grow",
+      "kind": "harness"
+    },
+    {
+      "name": "default",
+      "status": "may-grow",
+      "kind": "special"
+    },
+    {
+      "name": "fallback",
+      "status": "may-grow",
+      "kind": "special"
+    }
+  ],
+  "rigPrecedence": [
+    "character",
+    "harness",
+    "default",
+    "fallback"
+  ]
+}

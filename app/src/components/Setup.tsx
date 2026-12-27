@@ -21,28 +21,18 @@ import { AppLogo } from "./BrandMark";
 import { Fold } from "./Fold";
 import { Icon } from "./Icon";
 import { ConnectFooter, ConnectStep, ReadyFooter, ReadyStep } from "./SetupSteps";
+import { useSkillStatus } from "./SkillControl";
 
 export interface SetupProps {
-  /** Config revision from the native shell; undefined disables the Vault step. */
   configRevision: string | undefined;
-  /** Local preferences revision for the optional notification choice. */
   preferencesRevision: string | undefined;
-  /**
-   * Stored Agendar consent from preferences. Omit when preferences have not
-   * been read; that is not verified, and it is not treated as off.
-   */
   notificationsConsent?: boolean;
-  /** OS permission from the snapshot. Omit when the snapshot has not been read. */
   notificationPermission?: NotificationPermission;
-  /** Whether the app snapshot has loaded; Open Agendar waits for it. */
   ready?: boolean;
-  /** Vault folder already configured in this session: resume at the optional step. */
   resumeVaultPath?: string;
   onConfigured?: (data: ConfigureVaultData, folder: string) => void;
   onPreferences?: (preferences: Preferences) => void;
-  /** Ask the native shell for fresh state, e.g. after a stale revision. */
   onRefresh?: () => void;
-  /** Leave setup and open Agendar, with the truthful connection summary. */
   onOpen?: (summary: SetupSummary) => void;
 }
 
@@ -52,12 +42,6 @@ const PATH_ID = "setup-vault-path";
 const HINT_ID = "setup-vault-hint";
 const ERROR_ID = "setup-vault-error";
 
-/**
- * First-run setup in two steps. Step 1 is required: choose the shared data
- * folder (the Vault) and create or open it with its own explicit button, which
- * is the consent for `configure_vault`. Step 2 is optional: each connection is
- * reviewed and installed separately, and notifications never gate step 1.
- */
 export function Setup({
   configRevision,
   preferencesRevision,
@@ -81,7 +65,6 @@ export function Setup({
   const [submitting, setSubmitting] = useState(false);
   const [problem, setProblem] = useState<Failure | null>(null);
   const [vaultPath, setVaultPath] = useState(resumeVaultPath ?? "");
-  /** Config revision the backend rejected. The button waits for a newer one. */
   const [rejectedRevision, setRejectedRevision] = useState<string | null>(null);
   const pathField = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -90,6 +73,7 @@ export function Setup({
 
   const connecting = stage !== "vault";
   const cli = useInstallTool(client, "path_link", connecting);
+  const skill = useSkillStatus(client, connecting);
   const notifications = useNotificationChoice(client, {
     revision: preferencesRevision,
     consent: notificationsConsent,
@@ -101,17 +85,14 @@ export function Setup({
     commandLine: cli.detection,
     notifications: notifications.detection,
   };
-  const busy = [cli.action, notifications.action].some(
-    (action) => action.status === "pending",
-  );
+  const busy =
+    skill.busy ||
+    [cli.action, notifications.action].some((action) => action.status === "pending");
 
-  // A new step moves focus to its heading so the change is announced.
   useEffect(() => {
     heading.current?.focus();
   }, [stage]);
 
-  // Read-only, native allowlisted suggestions. Manual entry remains available
-  // while detection runs and when no provider can be detected.
   useEffect(() => {
     if (stage !== "vault") return;
     let cancelled = false;
@@ -357,11 +338,17 @@ export function Setup({
               vaultPath={vaultPath}
               headingRef={heading}
               cli={cli}
+              skill={skill}
               notifications={notifications}
             />
           ) : null}
           {stage === "ready" ? (
-            <ReadyStep vaultPath={vaultPath} headingRef={heading} summary={summary} />
+            <ReadyStep
+              vaultPath={vaultPath}
+              headingRef={heading}
+              summary={summary}
+              skillInstalled={skill.installed}
+            />
           ) : null}
         </main>
       </div>

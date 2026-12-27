@@ -1,11 +1,3 @@
-//! The usage listing: what each project holds and what a cleanup could free.
-//!
-//! One world built from explicit events: an archived project (deliveries, a
-//! transcript also published as a report, an icon) and a live one (a delivery
-//! superseded 60 days ago, one superseded 20 days ago, the current one, a
-//! decision image, a file no event cites, a file that is not on this
-//! computer and one that has not synced yet).
-
 mod support;
 
 use std::collections::BTreeMap;
@@ -138,20 +130,18 @@ fn screenshot(tag: u8, bytes: u64) -> Value {
     json!({"kind": "screenshot", "body": {"blob": blob(tag, "png", bytes), "alt": "The screen"}})
 }
 
-// Blob tags. Archived project:
-const ICON: u8 = 0x01; // 10 bytes
-const SHOT: u8 = 0x02; // 100
-const VIDEO: u8 = 0x03; // 1000
-const POSTER: u8 = 0x04; // 50
-const TRANSCRIPT: u8 = 0x05; // 20, also a published report
-// Live project:
-const FIRST: u8 = 0x11; // 300, delivery superseded 60 days ago; not on this computer
-const SECOND: u8 = 0x12; // 400, delivery superseded 20 days ago
-const THIRD: u8 = 0x13; // 500, the current delivery; not synced yet
-const SHARED: u8 = 0x14; // 70, in the first and the current delivery
-const OPTION: u8 = 0x15; // 30, a decision option image
-const CHECKED: u8 = 0x16; // 21, evidence on a progress event
-const STRAY: u8 = 0x17; // 999, no event cites it
+const ICON: u8 = 0x01;
+const SHOT: u8 = 0x02;
+const VIDEO: u8 = 0x03;
+const POSTER: u8 = 0x04;
+const TRANSCRIPT: u8 = 0x05;
+const FIRST: u8 = 0x11;
+const SECOND: u8 = 0x12;
+const THIRD: u8 = 0x13;
+const SHARED: u8 = 0x14;
+const OPTION: u8 = 0x15;
+const CHECKED: u8 = 0x16;
+const STRAY: u8 = 0x17;
 
 fn world() -> World {
     let mut world = World {
@@ -259,7 +249,6 @@ fn present(tag: u8, ext: &str, bytes: u64, local: bool) -> BlobFile {
     }
 }
 
-/// The files as a host would list them.
 fn files() -> BTreeMap<ProjectSlug, ProjectFiles> {
     BTreeMap::from([
         (
@@ -282,10 +271,8 @@ fn files() -> BTreeMap<ProjectSlug, ProjectFiles> {
                 event_bytes: 3000,
                 event_local_bytes: 3000,
                 blobs: vec![
-                    // Evicted: the size is known, the content is elsewhere.
                     present(FIRST, "png", 300, false),
                     present(SECOND, "png", 400, true),
-                    // THIRD has not synced: no file at all.
                     present(SHARED, "png", 70, true),
                     present(OPTION, "png", 30, true),
                     present(CHECKED, "txt", 21, true),
@@ -335,7 +322,6 @@ fn an_archived_project_frees_its_delivery_attachments_and_keeps_the_rest() {
     assert_eq!(old.numbers.event_bytes, 2000);
     assert_eq!(old.numbers.attachments, tally(5, 1180, 1180));
     assert_eq!(old.numbers.total_bytes, 3180);
-    // The screenshot, the recording and its poster.
     assert_eq!(old.numbers.reclaimable, tally(3, 1150, 1150));
     assert_eq!(old.numbers.superseded, Tally::default());
     assert_eq!(old.numbers.unreferenced, Tally::default());
@@ -350,8 +336,6 @@ fn an_archived_project_frees_its_delivery_attachments_and_keeps_the_rest() {
         format!("projects/old/{HOST}/blobs/{}", file_name(VIDEO, "mp4"))
     );
 
-    // The transcript is a demo and a published report: the report keeps it,
-    // and it counts once.
     let transcript = find(old, TRANSCRIPT);
     assert_eq!(transcript.status, BlobStatus::Kept);
     assert_eq!(transcript.reason, BlobReason::Report);
@@ -387,22 +371,18 @@ fn a_live_project_frees_nothing_and_shows_old_superseded_work_beside_it() {
     assert!(!live.archived);
     assert_eq!(live.numbers.reclaimable, Tally::default());
 
-    // Superseded 60 days ago, and no other referrer: the second line. Its
-    // file is not on this computer, so it frees nothing here.
     let first = find(live, FIRST);
     assert_eq!(first.status, BlobStatus::Superseded);
     assert_eq!(first.reason, BlobReason::SupersededDelivery);
     assert_eq!((first.bytes, first.local_bytes), (300, 0));
     assert_eq!(live.numbers.superseded, tally(1, 300, 0));
 
-    // Superseded, but only 20 days old.
     let second = find(live, SECOND);
     assert_eq!(
         (second.status, second.reason),
         (BlobStatus::Kept, BlobReason::SupersededRecently)
     );
 
-    // The current delivery; its file has not synced yet.
     let third = find(live, THIRD);
     assert_eq!(
         (third.status, third.reason),
@@ -410,7 +390,6 @@ fn a_live_project_frees_nothing_and_shows_old_superseded_work_beside_it() {
     );
     assert_eq!((third.bytes, third.local_bytes), (500, 0));
 
-    // In the old superseded delivery and in the current one: kept, once.
     let shared = find(live, SHARED);
     assert_eq!(
         (shared.status, shared.reason),
@@ -429,7 +408,6 @@ fn a_live_project_frees_nothing_and_shows_old_superseded_work_beside_it() {
         (BlobStatus::Kept, BlobReason::Evidence)
     );
 
-    // The file no event cites is listed on its own line.
     let stray = find(live, STRAY);
     assert_eq!(
         (stray.status, stray.reason),
@@ -438,7 +416,6 @@ fn a_live_project_frees_nothing_and_shows_old_superseded_work_beside_it() {
     assert!(stray.referrers.is_empty());
     assert_eq!(live.numbers.unreferenced, tally(1, 999, 999));
 
-    // 300 + 400 + 500 + 70 + 30 + 21 referenced, 999 not.
     assert_eq!(
         live.numbers.attachments,
         tally(7, 2320, 400 + 70 + 30 + 21 + 999)
@@ -466,7 +443,6 @@ fn the_thirty_days_are_event_time_and_strict() {
         project(&usage, LIVE).numbers.superseded.count
     };
     assert_eq!(SUPERSEDED_AFTER_S, 30 * DAY);
-    // The second delivery was made on day 40 and superseded on day 55.
     assert_eq!(superseded(60, 0), 1);
     assert_eq!(
         superseded(70, 0),
@@ -480,7 +456,6 @@ fn the_thirty_days_are_event_time_and_strict() {
 fn the_totals_add_up_and_one_project_can_be_asked_for() {
     let usage = measure(&world(), None);
     assert_eq!(usage.superseded_after_days, 30);
-    // Largest first.
     let order: Vec<&str> = usage
         .projects
         .iter()
@@ -535,7 +510,6 @@ fn the_media_check_and_the_listing_read_the_same_references() {
             assert_eq!(cited.is_empty(), listed.status == BlobStatus::Unreferenced);
             for blob in &cited {
                 assert!(blob_referenced(&world.events, &project.project, blob, true));
-                // Reports are served on their own path only.
                 let only_reports = listed
                     .referrers
                     .iter()
@@ -547,7 +521,6 @@ fn the_media_check_and_the_listing_read_the_same_references() {
             }
         }
     }
-    // A blob of one project is never referenced in the other.
     let mut shot = None;
     for event in &world.events {
         visit_event_blobs(event, &mut |_, blob| {
@@ -575,14 +548,12 @@ fn listing_the_vault_reads_names_and_sizes_only() {
     std::fs::write(host.join("operator.jsonl"), vec![b'x'; 40]).expect("segment");
     std::fs::write(host.join("operator.2.jsonl"), vec![b'x'; 2]).expect("segment");
     std::fs::write(blobs.join(file_name(SECOND, "png")), vec![0_u8; 400]).expect("blob");
-    // An iCloud stub stands for a blob that is not on this computer.
     std::fs::write(
         blobs.join(format!(".{}.icloud", file_name(FIRST, "png"))),
         b"stub",
     )
     .expect("stub");
     std::fs::write(blobs.join(".DS_Store"), b"finder").expect("hidden");
-    // A folder that is not a project or a host is not measured.
     std::fs::create_dir_all(vault.root().join("projects").join("Not A Slug")).expect("stray dir");
     std::fs::create_dir_all(vault.root().join("projects").join(LIVE).join("notes"))
         .expect("stray dir");
@@ -598,4 +569,58 @@ fn listing_the_vault_reads_names_and_sizes_only() {
             present(SECOND, "png", 400, true)
         ]
     );
+}
+
+#[test]
+fn a_deleted_thread_frees_the_images_only_it_carries() {
+    const GONE: u8 = 0x21;
+    const BOTH: u8 = 0x22;
+    let mut world = world();
+    let image = |tag: u8| json!({"blob": blob(tag, "png", 40)});
+    let doomed = world.push(
+        LIVE,
+        true,
+        10,
+        "mail.posted",
+        json!({}),
+        json!({"author": {"role": "human"}, "subject": "Bug", "body": "See",
+               "attachments": [image(GONE), image(BOTH)]}),
+    );
+    world.push(
+        LIVE,
+        true,
+        10,
+        "mail.posted",
+        json!({}),
+        json!({"author": {"role": "human"}, "subject": "Keep", "body": "Same shot",
+               "attachments": [image(BOTH)]}),
+    );
+    world.push(
+        LIVE,
+        true,
+        11,
+        "mail.archived",
+        json!({"causes": [doomed]}),
+        json!({"thread_id": doomed, "archived": true}),
+    );
+    let before = measure(&world, Some(&slug(LIVE)));
+    assert_eq!(
+        find(project(&before, LIVE), GONE).status,
+        BlobStatus::Kept,
+        "archived is not deleted"
+    );
+    world.push(
+        LIVE,
+        true,
+        12,
+        "mail.deleted",
+        json!({"causes": [doomed]}),
+        json!({"thread_id": doomed}),
+    );
+    let usage = measure(&world, Some(&slug(LIVE)));
+    let live = project(&usage, LIVE);
+    let gone = find(live, GONE);
+    assert_eq!(gone.status, BlobStatus::Reclaimable);
+    assert_eq!(gone.reason, BlobReason::DeletedThread);
+    assert_eq!(find(live, BOTH).status, BlobStatus::Kept);
 }

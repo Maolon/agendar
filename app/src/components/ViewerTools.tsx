@@ -5,10 +5,8 @@ import { shortcut, type Shortcut } from "../state/shortcut";
 import { Icon, type IconName } from "./Icon";
 import type { Tool } from "./ImageViewport";
 
-/** Toolbar and list buttons keep focus on the stage when clicked, so its keys keep working. */
 const keepFocus = (event: SyntheticEvent) => event.preventDefault();
 
-/** "Zoom in (⌘+)": the tool's name and its shortcut on this platform. */
 export function toolTip(label: string, key?: Shortcut): string {
   return key ? `${label} (${shortcut(key)})` : label;
 }
@@ -21,7 +19,6 @@ interface ToolButton {
   text?: string;
   pressed?: boolean;
   disabled?: boolean;
-  /** Tooltip instead of the label and shortcut (a disabled tool's reason). */
   tip?: string;
   onClick: () => void;
 }
@@ -29,9 +26,9 @@ interface ToolButton {
 export interface ToolbarProps {
   tool: Tool;
   onTool: (tool: Tool) => void;
-  /** Mark: absent, available, or disabled with a reason. */
   mark: { disabled: boolean; reason?: string } | null;
   percent: number | null;
+  zoomLabel?: ReactNode;
   fitted: boolean;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -41,10 +38,6 @@ export interface ToolbarProps {
   whole: { disabled: boolean; onClick: () => void } | null;
 }
 
-/**
- * The viewer's side toolbar: tools, zoom and undo. A vertical toolbar with
- * one tab stop; ↑/↓ move between its buttons.
- */
 export function ViewerToolbar(props: ToolbarProps) {
   const { tool, onTool, mark, percent, fitted, history, whole } = props;
   const groups: ToolButton[][] = [
@@ -140,7 +133,6 @@ export function ViewerToolbar(props: ToolbarProps) {
         aria-keyshortcuts={button.shortcut ? ariaKeys(button.shortcut) : undefined}
         aria-pressed={button.pressed === undefined ? undefined : button.pressed}
         title={tip}
-        // A disabled tool with a reason stays hoverable so its tooltip shows.
         disabled={button.disabled && !button.tip}
         aria-disabled={button.disabled && button.tip ? true : undefined}
         onMouseDown={keepFocus}
@@ -161,7 +153,7 @@ export function ViewerToolbar(props: ToolbarProps) {
               {render(button)}
               {button.key === "in" ? (
                 <output className="mv-zoom-pct" aria-label={tx("vt.zoom")}>
-                  {percent === null ? "–" : `${percent}%`}
+                  {props.zoomLabel ?? (percent === null ? "–" : `${percent}%`)}
                 </output>
               ) : null}
             </Fragment>
@@ -172,7 +164,6 @@ export function ViewerToolbar(props: ToolbarProps) {
   );
 }
 
-/** `aria-keyshortcuts` spelling of a shortcut (both modifier keys accepted). */
 function ariaKeys(key: Shortcut): string {
   const plain: Partial<Record<Shortcut, string>> = { m: "M", h: "H" };
   if (plain[key]) return plain[key]!;
@@ -182,11 +173,6 @@ function ariaKeys(key: Shortcut): string {
   return `Meta+${shift}${name} Control+${shift}${name}`;
 }
 
-/**
- * The comments on this image, at the viewer's right edge: page-wide number,
- * text and ×. Hovering a row lights its area; clicking it brings the area
- * into view and selects it.
- */
 export function CommentRail({
   pins,
   editable,

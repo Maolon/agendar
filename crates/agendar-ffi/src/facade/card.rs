@@ -1,9 +1,8 @@
-//! Contract v1: the decision card of one ask.
 #![forbid(unsafe_code)]
 
 use agendar_core::board::finished;
 use agendar_core::guard::{
-    Guard as CoreGuard, decision_revision, effective_risk, find_decision, guard_for,
+    Guard as CoreGuard, answer_guard, decision_revision, effective_risk, find_decision,
 };
 use agendar_core::model::{
     Claim, Confidence as CoreConfidence, DecisionLifecycle, DecisionOption, DecisionState, Mode,
@@ -12,14 +11,14 @@ use agendar_core::model::{
 use agendar_core::reduce::policy::risk_scan;
 use agendar_core::service::Fresh;
 
+use super::demo::attachment;
 use super::shared::{count, event_id, not_found, step_title};
 use super::{
-    AskMode, Card, CardFact, CardOption, CardStatus, Confidence, DoneCriterion, EtaWindow,
-    FactClaim, FfiError, Guard, Risk, Session,
+    AskMode, Card, CardFact, CardMedia, CardOption, CardStatus, Confidence, DoneCriterion,
+    EtaWindow, FactClaim, FfiError, Guard, Risk, Session,
 };
 
 impl Session {
-    /// The card of one ask, whatever its status, from the cached index.
     pub fn card(&self, ask_id: String) -> Result<Card, FfiError> {
         let ask = event_id("/ask_id", &ask_id)?;
         let fresh = self.cached()?;
@@ -33,9 +32,6 @@ impl Session {
             .iter()
             .find(|need| need.source == decision.id);
         let (_, external, risk_words) = risk_scan(card);
-        // As on the desktop: a default is shown only while the question is
-        // open and the project lets questions time out; it is the
-        // recommended option.
         let default_at = decision.default_at.filter(|_| {
             decision.lifecycle == DecisionLifecycle::Open && project.policy.value.allow_timeouts
         });
@@ -52,7 +48,7 @@ impl Session {
             revision: decision_revision(slug, decision, &project.policy.revision)
                 .as_str()
                 .to_owned(),
-            guard: match guard_for(card) {
+            guard: match answer_guard(project, decision) {
                 CoreGuard::Easy => Guard::Easy,
                 CoreGuard::Choose => Guard::Choose,
                 CoreGuard::Confirm => Guard::Confirm,
@@ -101,15 +97,19 @@ impl Session {
             since: since.unwrap_or(fresh.state.evaluated_at).to_string(),
             default_at: default_at.as_ref().map(ToString::to_string),
             default_option: default_at.map(|_| card.recommended.option.as_str().to_owned()),
+            media: card
+                .media
+                .iter()
+                .map(|item| CardMedia {
+                    file: attachment(slug, &item.blob),
+                    poster: item.poster.as_ref().map(|poster| attachment(slug, poster)),
+                    caption: item.caption.clone(),
+                    duration_ms: item.duration_ms,
+                })
+                .collect(),
         })
     }
 
-    /// What became of the ask. A replaced ask is `Superseded` (its lifecycle
-    /// is withdrawn too). An ask whose effective choice an agent made on its
-    /// own (timeout or policy) is `Defaulted`, also while its lifecycle is
-    /// still open and the owner may confirm or override it. An ask whose
-    /// effective answer a human wrote is answered here or elsewhere by the
-    /// answer's writer host.
     fn status(
         &self,
         fresh: &Fresh,
@@ -125,7 +125,6 @@ impl Session {
             .and_then(|id| project.receipts.get(id));
         match (decision.lifecycle, receipt) {
             (DecisionLifecycle::Withdrawn, _) => CardStatus::Withdrawn,
-            // No effective choice yet.
             (_, None) => CardStatus::Open,
             (_, Some(receipt)) if receipt.source != ReceiptSource::Human => CardStatus::Defaulted {
                 label: receipt.chose.label.clone(),
@@ -158,7 +157,6 @@ const fn risk(reversibility: Reversibility) -> Risk {
     }
 }
 
-/// One option as declared: its own reversibility, with `external` beside it.
 fn card_option(option: &DecisionOption) -> CardOption {
     CardOption {
         id: option.id.as_str().to_owned(),
@@ -175,7 +173,6 @@ fn card_option(option: &DecisionOption) -> CardOption {
     }
 }
 
-/// Titles of the unfinished steps a row holds up (the desktop's "holds").
 fn released_titles(project: &ProjectState, need: &NeedsYouItem) -> Vec<String> {
     need.unblocks
         .iter()

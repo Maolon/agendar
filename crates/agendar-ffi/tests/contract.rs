@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Contract v1 is declared and built in full. `NOT_IMPLEMENTED` stays the
-//! code of a call a later contract declares before it is built.
-
 use agendar_core::error::details;
 use agendar_core::model::Sha256;
 use agendar_ffi::{FfiError, NOT_IMPLEMENTED, RefusalCode, SendBackDetail};
@@ -38,7 +35,6 @@ fn refusal_codes_have_stable_names() {
     );
 }
 
-/// The first thirteen are the core's detail codes, in its spelling.
 #[test]
 fn send_back_details_have_stable_names() {
     let names: Vec<&str> = SendBackDetail::ALL
@@ -66,8 +62,6 @@ fn send_back_details_have_stable_names() {
     );
 }
 
-/// `FfiError.Core` as the UDL declares it: code, detail, field, retryable,
-/// message.
 #[test]
 fn a_core_error_has_the_fields_the_udl_declares() {
     let error = FfiError::Core {
@@ -87,15 +81,10 @@ fn a_core_error_has_the_fields_the_udl_declares() {
     ));
 }
 
-/// The values of `Core.detail` are the core's list, which a mobile client can
-/// mirror as a closed set. Adding a code is a contract change that clients
-/// follow at their pace (an unknown code maps to "other"); renaming or removing
-/// one breaks them. Either way this pin moves only on purpose.
 #[test]
 fn the_details_of_a_core_error_are_pinned() {
     let all: Vec<&str> = details::all().collect();
     assert_eq!(all.len(), details::CORE.len() + details::HOST.len());
-    // Representative codes a mobile client switches on.
     for code in [
         "vault_root_missing",
         "vault_missing",
@@ -130,6 +119,11 @@ fn the_details_of_a_core_error_are_pinned() {
         "snooze_default_near",
         "source_waiting",
         "source_missing",
+        "annotation_quote_not_found",
+        "annotation_line_out_of_range",
+        "mail_thread_not_found",
+        "mail_handoff_self",
+        "mail_handoff_not_actionable",
     ] {
         assert_eq!(details::listed(code), Some(code));
     }
@@ -139,8 +133,8 @@ fn the_details_of_a_core_error_are_pinned() {
             Sha256::from_bytes(all.join("\n").as_bytes()).as_str()
         ),
         (
-            111,
-            "04306c7bfc8f367bcc56114d779a990437db8f2dcc07362830aa81dea5ee6d44"
+            124,
+            "3400c06d1041e4669a011e669227eac5748a192f776e6632b2b4fb282943059d"
         ),
         "the list of details changed: update mobile client bindings, then move this pin"
     );

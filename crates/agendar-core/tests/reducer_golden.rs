@@ -1,10 +1,3 @@
-//! Reducer golden fixtures and approved-seed adapters.
-//!
-//! The seed packages under `tests/oracle/seeds/` are independent, reviewed
-//! oracles. This file adapts only the seeds
-//! whose projections exist and asserts every authored field exactly;
-//! it never rewrites an oracle or blesses reducer output.
-
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,7 +80,6 @@ fn seed_answer_conflict_matches_approved_assertions() {
     );
     assert!(!decision.pending_pivot);
     assert_eq!(seed.assertions()["pending_pivot"], json!(false));
-    // Receipt snapshots come from the ask card, not from a later plan.
     let receipt = project
         .receipts
         .get(
@@ -178,8 +170,6 @@ fn seed_transitive_taint_matches_approved_assertions() {
     let assertions = seed.assertions();
     let ask = id(seed.alias("ask"));
 
-    // Taint is independent of progress: the override never restarts, verifies
-    // or reopens anything.
     for (node_name, want_progress) in [("x", "done"), ("y", "doing"), ("z", "doing")] {
         let node = NodePath::parse(node_name).expect("node");
         let feature = &project.features[&node];
@@ -198,7 +188,6 @@ fn seed_transitive_taint_matches_approved_assertions() {
         assert_eq!(taints, want, "taints.{node_name}");
     }
 
-    // `built_on` counts every current consumer, including the finished target.
     let decision = &project.decisions[&ask];
     let built_on: Vec<&str> = decision.built_on.iter().map(NodePath::as_str).collect();
     let want: Vec<&str> = assertions["built_on"]
@@ -209,7 +198,6 @@ fn seed_transitive_taint_matches_approved_assertions() {
         .collect();
     assert_eq!(built_on, want);
 
-    // The pivot redo set is the sorted tainted feature list.
     let mut redo: Vec<&str> = project
         .features
         .values()
@@ -225,7 +213,6 @@ fn seed_transitive_taint_matches_approved_assertions() {
         .collect();
     assert_eq!(redo, want);
 
-    // A tainted feature is not firm work for the runnable predicate.
     let session = agendar_core::model::SessionId::parse("00000000000000000000000101").expect("id");
     assert!(!agendar_core::reduce::attention::runnable_for(
         &session,
@@ -242,7 +229,7 @@ fn seed_ranking_two_asks_matches_approved_assertions() {
         &[
             (
                 "events.jsonl",
-                "2d94729da8773b13e404457605e596c8c017b885016b030739006a351e18861e",
+                "cbf2194ecd5223aa6d3a4359350f4a5813de3039f4d3f5d9b4e73ed5f5c938c0",
             ),
             (
                 "expected.json",
@@ -298,7 +285,6 @@ fn seed_ranking_two_asks_matches_approved_assertions() {
         assertions["runnable_for_session"]["00000000000000000000000102"],
         json!(["y"])
     );
-    // Fleet dedupe: one session, two rows.
     let fleet = project
         .sessions
         .values()
@@ -310,7 +296,6 @@ fn seed_ranking_two_asks_matches_approved_assertions() {
     );
 }
 
-/// Canonical state serialization used by the full-State goldens.
 fn canonical_state(state: &State) -> String {
     canonical_json(&serde_json::to_value(state).expect("state serializes"))
 }
@@ -330,7 +315,6 @@ fn seed_answer_conflict_is_arrival_order_independent() {
             .iter()
             .map(|index| seed.events[*index].clone())
             .collect();
-        // Duplicate one variant to prove exact-duplicate collapse.
         events.push(events[0].clone());
         let state = reduce(&events, &ReduceContext { as_of: seed.as_of });
         assert_eq!(canonical_state(&state), expected);
@@ -339,7 +323,6 @@ fn seed_answer_conflict_is_arrival_order_independent() {
 
 #[test]
 fn unresolved_reference_is_pending_until_target_arrives() {
-    // A human answer whose ask is absent stays pending; the ask then resolves it.
     let seed = support::load_seed("answer-conflict");
     let answer = seed
         .events
@@ -359,7 +342,6 @@ fn unresolved_reference_is_pending_until_target_arrives() {
         std::slice::from_ref(&answer),
         &ReduceContext { as_of: seed.as_of },
     );
-    // A project with only pending events is still visible.
     assert!(
         ask_pending
             .projects
@@ -406,7 +388,6 @@ fn writer_sequence_fork_quarantines_both_and_holds_later_events_pending() {
         .find(|event| matches!(event.payload, EventPayload::DecisionAnswer(_)))
         .expect("seed has an answer")
         .clone();
-    // A different ID at the same (writer, seq): both sides are quarantined.
     let mut second = answer.clone();
     second.id = id("00000000000000000000000077");
     let late = {
@@ -474,7 +455,6 @@ fn sequence_gaps_are_diagnostics_not_blockers() {
         .find(|event| matches!(event.payload, EventPayload::PlanFeature(_)))
         .expect("seed has a feature")
         .clone();
-    // The operator writer jumps from seq 1 to seq 10: a diagnostic, not a block.
     let mut after_gap = plan.clone();
     after_gap.seq = 10;
     let resolution = resolve(&[declared, after_gap]);
@@ -510,9 +490,7 @@ fn causal_view_distinguishes_order_from_reachability() {
     let ask = id(seed.alias("ask"));
     let answer_a = id(seed.alias("a"));
     let answer_b = id(seed.alias("b"));
-    // A node address is not a causal edge: the ask only references its node.
     assert!(!causal.before(&id(seed.alias("plan-x")), &ask));
-    // The answer references its ask, so it is causally later.
     assert!(causal.before(&ask, &answer_a));
     assert!(!causal.before(&answer_a, &answer_b));
     assert!(!causal.before(&answer_b, &answer_a));
@@ -555,10 +533,6 @@ fn ask_ts_is_the_attention_since() {
     let _: BTreeSet<&str> = BTreeSet::new();
     let _: BTreeMap<&str, &str> = BTreeMap::new();
 }
-
-// ---------------------------------------------------------------------------
-// Implementation fixtures (§11.1): complete events + reviewed full-State goldens.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn seed_delivery_seen_review_matches_approved_assertions() {
@@ -606,7 +580,6 @@ fn seed_delivery_seen_review_matches_approved_assertions() {
         .collect();
     assert_eq!(rules, vec!["check-bytes"]);
 
-    // The delivery event itself is immutable: no Seen claim was written into it.
     let delivery_event = seed
         .events
         .iter()
@@ -621,8 +594,6 @@ fn seed_delivery_seen_review_matches_approved_assertions() {
     );
     assert!(body.criteria[0].observation.is_none());
 
-    // Prefix assertions: the first observation is Seen failure and pending review;
-    // the second observation is a Seen pass. The later send-back makes y blocked.
     for (through, expected_seen, expected_review) in [
         (
             seed.alias("observation-0"),
@@ -693,8 +664,6 @@ fn delivery_seen_review_acceptance_opens_the_downstream_gate() {
     let state = reduce_seed(&seed);
     let project = seed_project(&state, &seed);
     let y = &project.features[&NodePath::parse("y").expect("node")];
-    // The owner's accept settles x: its only delivery is accepted and no work
-    // signal follows it, so x reads done with no agent echo and y opens.
     assert_eq!(y.gate, Gate::Open);
     let x = &project.features[&NodePath::parse("x").expect("node")];
     assert_eq!(x.progress.as_str(), "done");
@@ -729,7 +698,6 @@ fn every_fixture_reduces_to_its_reviewed_full_state() {
 
 #[test]
 fn fixtures_cover_the_required_slice_1_assertions() {
-    // one-question: receipt and ack commit points.
     let fixture = support::load_fixture("one-question");
     let state = reviewed_state(&fixture);
     let project = example(&state);
@@ -750,7 +718,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
         "done"
     );
 
-    // answer-race: equal timestamps resolve deterministically by writer bytes.
     let fixture = support::load_fixture("answer-race");
     let state = reviewed_state(&fixture);
     let decision = example(&state)
@@ -765,7 +732,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
     assert_eq!(decision.applied_answer, None);
     assert_eq!(decision.lifecycle.as_str(), "answered");
 
-    // human-plan: human fields win while the agent-owned milestone updates.
     let fixture = support::load_fixture("human-plan");
     let state = reviewed_state(&fixture);
     let feature = &example(&state).features[&NodePath::parse("x").expect("node")];
@@ -782,7 +748,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
     assert!(!feature.paused);
     assert_eq!(feature.milestone.as_deref(), Some("M1"));
 
-    // withdrawn-answer: the answer is history only and never becomes effective.
     let fixture = support::load_fixture("withdrawn-answer");
     let state = reviewed_state(&fixture);
     let decision = example(&state)
@@ -796,7 +761,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
         Some("00000000000000000000000034")
     );
 
-    // cycle: the closing edge is rejected with its own rescue.
     let fixture = support::load_fixture("cycle");
     let state = reviewed_state(&fixture);
     let project = example(&state);
@@ -815,7 +779,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
             .any(|row| row.id == "rescue:cycle:00000000000000000000000044:y:x")
     );
 
-    // attempts: a later concurrent start wins; an old attempt's done is history.
     let fixture = support::load_fixture("attempts");
     let state = reviewed_state(&fixture);
     let feature = &example(&state).features[&NodePath::parse("x").expect("node")];
@@ -831,7 +794,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
             .any(|row| { row.id == "rescue:start-conflict:00000000000000000000000053" })
     );
 
-    // missing-refs: the pending ask never hides the valid plan.
     let fixture = support::load_fixture("missing-refs");
     let state = reviewed_state(&fixture);
     let project = example(&state);
@@ -848,7 +810,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
             .any(|diagnostic| { diagnostic.code.as_deref() == Some("missing_reference") })
     );
 
-    // writer-fork: both fork sides are quarantined, later events stay pending.
     let fixture = support::load_fixture("writer-fork");
     let state = reviewed_state(&fixture);
     let project = example(&state);
@@ -866,10 +827,6 @@ fn fixtures_cover_the_required_slice_1_assertions() {
             .any(|diagnostic| { diagnostic.code.as_deref() == Some("writer_fork_pending") })
     );
 }
-
-// ---------------------------------------------------------------------------
-// Reducer semantics that do not need a whole-state golden.
-// ---------------------------------------------------------------------------
 
 fn uid(value: u64) -> String {
     format!("{value:026}")
@@ -1008,8 +965,6 @@ fn ask(event: u64, seq: u64, minute: u64) -> Event {
     )
 }
 
-/// An ask whose own evaluated mode is `auto` or `assume`, as a CLI would write
-/// it before emitting the matching choice.
 fn ask_with_mode(event: u64, seq: u64, minute: u64, mode: &str) -> Event {
     ev(
         event,
@@ -1310,7 +1265,6 @@ fn eta_unions_overlapping_human_waits() {
         .eta
         .as_ref()
         .expect("eta state");
-    // Union of [2,6] and [4,8] is [2,8]: 360 paused seconds, not 480.
     assert_eq!(eta.paused_s, 360);
     assert_eq!(
         eta.agent_finish.latest,
@@ -1354,8 +1308,6 @@ fn risk_heuristics_escalate_and_keep_the_hard_floor() {
 
 #[test]
 fn policy_set_is_validated_before_it_can_change_the_projection() {
-    // The wire decoder owns the preset table and locked cells; a mismatched
-    // policy can never reach the fold.
     let mut bad = serde_json::to_value(agendar_core::reduce::policy::default_policy())
         .expect("policy serializes");
     bad["preset"] = json!("strict");
@@ -1373,7 +1325,6 @@ fn policy_set_is_validated_before_it_can_change_the_projection() {
     let error = support::parse_value(&value).expect_err("strict cells must match the table");
     assert_eq!(error.detail(), Some("preset_cells_mismatch"));
 
-    // A valid human policy.set wins and carries the frozen revision formula.
     let strict = json!({
         "preset": "strict",
         "cells": {
@@ -1533,7 +1484,6 @@ fn a_stopped_step_beside_live_work_leaves_the_project_active_with_a_count() {
         lost(5, 1, 2, S1),
         start_on(6, 1, "y", S2, A2, 3),
     ];
-    // The other agent is live.
     let state = state_at(events.clone(), 10);
     let summary = &example(&state).summary;
     assert_eq!(summary.variance, agendar_core::model::Variance::Active);
@@ -1542,16 +1492,20 @@ fn a_stopped_step_beside_live_work_leaves_the_project_active_with_a_count() {
         serde_json::to_value(summary).expect("summary")["stopped_steps"],
         json!(1)
     );
-    // Its holder went quiet but is not lost: the step is still being done.
-    let state = state_at(events.clone(), 60);
+    let state = state_at(events.clone(), 13);
     let project = example(&state);
-    assert_eq!(project.summary.active_agents, 0);
     assert_eq!(
         project.summary.variance,
         agendar_core::model::Variance::Active
     );
     assert_eq!(project.summary.stopped_steps, 1);
-    // The other agent is lost too: nothing is live, the project is stopped.
+    let state = state_at(events.clone(), 60);
+    let project = example(&state);
+    assert_eq!(
+        project.summary.variance,
+        agendar_core::model::Variance::Stopped
+    );
+    assert_eq!(project.summary.stopped_steps, 1);
     let mut events = events;
     events.push(lost(7, 2, 4, S2));
     let state = state_at(events, 10);
@@ -1579,7 +1533,6 @@ fn a_live_agent_without_a_step_keeps_a_project_with_a_stopped_step_active() {
         agendar_core::model::Variance::Active
     );
     assert_eq!(project.summary.stopped_steps, 1);
-    // Once that agent is quiet nothing is live any more.
     let state = state_at(events, 60);
     let summary = &example(&state).summary;
     assert_eq!(summary.variance, agendar_core::model::Variance::Stopped);
@@ -1724,7 +1677,6 @@ fn verified_progress_respects_require_human_review() {
 
 #[test]
 fn host_as_of_is_clamped_to_the_evaluation_time() {
-    // A future timestamp from one host must not report a future `as of`.
     let mut future = declared(1, 0);
     future.ts = UtcTime::parse("2026-01-02T00:00:00.000Z").expect("timestamp");
     let state = state_at(vec![future], 10);
@@ -1738,8 +1690,6 @@ fn host_as_of_is_clamped_to_the_evaluation_time() {
 
 #[test]
 fn unused_operator_host_constant_is_valid() {
-    // The second host is exercised by the answer-race fixture and by
-    // concurrent-answer tests; this keeps the shared literal honest.
     assert!(agendar_core::model::HostId::parse(H2).is_ok());
     assert!(ST1.starts_with(H1));
 }
@@ -1758,10 +1708,6 @@ fn fixture_files_are_newline_terminated_and_typed() {
         json!(ts.canonical())
     }
 }
-
-// ---------------------------------------------------------------------------
-// Fixed oracle: the runnable/stalled table.
-// ---------------------------------------------------------------------------
 
 fn feature_y(event: u64, seq: u64, minute: u64, node: &str) -> Event {
     ev(
@@ -1832,7 +1778,6 @@ fn needs_rows(state: &State) -> Vec<&agendar_core::model::NeedsYouItem> {
 fn acceptance_contract_2_table_is_frozen() {
     use agendar_core::reduce::attention::runnable_nodes;
     let session = agendar_core::model::SessionId::parse(S1).expect("session");
-    // Row 1: all other work terminal; the ask gates the only live focus.
     let t_writer = "h-00000000000000000000000001/s-00000000000000000000000102";
     let t_session = "00000000000000000000000102";
     let events = vec![
@@ -1886,7 +1831,6 @@ fn acceptance_contract_2_table_is_frozen() {
     assert!(notification_eligible(rows[0]));
     assert_eq!(rows[0].score_x2, 20, "easy risk, ten waiting minutes");
 
-    // Row 2: another live session owns the only other runnable node.
     let t_writer = "h-00000000000000000000000001/s-00000000000000000000000102";
     let events = vec![
         declared(1, 0),
@@ -1905,7 +1849,6 @@ fn acceptance_contract_2_table_is_frozen() {
     assert_eq!(row.stalled_agents, 1);
     assert!(notification_eligible(row));
 
-    // Row 3: an independent firm planned node stays available, so no stall.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -1922,7 +1865,6 @@ fn acceptance_contract_2_table_is_frozen() {
     assert_eq!(row.stalled_agents, 0);
     assert!(!notification_eligible(row));
 
-    // Row 4: two asks gate one session; both rows count it, the fleet counts once.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -1944,7 +1886,6 @@ fn acceptance_contract_2_table_is_frozen() {
     assert_eq!(example(&state).summary.stalled_agents, 1);
     assert_eq!(example(&state).summary.needs_count, 2);
 
-    // Row 5: only completed work and no ask: nothing needs a human and Stop exits.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -1962,8 +1903,6 @@ fn acceptance_contract_2_table_is_frozen() {
 
 #[test]
 fn x_placeholder_node_is_not_counted_as_a_feature() {
-    // Guard against accidental node fabrication: a dependency on an undeclared
-    // feature blocks its dependent instead of creating a feature.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, json!({"depends_on": ["ghost"]})),
@@ -2050,7 +1989,6 @@ fn auto_and_assumed_choices_project_receipts_without_becoming_decide_rows() {
         "auto is history, not a decide row"
     );
 
-    // A policy assumption leaves the decision open with mode=assume.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -2078,7 +2016,6 @@ fn auto_and_assumed_choices_project_receipts_without_becoming_decide_rows() {
         "an assumption under a valid budget is not a decide row in 1c"
     );
 
-    // A timeout assumption is only legal once the declared deadline has elapsed.
     let timeout_events = |minute: u64| {
         let mut card = card_json();
         card["on_timeout"] = json!({"kind": "proceed_as_assumption", "after_s": 14400});
@@ -2107,8 +2044,6 @@ fn auto_and_assumed_choices_project_receipts_without_becoming_decide_rows() {
             ),
         ]
     };
-    // 00:02 + 14400s = 04:02 (minute 242). One minute early is rejected, so the
-    // decision stays open with no effective receipt; the legal boundary defaults.
     let early = state_at(timeout_events(241), 250);
     let early_project = example(&early);
     let early_decision = &early_project.decisions[&id(&uid(5))];
@@ -2127,7 +2062,6 @@ fn auto_and_assumed_choices_project_receipts_without_becoming_decide_rows() {
         decision.default_at,
         Some(UtcTime::parse("2026-01-01T04:02:00.000Z").expect("timestamp"))
     );
-    // The consumed assumption keeps the attempt out of firm/runnable work.
     let feature = &example(&state).features[&NodePath::parse("x").expect("node")];
     assert_eq!(feature.basis, agendar_core::model::Basis::Assumed);
     assert_eq!(feature.assumptions, vec![id(&uid(6))]);
@@ -2219,11 +2153,6 @@ impl ReceiptSourceLabel for agendar_core::model::ReceiptSource {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fix round 1 regressions: causal scope, typed references, policy snapshots,
-// hard floors, speculation, ownership, ETA replays, focus and application.
-// ---------------------------------------------------------------------------
-
 #[allow(clippy::too_many_arguments)]
 fn ev_project(
     project: &str,
@@ -2260,8 +2189,6 @@ fn blob_value() -> Value {
 
 #[test]
 fn streams_are_scoped_per_project() {
-    // Two legitimate operator/steward streams with the same writer and identical
-    // sequence numbers in different projects are both eligible.
     let events = vec![
         ev_project(
             "alpha",
@@ -2303,7 +2230,6 @@ fn streams_are_scoped_per_project() {
             json!({"node": "x"}),
             json!({"title": "x", "slice": "beta", "demo_kind": "cli_transcript", "depends_on": []}),
         ),
-        // An independent gap in alpha only.
         ev_project(
             "alpha",
             5,
@@ -2348,7 +2274,6 @@ fn streams_are_scoped_per_project() {
             .any(|diagnostic| diagnostic.code.as_deref() == Some("writer_seq_fork"))
     );
 
-    // A fork confined to alpha leaves beta untouched.
     let forked = vec![
         ev_project(
             "alpha",
@@ -2444,8 +2369,6 @@ fn an_available_pending_predecessor_holds_later_stream_events() {
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
         ask(3, 1, 1, Some(99)),
-        // A later event of the *same agent stream* must not skip the available
-        // pending ask that precedes it.
         ev(
             4,
             2,
@@ -2480,7 +2403,6 @@ fn an_available_pending_predecessor_holds_later_stream_events() {
         "an available-but-ineligible predecessor is not a sequence gap"
     );
 
-    // Supplying the missing superseded ask resolves the whole stream.
     let mut resolved = events;
     resolved.push(ev(
         99,
@@ -2515,8 +2437,6 @@ fn observation_fixture_with_result(
     observe_criterion: &str,
     observation_result: &str,
 ) -> Vec<Event> {
-    // A verified-progress evidence set: an eligible delivery for attempt 3 plus a
-    // steward observation of its `continues` criterion.
     vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -2566,7 +2486,6 @@ fn observation_fixture_with_result(
 
 #[test]
 fn typed_reference_roles_survive_generic_causes() {
-    // The same target in `causes` must not erase the typed observation role.
     let wrong_kind = vec![
         declared(1, 0),
         ev(
@@ -2613,7 +2532,6 @@ fn typed_reference_roles_survive_generic_causes() {
             && diagnostic.message.contains("evidence.observed")
     }));
 
-    // A well-formed observation still cannot prove another node's attempt.
     let mut wrong_node = observation_fixture("continues");
     wrong_node.push(ev(
         10,
@@ -2672,7 +2590,6 @@ fn typed_reference_roles_survive_generic_causes() {
             && diagnostic.message.contains("same node")
     }));
 
-    // A well-formed observation still rejects a mismatched criterion.
     let mut mismatch = observation_fixture("continues");
     mismatch.push(ev(
         8,
@@ -2708,7 +2625,6 @@ fn typed_reference_roles_survive_generic_causes() {
             && diagnostic.message.contains("same criterion")
     }));
 
-    // The correct binding is accepted.
     let mut good = observation_fixture("continues");
     good.push(ev(
         8,
@@ -2741,7 +2657,6 @@ fn typed_reference_roles_survive_generic_causes() {
     );
 }
 
-/// A `work.progress verified` event citing exactly one steward observation.
 fn verified_event_citing(event: u64, seq: u64, minute: u64, observation: u64) -> Event {
     ev(
         event,
@@ -2766,8 +2681,6 @@ fn verified_event_citing(event: u64, seq: u64, minute: u64, observation: u64) ->
 
 #[test]
 fn only_a_passed_observation_can_verify_progress() {
-    // 1. A failed (or not-proven) observation leaves the feature unverified even
-    //    when the progress event cites it with the matching criterion and binding.
     for observation_result in ["failed", "not_proven"] {
         let mut events = observation_fixture_with_result("continues", observation_result);
         events.push(verified_event_citing(8, 4, 6, 7));
@@ -2783,7 +2696,6 @@ fn only_a_passed_observation_can_verify_progress() {
         }));
     }
 
-    // 2. The same citation with a passed observation verifies the feature.
     let mut events = observation_fixture("continues");
     events.push(verified_event_citing(8, 4, 6, 7));
     let state = state_at(events, 10);
@@ -2793,8 +2705,6 @@ fn only_a_passed_observation_can_verify_progress() {
         "a passed observation verifies work"
     );
 
-    // 3. Failed then passed: with only the failed observation the feature stays
-    //    unverified; the causally later passing observation allows verification.
     let mut events = observation_fixture_with_result("continues", "failed");
     let state = state_at(events.clone(), 10);
     assert_eq!(
@@ -2863,8 +2773,6 @@ fn an_ask_uses_its_declared_causal_policy_snapshot() {
             policy_set_json(preset),
         )
     };
-    // A strict policy that an ask never observed (same ts, earlier writer) must
-    // not invalidate a default-balanced ask.
     let concurrent = vec![
         declared(1, 0),
         policy(2, 2, 0, "strict"),
@@ -2885,8 +2793,6 @@ fn an_ask_uses_its_declared_causal_policy_snapshot() {
     assert_eq!(decision.lifecycle.as_str(), "open");
     assert!(state.diagnostics.is_empty(), "{:?}", state.diagnostics);
 
-    // An explicitly observed older policy wins over a later concurrent change,
-    // even when the observed policy's wall clock is earlier.
     let observed = vec![
         declared(1, 0),
         policy(2, 2, 1, "balanced"),
@@ -2932,7 +2838,6 @@ fn an_ask_uses_its_declared_causal_policy_snapshot() {
         .expect("the ask revalidates against the observed balanced policy");
     assert_eq!(decision.mode, agendar_core::model::Mode::Auto);
 
-    // A declared source that is not an observed policy.set is rejected.
     let mut wrong_source = observed.clone();
     wrong_source[4] = ev(
         5,
@@ -2982,7 +2887,6 @@ fn imported_asks_and_choices_enforce_the_hard_floor() {
         card["on_timeout"] = json!({"kind": "proceed_as_assumption", "after_s": 60});
         card
     };
-    // An external card may never declare a timeout default, imported or not.
     let external = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3040,8 +2944,6 @@ fn imported_asks_and_choices_enforce_the_hard_floor() {
             && diagnostic.message.contains("on_timeout=hold")
     }));
 
-    // A policy that forbids timeouts refuses a replicated timeout assumption,
-    // even though the ask itself was authored under a permitting snapshot.
     let no_timeouts = vec![
         declared(1, 0),
         ev(
@@ -3095,8 +2997,6 @@ fn imported_asks_and_choices_enforce_the_hard_floor() {
             && diagnostic.message.contains("allow_timeouts")
     }));
 
-    // A valid external hold ask still never defaults, and only the original
-    // asking session may author a timeout assumption.
     let mut hold = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3184,7 +3084,6 @@ fn imported_asks_and_choices_enforce_the_hard_floor() {
             && diagnostic.message.contains("never default")
     }));
 
-    // A timeout assumption by a different session is rejected even when due.
     hold.pop();
     hold.push(ev(
         6,
@@ -3212,7 +3111,6 @@ fn imported_asks_and_choices_enforce_the_hard_floor() {
             .is_none()
     );
 
-    // An assumption receipt is not an answer: it can never be acknowledged.
     let mut assumed = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3282,7 +3180,6 @@ fn unsupported_speculation_is_never_firm_or_runnable() {
                 "policy": policy_mode_json("assume"),
             }),
         ),
-        // Downstream imported speculation: y's start cites the assumption.
         ev(
             8,
             4,
@@ -3335,7 +3232,6 @@ fn a_restart_requires_the_current_attempt() {
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
         start(3, 1, S1, A1, 1),
-        // A later same-writer start that ignores the attempt it replaces.
         ev(
             4,
             2,
@@ -3430,7 +3326,6 @@ fn a_pending_handoff_bypasses_only_the_handoff_gate() {
         agendar_core::reduce::attention::runnable_nodes(&session, project).is_empty(),
         "the independent open ask still blocks the replacement"
     );
-    // The losing concurrent replacement stays visible as conflict history.
     assert!(project.needs_you.iter().any(|row| {
         row.id.starts_with("rescue:start-conflict:") && row.id.ends_with(uid(6).as_str())
     }));
@@ -3451,7 +3346,6 @@ fn eta_replays_human_gate_transitions() {
             state,
         )
     };
-    // A withdrawn ask closes the wait at the withdrawal, not at evaluation time.
     let withdrawn = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3478,7 +3372,6 @@ fn eta_replays_human_gate_transitions() {
         UtcTime::parse("2026-01-01T00:12:00.000Z").expect("ts")
     );
 
-    // A later amendment does not extend an ended wait.
     let amended = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3493,7 +3386,6 @@ fn eta_replays_human_gate_transitions() {
         "post-answer amendment latency is not human wait"
     );
 
-    // A superseding ask closes the old wait and opens its own.
     let superseded = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3515,7 +3407,6 @@ fn eta_replays_human_gate_transitions() {
         "consecutive waits union without double counting"
     );
 
-    // An open prerequisite ask holds the downstream attempt too.
     let upstream = vec![
         declared(1, 0),
         feature_y(2, 2, 0, "y"),
@@ -3538,7 +3429,6 @@ fn eta_replays_human_gate_transitions() {
     assert_eq!(feature.gate, Gate::AwaitingUpstream);
     assert_eq!(feature.eta.as_ref().map(|eta| eta.paused_s), Some(480));
 
-    // A clock-skewed negative interval clamps to zero and is diagnosed.
     let skewed = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -3572,7 +3462,6 @@ fn a_plan_patch_cannot_move_focus_or_hide_a_stall() {
         ),
         start(4, 1, S1, A1, 1),
         ask(5, 2, 2),
-        // An agent plan patch on another feature must not move execution focus.
         ev(
             6,
             3,
@@ -3673,8 +3562,6 @@ fn choice_binding_uses_the_latest_causal_attempt() {
                 .contains("must omit the attempt reference")
     }));
 
-    // With no unfinished attempt, the choice omits the reference and acquires
-    // nothing retroactively.
     let mut right = events;
     right.push(choice(8, 5, None));
     let state = reduce(
@@ -3729,7 +3616,6 @@ fn receipt_application_is_derived_from_descendant_work() {
     assert!(agendar_core::reduce::attention::runnable_nodes(&session, project).is_empty());
     assert!(project.decisions[&id(&uid(6))].applied_sessions.is_empty());
 
-    // A start on the *descendant* that carries the receipt proves application.
     events.push(ev(
         8,
         4,
@@ -3760,7 +3646,6 @@ fn receipt_application_is_derived_from_descendant_work() {
         vec![NodePath::parse("y").expect("node")]
     );
 
-    // An unrelated receipt never counts as application of this one.
     let mut unrelated = events;
     unrelated.push(answer(9, 4, OP1, 7, 6, "inbox"));
     unrelated.pop();
@@ -3860,8 +3745,6 @@ fn needs_are_ordered_by_cost_of_delay() {
     assert_eq!(younger.reason, "3 agents waiting · 2m");
     assert!(older.since < younger.since);
 
-    // Equal score, equal age: the stable item ID breaks the tie. Two asks on the
-    // same stalled node share agents, age and weight.
     let tied = vec![
         declared(1, 0),
         feature_y(2, 2, 0, "p"),
@@ -3894,12 +3777,6 @@ fn cost_of_delay_weights_and_waiting_minutes_follow_the_frozen_table() {
     assert_eq!(weight_x2(Reversibility::Irreversible, false), 4);
 }
 
-// ---------------------------------------------------------------------------
-// Assumptions, confirmation, taint and repair.
-// ---------------------------------------------------------------------------
-
-/// The approved `transitive-taint` seed without its override answer: x holds a
-/// policy assumption, y inherits it through `refs.basis`, and z never sees it.
 fn assumption_seed_without_override() -> (support::Seed, Vec<Event>) {
     let seed = support::load_seed("transitive-taint");
     let override_id = id(seed.alias("override"));
@@ -3914,8 +3791,6 @@ fn assumption_seed_without_override() -> (support::Seed, Vec<Event>) {
 
 #[test]
 fn an_unconfirmed_assumption_stays_assumed_across_a_completed_upstream() {
-    // A completed assumed upstream never makes its children
-    // firm. y starts with the assumption in its basis even though x is `done`.
     let (seed, events) = assumption_seed_without_override();
     let state = reduce(&events, &ReduceContext { as_of: seed.as_of });
     let project = seed_project(&state, &seed);
@@ -3934,7 +3809,6 @@ fn an_unconfirmed_assumption_stays_assumed_across_a_completed_upstream() {
 #[test]
 fn confirming_an_assumption_clears_it_without_touching_progress() {
     let (seed, mut events) = assumption_seed_without_override();
-    // A human answer that matches the recommendation (`adapters`).
     events.push(answer_on(12, 5, OP1, 7, "x", 7, "adapters"));
     let state = reduce(&events, &ReduceContext { as_of: seed.as_of });
     let project = seed_project(&state, &seed);
@@ -3953,7 +3827,6 @@ fn confirming_an_assumption_clears_it_without_touching_progress() {
 fn a_restart_that_cites_the_override_repairs_only_that_feature() {
     let seed = support::load_seed("transitive-taint");
     let mut events = seed.events.clone();
-    // Session 101 restarts its own tainted x, citing the override in `basis`.
     events.push(ev(
         12,
         5,
@@ -3983,7 +3856,6 @@ fn a_restart_that_cites_the_override_repairs_only_that_feature() {
     let decision = &project.decisions[&id(seed.alias("ask"))];
     assert_eq!(decision.built_on, vec![NodePath::parse("y").expect("node")]);
 
-    // A start that ignores the override is never a repair.
     let mut silent = seed.events.clone();
     silent.push(ev(
         12,
@@ -4011,10 +3883,6 @@ fn a_restart_that_cites_the_override_repairs_only_that_feature() {
 
 #[test]
 fn a_later_completion_never_repairs_a_taint() {
-    // B1: only an explicit replacement start can clear a taint. A done/verified
-    // event that cites the overriding answer applies the receipt to the old
-    // attempt; it does not restart it, so the taint and the rework stay
-    //.
     let seed = support::load_seed("transitive-taint");
     let mut events = seed.events.clone();
     events.push(ev(
@@ -4055,8 +3923,6 @@ fn a_later_completion_never_repairs_a_taint() {
         "the tainted work still needs rework"
     );
 
-    // An ack of the override is not a restart either: it applies the receipt
-    // for delivery, never for repair.
     let mut acked = events;
     acked.push(ev(
         13,
@@ -4082,7 +3948,6 @@ fn a_later_completion_never_repairs_a_taint() {
     assert_eq!(attempt.taints, vec![ask]);
 }
 
-/// One policy assumption on `x` plus `dependents` starts that inherit it.
 fn assumption_board(dependents: usize) -> (Vec<Event>, u64) {
     let mut events = vec![declared(1, 0), plan(2, 2, 0, feature_body())];
     let names = ["a", "b", "c", "d"];
@@ -4128,7 +3993,6 @@ fn assumption_board(dependents: usize) -> (Vec<Event>, u64) {
 fn a_confirm_item_appears_at_the_built_on_and_age_thresholds() {
     use agendar_core::model::NeedsKind;
 
-    // Four dependents plus the target are exactly the threshold.
     let (events, _) = assumption_board(4);
     let state = state_at(events.clone(), 10);
     let project = example(&state);
@@ -4152,7 +4016,6 @@ fn a_confirm_item_appears_at_the_built_on_and_age_thresholds() {
         "an assumption is never a decide row"
     );
 
-    // One fewer consumer and the row is gone before the age threshold.
     let (events, _) = assumption_board(3);
     let state = state_at(events, 10);
     assert!(
@@ -4162,7 +4025,6 @@ fn a_confirm_item_appears_at_the_built_on_and_age_thresholds() {
             .any(|row| row.kind == NeedsKind::Confirm)
     );
 
-    // Age alone triggers it, even with nothing built on the choice.
     let events = vec![
         declared(1, 0),
         plan(2, 2, 0, feature_body()),
@@ -4252,7 +4114,6 @@ fn the_graph_dto_matches_the_gate_edges_and_need_ids() {
         ]
     );
 
-    // The decision node carries its Needs-you id; features never do.
     let decision_node = graph
         .nodes
         .iter()
@@ -4279,8 +4140,6 @@ fn the_graph_dto_matches_the_gate_edges_and_need_ids() {
         assert_eq!(node.label, feature.title);
     }
 
-    // Accepted dependency edges equal the gate projection's own edges, plus the
-    // decision → held-feature edge.
     let edges: Vec<(String, String)> = graph
         .edges
         .iter()
@@ -4310,7 +4169,6 @@ fn the_graph_dto_matches_the_gate_edges_and_need_ids() {
 fn a_pending_review_is_a_graph_node_with_its_needs_you_id() {
     use agendar_core::model::GraphNodeId;
 
-    // Before the accept, the review is still pending and owns a review row.
     let seed = support::load_seed("delivery-seen-review");
     let events: Vec<Event> = seed
         .events

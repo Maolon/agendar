@@ -1,13 +1,3 @@
-#!/usr/bin/env node
-/**
- * Builds the machine-readable copies of the product page in docs/:
- * - docs/llms-full.txt: docs/index.md, README.md and the Agent Skill in one file.
- * - the FAQPage JSON-LD in docs/index.html, from the visible FAQ section.
- *
- * Usage: node scripts/build-llms.mjs [--check]
- * --check writes nothing and fails if a generated part is stale, a docs/llms.txt
- * link into this repository names a missing file, or JSON-LD does not parse.
- */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +8,6 @@ const read = (p) => readFileSync(path(p), "utf8").replace(/\r\n/g, "\n");
 const check = process.argv.includes("--check");
 const problems = [];
 
-// llms-full.txt
 const SOURCES = [
   ["docs/index.md", "The product page", "https://mxlo.top/agendar/"],
   ["README.md", "README", "https://github.com/Maolon/agendar/blob/main/README.md"],
@@ -32,7 +21,6 @@ for (const [file, title, url] of SOURCES) {
   full += `\n${rule}\n${title}: ${file}\nSource: ${url}\n${rule}\n\n${read(file).trim()}\n`;
 }
 
-// FAQPage JSON-LD from the visible FAQ.
 const decode = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
   .replace(/&#39;/g, "'").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
 const text = (html) => decode(html.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
@@ -48,19 +36,16 @@ const faqBlockRe = /<script type="application\/ld\+json" id="faq-ld">[\s\S]*?<\/
 if (!faqBlockRe.test(html)) problems.push('docs/index.html has no <script type="application/ld+json" id="faq-ld"> block');
 const builtHtml = html.replace(faqBlockRe, () => faqBlock);
 
-// JSON-LD must parse.
 for (const [, body] of builtHtml.matchAll(/<script type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g)) {
   try { JSON.parse(body); } catch (e) { problems.push(`JSON-LD in docs/index.html does not parse: ${e.message}`); }
 }
 
-// llms.txt links into this repository must name files that exist.
 const llms = read("docs/llms.txt");
 for (const [url] of llms.matchAll(/https:\/\/[^\s)>\]]+/g)) {
   let file = null;
   let m;
   if ((m = url.match(/^https:\/\/raw\.githubusercontent\.com\/Maolon\/agendar\/main\/(.+)$/))) file = m[1];
   else if ((m = url.match(/^https:\/\/mxlo\.top\/agendar\/(.*)$/))) file = `docs/${m[1] || "index.html"}`;
-  // The file this script writes counts as present; --check catches it missing as stale.
   if (file && file !== "docs/llms-full.txt" && !existsSync(path(decodeURIComponent(file)))) problems.push(`docs/llms.txt links to ${url}, but ${file} does not exist`);
 }
 

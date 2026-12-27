@@ -6,7 +6,6 @@ import {
   descendantsOf,
   highlightSets,
   indexGraph,
-  ifYouWaitText,
   isHighlighted,
   orderedDescendants,
   reviewNodeId,
@@ -28,7 +27,6 @@ function edge(from: string, to: string) {
   return { from, to, source_event: sha(0x70) };
 }
 
-/** The prototype's `agendar` plan: call node inserted between ask and wake. */
 function agendarGraph(): Graph {
   return {
     nodes: [
@@ -50,7 +48,6 @@ function agendarGraph(): Graph {
   };
 }
 
-/** The prototype's `screen-clips` plan: diamond through a decision node. */
 function apBrowserGraph(): Graph {
   return {
     nodes: [
@@ -89,8 +86,6 @@ describe("graph layout", () => {
     const at = (id: string) => layout.positions.get(id);
     expect(at(featureNodeId("ask"))).toMatchObject({ x: 0, y: 0, depth: 0 });
     expect(at(decisionNodeId("ask-ulid"))).toMatchObject({ x: 0, y: 60, depth: 0 });
-    // Menubar keeps row 0 in column 1 because its parent is ask at row 0; the
-    // decision's mean (+0.5) puts wake below it.
     expect(at(featureNodeId("menubar"))).toMatchObject({ x: 188, y: 0, depth: 1 });
     expect(at(featureNodeId("wake"))).toMatchObject({ x: 188, y: 60, depth: 1 });
     expect(at(featureNodeId("async"))).toMatchObject({ x: 376, y: 0, depth: 2 });
@@ -112,8 +107,6 @@ describe("graph layout", () => {
 
   it("keeps the four-column plan at the documented 724 px geometry", () => {
     const layout = layoutGraph(agendarGraph());
-    // Four columns; the view scales this plan into the real 715 px reading
-    // column (checked in graph-view.test.tsx), so the geometry stays exact.
     expect(layout.width).toBe(724);
   });
 
@@ -224,7 +217,6 @@ describe("graph layout", () => {
   });
 
   it("gives unconnected groups in one gap their own bus", () => {
-    // a feeds rows 0–1, b feeds row 2 from row 1: the groups' spans overlap.
     const layout = layoutGraph({
       nodes: ["a", "b", "t1", "t3", "t2"].map((id) => feature(id, "planned")),
       edges: [
@@ -247,7 +239,6 @@ describe("graph layout", () => {
         edge(featureNodeId("a"), featureNodeId("b")),
         edge(featureNodeId("b"), featureNodeId("c")),
         edge(featureNodeId("a"), featureNodeId("c")),
-        // z skips a column to reach c with no path through b.
         edge(featureNodeId("z"), featureNodeId("c")),
       ],
     });
@@ -278,7 +269,6 @@ describe("graph traversal", () => {
     const graph = apBrowserGraph();
     const index = indexGraph(graph);
     const highlight = highlightSets(index, featureNodeId("export"));
-    // Ancestors: whole, region, encoder, webm. Descendants: release.
     expect(highlight.nodes.has(featureNodeId("hotkeys"))).toBe(false);
     expect(highlight.nodes.has(featureNodeId("release"))).toBe(true);
     expect(
@@ -334,26 +324,6 @@ describe("graph traversal", () => {
       "Unblocks Wake idle agents, then Async wait and Slice 1 demo",
     );
     expect(unblockText(index, project, featureNodeId("demo"))).toBeNull();
-  });
-
-  it("writes the If-you-wait sentence from the reachable blocked steps", () => {
-    const graph = agendarGraph();
-    const index = indexGraph(graph);
-    const layout = layoutGraph(graph);
-    const project = makeProject("agendar");
-    project.features["wake"] = { ...project.features["core/one"]!, node: "wake", title: "Wake idle agents" };
-    const position = (id: string) => layout.positions.get(id);
-    expect(
-      ifYouWaitText(
-        index,
-        project,
-        { id: "need-1", source: "ask-ulid", node: "wake" },
-        position,
-      ),
-    ).toBe("agendar: Wake idle agents and 2 more steps stay blocked");
-    expect(
-      ifYouWaitText(index, project, { id: "missing", source: "nothing" }, position),
-    ).toBeNull();
   });
 
   it("ignores dangling, self and duplicate edges", () => {

@@ -18,10 +18,6 @@ interface OptionCardProps {
   onSelect: (optionId: string) => void;
 }
 
-/**
- * One option card. The whole card is the choice control (`aria-pressed`), and
- * the number key is a hint, not the label. Selecting never submits.
- */
 export function OptionCard({ option, index, selected, recommended, anchor, onSelect }: OptionCardProps) {
   const icon: IconName = isIconName(option.icon) ? option.icon : "arrow-right";
   const risk = RISK[option.reversibility];

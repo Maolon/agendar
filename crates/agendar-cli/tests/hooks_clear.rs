@@ -1,7 +1,3 @@
-//! Claude Code hooks across `/clear`: one Agendar session per conversation,
-//! `init --session` keeps a session, and Stop holds only for what the
-//! session owes, once per state.
-
 mod support;
 
 use std::fs;
@@ -14,7 +10,6 @@ use serde_json::{Value, json};
 
 use support::{CliEnv, expect_success};
 
-/// Run one hook entry point with this stdin, as harness process `pid`.
 fn hook(env: &CliEnv, action: &str, input: &Value, pid: u32) -> Output {
     let mut command = env.command();
     command
@@ -71,7 +66,6 @@ fn ok(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// The Agendar session a SessionStart output names.
 fn started(output: &Output) -> String {
     let value: Value = serde_json::from_str(&ok(output)).expect("SessionStart JSON");
     let context = value["hookSpecificOutput"]["additionalContext"]
@@ -92,7 +86,6 @@ fn write_json(env: &CliEnv, name: &str, value: &Value) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A project with these planned steps, declared by `session`.
 fn declare(env: &CliEnv, session: &str, nodes: &[&str]) {
     let project = write_json(
         env,
@@ -152,8 +145,6 @@ fn init_claude(env: &CliEnv, session: Option<&str>, harness_session: &str, pid: 
     expect_success(&command.output().expect("init"), "init")
 }
 
-// Observation 1: after `/clear` the conversation has a new harness session id.
-
 #[test]
 fn clear_keeps_the_agendar_session_and_its_steps() {
     let mut env = CliEnv::new("demo");
@@ -177,15 +168,12 @@ fn clear_keeps_the_agendar_session_and_its_steps() {
         assert_eq!(next, first, "{source} continues the Agendar session");
         silent(&hook(&env, "stop", &stop_input(id, &env.repo), me()));
     }
-    // The step is still this session's.
     let settle = expect_success(&env.run_as(&first, &["settle"]), "settle");
     assert_eq!(settle["data"]["yours"][0]["node"], "core/wake");
 }
 
 #[test]
 fn a_stop_under_a_new_id_with_no_session_start_continues_the_session() {
-    // The observed case: SessionStart after `/clear` never reached this
-    // project, and the first hook to see the new id was Stop.
     let mut env = CliEnv::new("demo");
     env.init();
     let first = started(&hook(
@@ -215,7 +203,6 @@ fn hooks_from_an_unlinked_umbrella_folder_speak_for_the_process_session() {
     let mut env = CliEnv::new("demo");
     env.init();
     let umbrella = env.root.path().to_path_buf();
-    // Not registered yet: an unlinked folder is not Agendar's, silent.
     silent(&hook(
         &env,
         "session-start",
@@ -242,6 +229,25 @@ fn hooks_from_an_unlinked_umbrella_folder_speak_for_the_process_session() {
 }
 
 #[test]
+fn a_conversation_that_moves_from_an_unlinked_folder_into_the_repo_stays_silent() {
+    let mut env = CliEnv::new("demo");
+    env.init();
+    let umbrella = env.root.path().to_path_buf();
+    silent(&hook(
+        &env,
+        "session-start",
+        &start_input("conversation", &umbrella, "startup"),
+        me(),
+    ));
+    silent(&hook(
+        &env,
+        "stop",
+        &stop_input("conversation", &env.repo),
+        me(),
+    ));
+}
+
+#[test]
 fn another_process_never_continues_a_session_by_a_new_id() {
     let mut env = CliEnv::new("demo");
     env.init();
@@ -255,7 +261,6 @@ fn another_process_never_continues_a_session_by_a_new_id() {
         &start_input("their-conversation", &env.repo, "startup"),
         other.id(),
     ));
-    // This process clears: it has no session of its own, so it gets a new one.
     let mine = started(&hook(
         &env,
         "session-start",
@@ -266,8 +271,6 @@ fn another_process_never_continues_a_session_by_a_new_id() {
     other.wait().expect("reap");
     assert_ne!(mine, theirs);
 }
-
-// Observation 2: `init --session X --harness-session NEW`.
 
 #[test]
 fn init_with_a_session_binds_the_new_harness_id_to_it() {
@@ -283,7 +286,6 @@ fn init_with_a_session_binds_the_new_harness_id_to_it() {
     let bound = init_claude(&env, Some(&first), "after-clear", me());
     assert_eq!(bound["data"]["session"], first.as_str(), "no new session");
     assert!(bound["data"].get("session_note").is_none());
-    // The hooks now speak for the same session.
     silent(&hook(
         &env,
         "stop",
@@ -317,14 +319,11 @@ fn init_never_binds_a_session_another_running_process_holds() {
     let note = refused["data"]["session_note"].as_str().expect("note");
     assert!(note.contains("another running process holds it"), "{note}");
 
-    // Its process is gone: the session may be taken back.
     other.kill().expect("kill");
     other.wait().expect("reap");
     let taken = init_claude(&env, Some(&theirs), "resumed-conversation", me());
     assert_eq!(taken["data"]["session"], theirs.as_str());
 }
-
-// Observation 3: Stop holds for what the session owes, once per state.
 
 #[test]
 fn stop_never_holds_for_planned_steps_nobody_holds() {
@@ -349,7 +348,6 @@ fn stop_never_holds_for_planned_steps_nobody_holds() {
         );
         silent(&stop);
     }
-    // `settle` still counts them.
     let settle = expect_success(&env.run_as(&session, &["settle"]), "settle");
     assert_eq!(settle["data"]["planned"], 3);
 }
@@ -377,11 +375,9 @@ fn stop_holds_once_per_state_of_a_step_past_its_eta() {
             .expect("reason")
             .contains("past its estimate")
     );
-    // Later turns of the same conversation, same state: not held again.
     silent(&stop());
     silent(&stop());
 
-    // A new ETA that passes is a new state: held once more.
     expect_success(
         &env.run_as(
             &session,

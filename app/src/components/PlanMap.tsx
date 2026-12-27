@@ -1,30 +1,21 @@
-/**
- * The plan as a milestone roadmap: one lane per milestone on a vertical spine.
- * Finished lanes start collapsed into a row of status squares; open lanes draw
- * their part of the dependency graph at full size. Tracing uses the whole
- * plan, so selecting a step lights its upstream and downstream in every lane.
- */
-
 import { correctionReason } from "../state/claim";
 import { tx } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FeatureState, Graph as GraphDto, ProjectState } from "../api/types";
-import { buildLanes, focusWindow, type Lane } from "../graph/lanes";
+import { buildLanes, focusWindow, frontierOrder, type Lane } from "../graph/lanes";
 import { layoutLane } from "../graph/layout";
 import type { MotionPulse } from "../graph/motion";
 import { highlightSets, indexGraph } from "../graph/traversal";
 import { Graph, type GraphPlay } from "./Graph";
 import { Icon } from "./Icon";
 import { useElementWidth } from "../hooks/useElementWidth";
+import { isWatching } from "../state/moving";
 import { reviewWaiting, waitsForReview } from "../state/project";
 import { Untouched } from "./Untouched";
+import "../styles/plan-frontier.css";
 
 interface PlanMapProps {
   graph: GraphDto;
-  /**
-   * `graph` is the snapshot's outline (`planOutline`), not the answered graph:
-   * lanes and counts show, and each open lane keeps its room empty.
-   */
   outline?: boolean;
   project: ProjectState;
   selected: string | null;
@@ -37,29 +28,29 @@ interface PlanMapProps {
   onPlayed: (answerId: string) => void;
   canMutate?: boolean;
   onRefresh?: (() => void) | undefined;
+  untouchedSignal?: number;
 }
 
-type SquareState = "verified" | "done" | "review" | "doing" | "you" | "stopped" | "todo" | "dropped";
+type SquareState = "verified" | "done" | "review" | "doing" | "watching" | "you" | "stopped" | "todo" | "dropped";
 
-/** `waiting`: steps with a review pending (`reviewWaiting`); without it a done step reads finished. */
 export function squareState(feature: FeatureState, waiting?: ReadonlySet<string>): SquareState {
   if (feature.progress === "dropped") return "dropped";
   if (feature.phase === "in_review" || (waiting && waitsForReview(feature, waiting))) return "review";
   if (feature.progress === "verified") return "verified";
   if (feature.progress === "done") return "done";
   if (feature.gate === "awaiting_decision") return "you";
-  // The claim decides when the core sends one: a claim that ended is stopped.
+  if (isWatching(feature)) return "watching";
   if (feature.claim ? feature.claim.state === "free" : feature.liveness === "lost") return "stopped";
   if (feature.progress === "doing") return "doing";
   return "todo";
 }
 
-/** Independent steps: the moving and waiting ones first, finished, then dropped. */
 function freeRank(project: ProjectState) {
   const order: Record<SquareState, number> = {
     you: 0,
     stopped: 1,
     doing: 2,
+    watching: 2,
     todo: 3,
     review: 4,
     done: 5,
@@ -73,12 +64,31 @@ function freeRank(project: ProjectState) {
   };
 }
 
-function laneStatus(lane: Lane): string {
-  if (lane.complete) return tx("plan.all_done");
-  const rest = lane.total - lane.finished - lane.active;
-  return [lane.active ? tx("plan.in_progress", { n: lane.active }) : "", rest ? tx("plan.to_go", { n: rest }) : ""]
+export function laneStatus(lane: Lane): string {
+  const dropped = lane.dropped ? tx("plan.completed_dropped", { n: lane.dropped }) : "";
+  if (lane.complete) return [tx("plan.all_done"), dropped].filter(Boolean).join(" · ");
+  const watching = lane.watching ?? 0;
+  const boundedActive = Math.max(0, lane.active - watching);
+  const rest = Math.max(0, lane.total - lane.finished - boundedActive);
+  const held = Math.max(0, lane.active - lane.working - watching - lane.stale);
+  return [
+    lane.working ? tx("plan.lane_working", { n: lane.working }) : "",
+    watching ? tx("plan.lane_watching", { n: watching }) : "",
+    held ? tx("plan.in_progress", { n: held }) : "",
+    lane.stale ? tx("plan.lane_stale", { n: lane.stale }) : "",
+    rest ? tx("plan.to_go", { n: rest }) : "",
+    dropped,
+  ]
     .filter(Boolean)
     .join(" · ");
+}
+
+const plural = (n: number) => (n === 1 ? tx("plan.steps.one") : tx("plan.steps.other", { n }));
+
+export function showFinishedLabel(finished: number, dropped: number): string {
+  if (dropped > 0 && finished > 0) return tx("plan.show_finished_dropped", { n: finished, d: dropped });
+  if (dropped > 0) return tx("plan.show_dropped", { d: dropped });
+  return tx("plan.show_finished", { n: finished });
 }
 
 export function PlanMap({
@@ -95,9 +105,9 @@ export function PlanMap({
   onPlayed,
   canMutate = false,
   onRefresh,
+  untouchedSignal,
 }: PlanMapProps) {
   const whole = useMemo(() => buildLanes(graph, project.features), [graph, project.features]);
-  /** Untouched steps leave their lane's drawing for the folded last lane; lane counts keep them. */
   const untouched = useMemo(
     () => whole.lanes.flatMap((lane) => lane.features.filter((feature) => feature.untouched)),
     [whole.lanes],
@@ -121,7 +131,6 @@ export function PlanMap({
     return highlightSets(indexGraph(graph), selected).nodes;
   }, [graph, selected]);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  /** Lanes showing every step instead of the window around current work. */
   const [showAll, setShowAll] = useState<Record<string, boolean>>({});
   const windows = useMemo(
     () => new Map(plan.lanes.map((lane) => [lane.key, focusWindow(lane, project.features)])),
@@ -130,14 +139,14 @@ export function PlanMap({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const width = useElementWidth(wrapRef, 720);
   const rank = useMemo(() => freeRank(project), [project]);
+  const order = useMemo(() => frontierOrder(plan.lanes), [plan.lanes]);
+  const [completedOpen, setCompletedOpen] = useState(false);
   const waiting = useMemo(() => reviewWaiting(project), [project]);
 
-  /** A lane with nothing to draw (all its open steps are untouched) stays a row of squares. */
   const isOpen = (lane: Lane): boolean => lane.graph.nodes.length > 0 && (toggled[lane.key] ?? !lane.complete);
   const selectedLane = selected ? plan.laneOf.get(selected) : undefined;
   const playLane = play ? plan.laneOf.get(play.from) : undefined;
 
-  // A selection or an unblock moment in a collapsed lane opens that lane.
   useEffect(() => {
     for (const key of [selectedLane, playLane]) {
       if (key === undefined) continue;
@@ -148,10 +157,12 @@ export function PlanMap({
     }
   }, [plan.lanes, playLane, selectedLane, toggled]);
 
-  // A selection hidden by a lane's window shows that whole lane.
+  useEffect(() => {
+    if (order.completed.some((lane) => lane.key === selectedLane || lane.key === playLane)) setCompletedOpen(true);
+  }, [order.completed, playLane, selectedLane]);
+
   useEffect(() => {
     if (!selectedLane || showAll[selectedLane] || !selected) return;
-    // An untouched step is drawn in the last lane, not in its milestone.
     if (!plan.lanes.some((lane) => lane.graph.nodes.some((node) => node.id === selected))) return;
     const window = windows.get(selectedLane);
     if (window && !window.graph.nodes.some((node) => node.id === selected)) {
@@ -159,144 +170,196 @@ export function PlanMap({
     }
   }, [plan.lanes, selected, selectedLane, showAll, windows]);
 
-  // An unblock whose source is not drawn (an answered decision) has nothing to
-  // animate; mark it played so it is never retried.
-  // The outline has no decision nodes: only the answered graph can tell.
   useEffect(() => {
     if (!outline && play && !play.played && playLane === undefined) onPlayed(play.answerId);
   }, [onPlayed, outline, play, playLane]);
 
   if (!plan.lanes.length) return <div className="muted-note">{tx("plan.none")}</div>;
 
-  return (
-    <div className="pmap" ref={wrapRef} aria-busy={outline || undefined}>
-      {plan.lanes.map((lane) => {
-        const open = isOpen(lane);
-        const state = lane.complete ? "verified" : lane.active || lane.finished ? "doing" : "todo";
-        return (
-          <section className="plane" key={lane.key} data-lane={lane.key} aria-label={lane.label}>
-            <span className={`plane-dot gd ${state}`} aria-hidden="true">
-              {lane.complete ? <Icon name="check" /> : null}
+  const emptyWindow = (lane: Lane): boolean => {
+    const window = windows.get(lane.key)!;
+    return window.graph.nodes.length === 0 && window.hiddenFinished > 0;
+  };
+
+  const laneSection = (lane: Lane) => {
+    const open = isOpen(lane);
+    const watching = lane.watching ?? 0;
+    const staleOnly = !lane.complete && lane.working === 0 && watching === 0 && lane.stale > 0 && lane.active === lane.stale;
+    const watchingOnly = !lane.complete && lane.working === 0 && lane.stale === 0 && watching > 0 && lane.active === watching;
+    const state = lane.complete
+      ? "verified"
+      : staleOnly
+        ? "stale"
+        : watchingOnly
+          ? "watching"
+          : lane.active || lane.finished
+            ? "doing"
+            : "todo";
+    return (
+      <section className="plane" key={lane.key} data-lane={lane.key} aria-label={lane.label}>
+        <span className={`plane-dot gd ${state}`} aria-hidden="true">
+          {lane.complete ? (
+            <Icon name="check" />
+          ) : staleOnly ? (
+            <Icon name="alert-triangle" />
+          ) : watchingOnly ? (
+            <Icon name="radio" />
+          ) : null}
+        </span>
+        <button
+          type="button"
+          className="plane-h"
+          aria-expanded={open}
+          onClick={() => setToggled((current) => ({ ...current, [lane.key]: !open }))}
+        >
+          <Icon name="chevron-right" className="plane-chev" />
+          <span className="plane-name">{lane.label}</span>
+          {lane.total > 0 ? (
+            <span className="plane-count">
+              {lane.finished}/{lane.total}
             </span>
-            <button
-              type="button"
-              className="plane-h"
-              aria-expanded={open}
-              onClick={() => setToggled((current) => ({ ...current, [lane.key]: !open }))}
-            >
-              <Icon name="chevron-right" className="plane-chev" />
-              <span className="plane-name">{lane.label}</span>
-              <span className="plane-count">
-                {lane.finished}/{lane.total}
-              </span>
-              <span className="plane-status">{laneStatus(lane)}</span>
-            </button>
-            {open ? (
-              <div className="plane-body">
-                {(() => {
-                  const window = windows.get(lane.key)!;
-                  const windowed =
-                    window.hiddenBefore > 0 || window.hiddenAfter > 0 || window.hiddenFinished > 0;
-                  if (!windowed) return null;
-                  const all = showAll[lane.key] === true;
-                  const plural = (n: number) => (n === 1 ? tx("plan.steps.one") : tx("plan.steps.other", { n }));
-                  return (
-                    <div className="plane-window">
-                      {all ? (
+          ) : null}
+          <span className={`plane-status${watchingOnly ? " watching" : ""}`}>{laneStatus(lane)}</span>
+        </button>
+        {open ? (
+          <div className="plane-body">
+            {(() => {
+              const window = windows.get(lane.key)!;
+              const windowed =
+                window.hiddenBefore > 0 || window.hiddenAfter > 0 || window.hiddenFinished > 0;
+              if (!windowed) return null;
+              const all = showAll[lane.key] === true;
+              return (
+                <div className="plane-window">
+                  {!all && emptyWindow(lane) ? (
+                    <span className="pfront-only">{tx("plan.completed_only")}</span>
+                  ) : null}
+                  {all ? (
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => setShowAll((current) => ({ ...current, [lane.key]: false }))}
+                    >
+                      {window.hiddenFinished && !window.hiddenBefore && !window.hiddenAfter
+                        ? tx("plan.hide_finished")
+                        : tx("plan.focus")}
+                    </button>
+                  ) : (
+                    <>
+                      {window.hiddenBefore ? (
                         <button
                           type="button"
                           className="link"
-                          onClick={() => setShowAll((current) => ({ ...current, [lane.key]: false }))}
+                          onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
                         >
-                          {window.hiddenFinished && !window.hiddenBefore && !window.hiddenAfter
-                            ? tx("plan.hide_finished")
-                            : tx("plan.focus")}
+                          {tx("plan.show_before", { what: plural(window.hiddenBefore) })}
                         </button>
-                      ) : (
-                        <>
-                          {window.hiddenBefore ? (
-                            <button
-                              type="button"
-                              className="link"
-                              onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
-                            >
-                              {tx("plan.show_before", { what: plural(window.hiddenBefore) })}
-                            </button>
-                          ) : null}
-                          {window.hiddenAfter ? (
-                            <button
-                              type="button"
-                              className="link"
-                              onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
-                            >
-                              {tx("plan.show_after", { what: plural(window.hiddenAfter) })}
-                            </button>
-                          ) : null}
-                          {window.hiddenFinished ? (
-                            <button
-                              type="button"
-                              className="link"
-                              onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
-                            >
-                              {tx("plan.show_finished", { n: window.hiddenFinished })}
-                            </button>
-                          ) : null}
-                        </>
-                      )}
-                    </div>
-                  );
-                })()}
-                {(() => {
-                  const window = windows.get(lane.key)!;
-                  const shown = showAll[lane.key] ? lane.graph : window.graph;
-                  const layout = layoutLane(shown, Math.max(240, width - 40), rank);
-                  if (outline) {
-                    // The room the lane's drawing takes, kept until the graph answers.
-                    return (
-                      <div className="gwrap" aria-hidden="true">
-                        <div className="gstage" style={{ width: layout.width, height: layout.height }} />
-                      </div>
-                    );
-                  }
-                  const after =
-                    !showAll[lane.key] && window.after.size
-                      ? new Map([...plan.after, ...window.after])
-                      : plan.after;
-                  return (
-                    <Graph
-                      graph={shown}
-                      layout={layout}
-                      after={after}
-                      traceGraph={graph}
-                      project={project}
-                      selected={selected}
-                      onSelect={onSelect}
-                      onOpenNeed={onOpenNeed}
-                      motion={motion}
-                      pulses={pulses}
-                      pulseToken={pulseToken}
-                      play={playLane === lane.key ? play : null}
-                      onPlayed={onPlayed}
-                    />
-                  );
-                })()}
-              </div>
-            ) : (
-              <div className="plane-squares" aria-hidden="true">
-                {lane.features.map((feature) => (
-                  <i
-                    key={feature.node}
-                    className={`${squareState(feature, waiting)}${
-                      traced && !traced.has(`feature:${feature.node}`) ? " dim" : ""
-                    }`}
-                    title={feature.correction ? `${feature.title} · ${correctionReason(feature.correction)}` : feature.title}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-        );
-      })}
+                      ) : null}
+                      {window.hiddenAfter ? (
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
+                        >
+                          {tx("plan.show_after", { what: plural(window.hiddenAfter) })}
+                        </button>
+                      ) : null}
+                      {window.hiddenFinished ? (
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => setShowAll((current) => ({ ...current, [lane.key]: true }))}
+                        >
+                          {showFinishedLabel(window.hiddenFinished - window.hiddenDropped, window.hiddenDropped)}
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+            {(() => {
+              const window = windows.get(lane.key)!;
+              const shown = showAll[lane.key] ? lane.graph : window.graph;
+              if (!showAll[lane.key] && emptyWindow(lane)) return null;
+              const layout = layoutLane(shown, Math.max(240, width - 40), rank);
+              if (outline) {
+                return (
+                  <div className="gwrap" aria-hidden="true">
+                    <div className="gstage" style={{ width: layout.width, height: layout.height }} />
+                  </div>
+                );
+              }
+              const after =
+                !showAll[lane.key] && window.after.size
+                  ? new Map([...plan.after, ...window.after])
+                  : plan.after;
+              return (
+                <Graph
+                  graph={shown}
+                  layout={layout}
+                  after={after}
+                  traceGraph={graph}
+                  project={project}
+                  selected={selected}
+                  onSelect={onSelect}
+                  onOpenNeed={onOpenNeed}
+                  motion={motion}
+                  pulses={pulses}
+                  pulseToken={pulseToken}
+                  play={playLane === lane.key ? play : null}
+                  onPlayed={onPlayed}
+                />
+              );
+            })()}
+          </div>
+        ) : (
+          <div className="plane-squares" aria-hidden="true">
+            {lane.features.map((feature) => (
+              <i
+                key={feature.node}
+                className={`${squareState(feature, waiting)}${
+                  traced && !traced.has(`feature:${feature.node}`) ? " dim" : ""
+                }`}
+                title={feature.correction ? `${feature.title} · ${correctionReason(feature.correction)}` : feature.title}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  return (
+    <div className="pmap" ref={wrapRef} aria-busy={outline || undefined}>
+      {order.open.map(laneSection)}
+      {order.completed.length ? (
+        <section className="plane pfront-done" data-completed aria-label={tx("plan.completed_label")}>
+          <span className="plane-dot gd verified" aria-hidden="true">
+            <Icon name="check" />
+          </span>
+          <button
+            type="button"
+            className="plane-h"
+            aria-expanded={completedOpen}
+            onClick={() => setCompletedOpen((current) => !current)}
+          >
+            <Icon name="chevron-right" className="plane-chev" />
+            <span className="plane-name">
+              {order.completed.length === 1
+                ? tx("plan.completed_one")
+                : tx("plan.completed_other", { n: order.completed.length })}
+            </span>
+            <span className="plane-count">{plural(order.completed.reduce((sum, lane) => sum + lane.total, 0))}</span>
+            <span className="plane-status pfront-done-strip" aria-hidden="true">
+              {order.completed.map((lane) => (
+                <i key={lane.key} title={`${lane.label} · ${lane.finished}/${lane.total}`} />
+              ))}
+            </span>
+          </button>
+          {completedOpen ? <div className="pfront-done-list">{order.completed.map(laneSection)}</div> : null}
+        </section>
+      ) : null}
       <Untouched
         project={project}
         steps={untouched}
@@ -304,6 +367,7 @@ export function PlanMap({
         onSelect={onSelect}
         canMutate={canMutate}
         onRefresh={onRefresh}
+        openSignal={untouchedSignal}
       />
     </div>
   );

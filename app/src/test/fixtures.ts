@@ -1,14 +1,21 @@
-/**
- * Labelled DTO fixtures and a fake typed client. All IPC is mocked here and
- * only here; production code always talks through `src/api/client.ts`.
- */
-
 import { ownOption } from "../api/format";
-import { ApiError, type AgendarClient, type Transport } from "../api/client";
+import { ApiError, type AgendarClient } from "../api/client";
 import { cardRisk } from "../api/format";
 import { AnswerAction } from "../state/answer";
+import { FixtureMailbox, isRefusal, reportAnnotations, type MailResult } from "../dev/fixtureMail";
+import { FixtureWake } from "../dev/fixtureWake";
 import type { ProjectProps } from "../views/Project";
 import type {
+  MailEditRequest,
+  MailPostRequest,
+  MailMarkReadRequest,
+  MailReactRequest,
+  MailSetStatusRequest,
+  MailArchiveRequest,
+  MailDeleteRequest,
+  MailSetTagsRequest,
+  MailMergeTagsRequest,
+  MailHandoffActionRequest,
   GlassRegion,
   GlassTint,
   WindowChrome,
@@ -41,10 +48,16 @@ import type {
   CheckUpdatesData,
   OpenReleaseData,
   OpenReportRequest,
+  OpenUrlData,
+  OpenUrlRequest,
   Binding,
   GetBindingsData,
   SetBindingRequest,
   SetBindingData,
+  SkillData,
+  SkillReport,
+  SkillRequest,
+  BindAllData,
   UnlinkRepoRequest,
   NeedsYouItem,
   Preferences,
@@ -66,6 +79,10 @@ import type {
   DismissNeedRequest,
   SetupLocation,
   Snapshot,
+  RequestWakeRequest,
+  SetWakeConfigRequest,
+  SetPluginAttachmentRequest,
+  RemoveStandalonePluginRequest,
 } from "../api/types";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -73,12 +90,10 @@ export function sha(n: number): string {
   return n.toString(16).padStart(2, "0").repeat(32);
 }
 
-/** Empty graph by default; a test publishes nodes with `client.graph = …`. */
 export function makeGraph(overrides: Partial<Graph> = {}): Graph {
   return { nodes: [], edges: [], ...overrides };
 }
 
-/** Props one project page needs, so tests set only what they assert. */
 export function projectProps(
   project: ProjectState,
   client: FakeClient,
@@ -345,8 +360,6 @@ export function makeProject(
   };
 }
 
-// --- Delivery review fixtures ------------------------------------------------
-
 export function textBlob(sha256 = sha(0x81), ext = "txt"): BlobRef {
   return { host: "h-fixture", sha256, ext, bytes: 64 };
 }
@@ -358,7 +371,6 @@ export function imageBlob(sha256 = sha(0x82)): BlobRef {
 export const DELIVERY_ID = ulid(600);
 export const DELIVERY_RECEIPT = ulid(602);
 export const DELIVERY_ASK = ulid(603);
-export const DELIVERY_REPORT = sha(0x83);
 
 export function makeDelivery(overrides: Partial<DeliveryState> = {}): DeliveryState {
   return {
@@ -372,9 +384,6 @@ export function makeDelivery(overrides: Partial<DeliveryState> = {}): DeliverySt
         kind: "cli_transcript",
         body: {
           blob: textBlob(),
-          // The exact profile the cross-language approval-revision golden uses
-          // (`the_absent_approval_revision_is_the_documented_hash` in the core
-          // test suite asserts the same two hashes).
           check: {
             criterion: "title",
             argv: [
@@ -432,7 +441,6 @@ export function makeDelivery(overrides: Partial<DeliveryState> = {}): DeliverySt
   };
 }
 
-/** The same delivery with a different proposed check profile. */
 export function makeCheckDelivery(check: Partial<DemoCheck>): DeliveryState {
   const base = makeDelivery();
   return {
@@ -472,10 +480,6 @@ export function makeReviewNeed(
   };
 }
 
-/**
- * A project whose delivery still waits for review: the receipt that produced
- * it, the answered ask that carries the report, and the review need.
- */
 export function makeDeliveryProject(): {
   project: ProjectState;
   delivery: DeliveryState;
@@ -654,6 +658,7 @@ export function makeSnapshot(options: SnapshotOptions = {}): Snapshot {  const f
       ],
     },
     local: {
+      vault_id: "v-fixture",
       host: "h-fixture",
       received_at: EVALUATED_AT,
       health: "healthy",
@@ -670,7 +675,6 @@ function riskOf(card: DecisionCard): Reversibility {
   return cardRisk(card);
 }
 
-/** A snapshot whose `alpha` project holds a delivery waiting for review. */
 export function makeDeliverySnapshot(): Snapshot {
   const snapshot = makeSnapshot();
   const fixture = makeDeliveryProject();
@@ -679,10 +683,6 @@ export function makeDeliverySnapshot(): Snapshot {
   return snapshot;
 }
 
-/**
- * Dry-run plans the first-run Setup sees, shaped like the host contract. Paths
- * are neutral fixture locations; the timeouts match the hook installer.
- */
 export const PATH_LINK_PLAN: InstallPlan = {
   changes: [],
   requires_consent: true,
@@ -729,11 +729,6 @@ export const VAULT_RESULT: ConfigureVaultData = {
   host: "h01abcdefghjkmnpqrstvwxyz",
 };
 
-/**
- * Fake typed client used by every component test. It records calls, emits push
- * events and mutates its snapshot the way the real backend would after a
- * committed event, so views never need optimistic local state.
- */
 export class FakeClient implements AgendarClient {
   readonly mode = "tauri" as const;
   snapshot: Snapshot;
@@ -751,7 +746,6 @@ export class FakeClient implements AgendarClient {
   reportError: Error | null = null;
   approveError: Error | null = null;
   runError: Error | null = null;
-  /** First-run setup knobs: Vault result and per-plan install behavior. */
   vaultResult: ConfigureVaultData = structuredClone(VAULT_RESULT);
   vaultError: Error | null = null;
   setupLocations: SetupLocation[] = [];
@@ -763,16 +757,11 @@ export class FakeClient implements AgendarClient {
   hookPlanError: Error | null = null;
   hookInstallError: Error | null = null;
   setPreferencesError: Error | null = null;
-  /** Result reported by `run_check`; never a fabricated Seen on its own. */
   checkResult: CheckResult = "passed";
-  /** Approved profiles in approval order. */
   readonly approvals: unknown[] = [];
-  /** Blob bodies answered by `read_report`, keyed by digest. */
   readonly reports = new Map<string, ReadReportData>();
   guardOverride: "easy" | "choose" | "confirm" | null = null;
-  /** Graph answered by `get_project`; tests publish their DTO here. */
   graph: Graph = makeGraph();
-  /** request id → exact canonical payload; a different retry is a conflict. */
   readonly journal = new Map<string, string>();
   private readonly listeners = new Map<string, Set<(payload: unknown) => void>>();
   private deferred: {
@@ -780,6 +769,11 @@ export class FakeClient implements AgendarClient {
     resolve: () => void;
   } | null = null;
   private tokens = new Map<string, PrepareAnswerRequest>();
+  mailError: Error | null = null;
+  annotationsError: Error | null = null;
+  readonly mailbox = new FixtureMailbox(ulid);
+  readonly wake = new FixtureWake(ulid);
+  wakeError: Error | null = null;
 
   constructor(snapshot: Snapshot = makeSnapshot()) {
     this.snapshot = structuredClone(snapshot);
@@ -790,7 +784,6 @@ export class FakeClient implements AgendarClient {
     this.order.push(command);
   }
 
-  /** Hold the next get_snapshot until release() is called. */
   holdSnapshot(): void {
     let resolve!: () => void;
     const promise = new Promise<void>((done) => {
@@ -823,7 +816,6 @@ export class FakeClient implements AgendarClient {
     return structuredClone(this.localConfig);
   }
 
-  /** `null`: the read fails. */
   storageUsage: StorageUsage | null = {
     evaluated_at: "2026-01-01T00:00:00.000Z",
     superseded_after_days: 30,
@@ -843,7 +835,7 @@ export class FakeClient implements AgendarClient {
     { harness: "claude_code", kind: "hooks", state: "bound", found: true, path: "/home/u/.claude/settings.json", detail: "Hooks installed." },
     { harness: "codex", kind: "hooks", state: "stale", found: true, path: "/home/u/.codex/hooks.json", detail: "rebind" },
     { harness: "cursor", kind: "mcp", state: "not_bound", found: true, path: "/home/u/.cursor/mcp.json", detail: "No agendar MCP server." },
-    { harness: "gemini", kind: "mcp", state: "not_bound", found: false, path: "/home/u/.gemini/settings.json", detail: "" },
+    { harness: "agy", kind: "mcp", state: "not_bound", found: false, path: "/home/u/.gemini/config/mcp_config.json", detail: "" },
     { harness: "dsh", kind: "manual", state: "manual", found: true, detail: "Add an MCP server row by hand." },
   ];
 
@@ -857,6 +849,39 @@ export class FakeClient implements AgendarClient {
     const binding = this.bindings.find((item) => item.harness === request.harness)!;
     binding.state = request.action === "bind" ? "bound" : "not_bound";
     return { binding: { ...binding } };
+  }
+
+  skillReport: SkillReport = {
+    version: "0.2.0",
+    sha256: "a".repeat(64),
+    local: { path: "/home/u/.local/share/dev.agendar.app/skills/agendar", state: "missing" },
+    agents: [
+      { agent: "claude", path: "/home/u/.claude/skills/agendar", state: "absent" },
+      { agent: "agents", path: "/home/u/.agents/skills/agendar", state: "other_install" },
+      { agent: "agy", path: "/home/u/.gemini/config/skills/agendar", state: "no_agent" },
+    ],
+  };
+
+  async skill(request: SkillRequest): Promise<SkillData> {
+    this.record("skill", request);
+    if (request.action === "install") {
+      this.skillReport.local = { ...this.skillReport.local, state: "current", version: "0.2.0", sha256: "a".repeat(64) };
+      for (const entry of this.skillReport.agents) {
+        if (entry.state === "absent" || entry.state === "copy_stale") entry.state = "linked";
+      }
+    }
+    return { skill: structuredClone(this.skillReport) };
+  }
+
+  async bindAll(): Promise<BindAllData> {
+    this.record("set_binding", { action: "bind_all" });
+    const results = this.bindings.map((binding) => {
+      if (!binding.found) return { harness: binding.harness, result: "not_found" as const };
+      if (binding.state !== "not_bound") return { harness: binding.harness, result: "already_bound" as const };
+      binding.state = "bound";
+      return { harness: binding.harness, result: "bound" as const };
+    });
+    return { ...(await this.getBindings()), results };
   }
 
   async openReport(request: OpenReportRequest): Promise<OpenReportData> {
@@ -969,7 +994,6 @@ export class FakeClient implements AgendarClient {
 
   async answerDecision(request: AnswerDecisionRequest): Promise<AnswerDecisionData> {
     this.record("answer_decision", request);
-    // A reserved request id is retried identically; different input is a conflict.
     const payload = JSON.stringify(request);
     const previous = this.journal.get(request.request_id);
     if (previous !== undefined && previous !== payload) {
@@ -1091,13 +1115,148 @@ export class FakeClient implements AgendarClient {
     return { event_id: ulid(502) };
   }
 
-  /** Thrown by `dropSteps` when set; nothing is dropped then. */
   dropError: Error | null = null;
 
   async dropSteps(request: { nodes: string[] }) {
     this.record("drop_steps", request);
     if (this.dropError) throw this.dropError;
     return { event_ids: request.nodes.map((_, index) => ulid(600 + index)) };
+  }
+
+  async closeSteps(request: { nodes: string[] }) {
+    this.record("close_steps", request);
+    return { event_ids: request.nodes.map((_, index) => ulid(620 + index)) };
+  }
+
+  async reopenSteps(request: { nodes: string[] }) {
+    this.record("reopen_steps", request);
+    return { event_ids: request.nodes.map((_, index) => ulid(640 + index)) };
+  }
+
+  private mail<T>(command: string, request: unknown, run: () => MailResult<T>): T {
+    this.record(command, request);
+    if (this.mailError) throw this.mailError;
+    const result = run();
+    if (isRefusal(result)) {
+      throw new ApiError({ ...result.refused, hint: "Refresh the project.", retryable: false });
+    }
+    return result;
+  }
+
+  async requestPoint(request: import("../api/types").PointRequest) {
+    return { event_id: request.request_id };
+  }
+
+  async mailPost(request: MailPostRequest) {
+    return this.mail("mail_post", request, () =>
+      this.mailbox.post(this.snapshot.state.projects[request.project], request, this.snapshot.state.projects),
+    );
+  }
+
+  async mailEdit(request: MailEditRequest) {
+    return this.mail("mail_edit", request, () =>
+      this.mailbox.edit(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailReact(request: MailReactRequest) {
+    return this.mail("mail_react", request, () =>
+      this.mailbox.react(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailSetStatus(request: MailSetStatusRequest) {
+    return this.mail("mail_set_status", request, () =>
+      this.mailbox.setStatus(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailArchive(request: MailArchiveRequest) {
+    return this.mail("mail_archive", request, () =>
+      this.mailbox.archive(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailDelete(request: MailDeleteRequest) {
+    return this.mail("mail_delete", request, () =>
+      this.mailbox.remove(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailMarkRead(request: MailMarkReadRequest) {
+    return this.mail("mail_mark_read", request, () =>
+      this.mailbox.markRead(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailSetTags(request: MailSetTagsRequest) {
+    return this.mail("mail_set_tags", request, () =>
+      this.mailbox.setTags(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async mailHandoffAction(request: MailHandoffActionRequest) {
+    return this.mail("mail_handoff_action", request, () =>
+      this.mailbox.handoffAction(this.snapshot.state.projects, request),
+    );
+  }
+
+  async mailMergeTags(request: MailMergeTagsRequest) {
+    return this.mail("mail_merge_tags", request, () =>
+      this.mailbox.mergeTags(this.snapshot.state.projects[request.project], request),
+    );
+  }
+
+  async requestWake(request: RequestWakeRequest) {
+    return this.mail("request_wake", request, () => {
+      if (this.wakeError) throw this.wakeError;
+      return this.wake.request(this.snapshot.state.projects[request.project], request);
+    });
+  }
+
+  private linkedProjects(): string[] {
+    return [...new Set(Object.values(this.localConfig.repos))];
+  }
+
+  async listThemePacks() {
+    this.record("list_theme_packs", {});
+    return [];
+  }
+
+  async listStandalonePlugins() {
+    this.record("list_standalone_plugins", {});
+    return { packs: [], warnings: [], attachments: [] };
+  }
+
+  async setPluginAttachment(request: SetPluginAttachmentRequest) {
+    this.record("set_plugin_attachment", request);
+    return {
+      packs: [], warnings: [],
+      attachments: request.plugin ? [{ theme: request.theme, slot: request.slot, plugin: request.plugin }] : [],
+    };
+  }
+
+  async removeStandalonePlugin(request: RemoveStandalonePluginRequest) {
+    this.record("remove_standalone_plugin", request);
+    return { packs: [], warnings: [], attachments: [] };
+  }
+
+  async getWakeConfig() {
+    this.record("get_wake_config", {});
+    if (this.wakeError) throw this.wakeError;
+    return this.wake.read(this.linkedProjects());
+  }
+
+  async setWakeConfig(request: SetWakeConfigRequest) {
+    return this.mail("set_wake_config", request, () => {
+      if (this.wakeError) throw this.wakeError;
+      return this.wake.write(request, this.linkedProjects());
+    });
+  }
+
+  async trackWindow(request: unknown) {
+    this.record("track_window", request);
+    return { event_id: ulid(660) };
   }
 
   async setPolicy(request: unknown) {
@@ -1119,11 +1278,16 @@ export class FakeClient implements AgendarClient {
     return { mime: "text/plain", sha256: request.blob.sha256 };
   }
 
+  async reportAnnotations(project: string, docSha256: string) {
+    this.record("report_annotations", { project, doc_sha256: docSha256 });
+    if (this.annotationsError) throw this.annotationsError;
+    return reportAnnotations(this.snapshot.state.projects[project], docSha256);
+  }
+
   async approveCheck(request: ApproveCheckRequest): Promise<ApproveCheckData> {
     this.record("approve_check", request);
     if (this.approveError) throw this.approveError;
     this.approvals.push(request.profile);
-    // The real command returns the profile digest (a 64-hex revision).
     return { approval_id: sha(0xa0 + this.approvals.length) };
   }
 
@@ -1154,6 +1318,11 @@ export class FakeClient implements AgendarClient {
       ...(request.motion !== undefined ? { motion: request.motion } : {}),
       ...(request.notifications !== undefined ? { notifications: request.notifications } : {}),
       ...(request.update_check !== undefined ? { update_check: request.update_check } : {}),
+      ...(request.notification_sound !== undefined ? { notification_sound: request.notification_sound } : {}),
+      ...(request.skin !== undefined ? { skin: request.skin } : {}),
+      ...(request.studio_mode !== undefined ? { studio_mode: request.studio_mode } : {}),
+      ...(request.layout !== undefined ? { layout: request.layout } : {}),
+      ...(request.studio_pack !== undefined ? { studio_pack: request.studio_pack } : {}),
       last_looked_at: request.mark_looked ? EVALUATED_AT : this.snapshot.preferences.last_looked_at,
       revision: sha(0x72),
     };
@@ -1168,7 +1337,6 @@ export class FakeClient implements AgendarClient {
     return { preferences: structuredClone(this.snapshot.preferences) };
   }
 
-  /** As the host does: the event is written and the reduced rows carry it. */
   async snoozeNeed(request: SnoozeNeedRequest): Promise<SnoozeNeedData> {
     this.record("snooze_need", request);
     const rows = [
@@ -1205,7 +1373,6 @@ export class FakeClient implements AgendarClient {
       }
       return { plan: structuredClone(source), installed: false };
     }
-    // Non-dry-run installs mirror the host consent and digest contract.
     if (!request.consent) {
       throw new ApiError({
         code: "E_CONSENT",
@@ -1265,7 +1432,7 @@ export class FakeClient implements AgendarClient {
     return { repo: request.repo, removed, project, project_still_linked, expected_config_revision: sha(0x74) };
   }
 
-  async showMain(target?: { project: string; item_id: string } | { view: "about" }): Promise<void> {
+  async showMain(target?: { project: string; item_id: string } | { view: "about" } | { view: "inbox" }): Promise<void> {
     this.record("show_main", target ?? {});
   }
 
@@ -1293,6 +1460,15 @@ export class FakeClient implements AgendarClient {
 
   async openRelease(): Promise<OpenReleaseData> {
     this.record("open_release", {});
+    return { opened: true };
+  }
+
+  async mailFile(request: ReadReportRequest & { message_id: string; action: "open" | "reveal"; name?: string }): Promise<void> {
+    this.record("mail_file", request);
+  }
+
+  async openUrl(request: OpenUrlRequest): Promise<OpenUrlData> {
+    this.record("open_url", request);
     return { opened: true };
   }
 
@@ -1388,43 +1564,6 @@ export class FakeClient implements AgendarClient {
   }
 }
 
-/** Transport wrapper for client-level tests. */
-export function transportFromClient(client: FakeClient): Transport {
-  return {
-    invoke: (command, request) => {
-      switch (command) {
-        case "get_snapshot":
-          return client.getSnapshot();
-        default:
-          return Promise.reject(new Error(`Unhandled fake invoke ${command} ${String(request)}`));
-      }
-    },
-    listen: (event, handler) => {
-      switch (event) {
-        case "agendar://changed":
-          return client.onChanged(handler as (event: ChangedEvent) => void);
-        case "agendar://health":
-          return client.onHealth(handler as (event: EventMap["agendar://health"]) => void);
-        case "agendar://unblock":
-          return client.onUnblock(handler as (event: EventMap["agendar://unblock"]) => void);
-        case "agendar://notification-focus":
-          return client.onNotificationFocus(
-            handler as (event: EventMap["agendar://notification-focus"]) => void,
-          );
-        case "agendar://update":
-          return client.onUpdate(handler as (event: EventMap["agendar://update"]) => void);
-        case "agendar://upload":
-          return client.onUpload(handler as (event: EventMap["agendar://upload"]) => void);
-        case "agendar://navigate":
-          return client.onNavigate(handler as (event: EventMap["agendar://navigate"]) => void);
-        default:
-          return Promise.resolve(() => undefined);
-      }
-    },
-  };
-}
-
-/** Usage numbers with nothing in them; tests fill in what they show. */
 export function emptyUsage(): UsageNumbers {
   const none = { count: 0, bytes: 0, local_bytes: 0 };
   return {

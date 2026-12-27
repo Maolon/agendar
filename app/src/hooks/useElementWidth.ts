@@ -1,6 +1,5 @@
 import { useEffect, useState, type RefObject } from "react";
 
-/** The element's laid-out width, kept current; `fallback` until it has one (and in jsdom). */
 export function useElementWidth<T extends HTMLElement>(ref: RefObject<T | null>, fallback: number): number {
   const [width, setWidth] = useState(fallback);
   useEffect(() => {

@@ -7,10 +7,8 @@ import { translator } from "../i18n";
 import { demoGap, demoGapLine } from "../state/demoGap";
 import { makeDelivery, makeProject, makeSnapshot } from "./fixtures";
 
-/** An event id whose time grows with `n`. */
 const at = (n: number) => `01J${n}${"0".repeat(22)}`;
 
-/** `named` is the index of the step the core says the clock runs for. */
 function gapProject(gapS: number, steps: Partial<FeatureState>[], named?: number): ProjectState {
   const project = makeProject("alpha");
   const base = project.features["core/one"]!;
@@ -29,9 +27,11 @@ function gapProject(gapS: number, steps: Partial<FeatureState>[], named?: number
   return project;
 }
 
-describe("demo budget, said in full", () => {
-  it("names the step the core records and the command that clears it", () => {
-    // The attempt ids say Importer is older: the core's field decides, not they.
+const LINE =
+  "No verifiable checkpoint for 5h (limit 4h): Search index has been running without proof or a reviewable output yet. Clears with the next reviewable delivery.";
+
+describe("proof budget, said in full", () => {
+  it("names the step the core records and what clears it, without the CLI", () => {
     const project = gapProject(
       18_000,
       [
@@ -45,8 +45,9 @@ describe("demo budget, said in full", () => {
     expect(gap.over).toBe(true);
     expect(gap.steps.map((step) => step.title)).toEqual(["Search index", "Importer"]);
     expect(demoGapLine(gap)).toBe(
-      "No demo for 5h (limit 4h): Search index and 1 more are started, not delivered. Clears when the agent runs agendar deliver.",
+      "No verifiable checkpoint for 5h (limit 4h): Search index and 1 more have been running without proof or a reviewable output yet. Clears with the next reviewable delivery.",
     );
+    expect(demoGapLine(gap)).not.toMatch(/No demo|agendar deliver/);
   });
 
   it("says a review clears it when everything in flight is delivered", () => {
@@ -54,7 +55,7 @@ describe("demo budget, said in full", () => {
     const delivery = makeDelivery({ node: "core/s0" });
     project.deliveries = { [delivery.id]: delivery };
     expect(demoGapLine(demoGap(project)!)).toBe(
-      "No demo for 5h (limit 4h): Search index waits for your review. Clears when you review.",
+      "No verifiable checkpoint for 5h (limit 4h): Search index waits for your review. Clears when you review.",
     );
   });
 
@@ -63,47 +64,89 @@ describe("demo budget, said in full", () => {
     expect(demoGap(gapProject(3_600, [{ title: "A", progress: "doing" }], 0))!.over).toBe(false);
   });
 
+  it("ignores abandoned, lost and dormant steps", () => {
+    const zombies = gapProject(
+      150_000,
+      [
+        {
+          title: "Abandoned",
+          progress: "doing",
+          claim: { state: "free", since: "2026-02-08T10:00:00.000Z", last_word: "2026-02-08T10:00:00.000Z" },
+        },
+        { title: "Lost", progress: "doing", liveness: "lost" },
+        { title: "Dormant", progress: "doing", dormant: true },
+      ],
+      0,
+    );
+    expect(demoGap(zombies)).toBeNull();
+    const { unmount } = render(<DemoGapNote project={zombies} />);
+    expect(screen.queryByRole("note")).toBeNull();
+    unmount();
+    const mixed = gapProject(
+      18_000,
+      [
+        { title: "Lost", progress: "doing", liveness: "lost" },
+        { title: "Live", progress: "doing", liveness: "live" },
+      ],
+      0,
+    );
+    const gap = demoGap(mixed)!;
+    expect(gap.review).toBe(false);
+    expect(gap.steps.map((step) => step.title)).toEqual([]);
+  });
+
   it("names no step when the core records none", () => {
     const gap = demoGap(gapProject(18_000, [{ title: "A", progress: "doing", attempt: at(1) }]))!;
     expect(gap.steps).toEqual([]);
-    expect(demoGapLine(gap)).toBe("No demo for 5h (limit 4h). Clears when the agent runs agendar deliver.");
+    expect(demoGapLine(gap)).toBe(
+      "No verifiable checkpoint for 5h (limit 4h). Clears with the next reviewable delivery.",
+    );
   });
 
   it("renders the core's reason with the step it names", () => {
     const args = { gap: "5h", limit: "4h", step: "Search index" };
     expect(translator("en")("budget.demo_gap", args)).toBe(
-      "No demo for 5h (limit 4h): Search index is started, not delivered.",
+      "No verifiable checkpoint for 5h (limit 4h): Search index has been running without proof or a reviewable output yet.",
     );
     expect(translator("zh-Hans")("budget.demo_gap", args)).toBe(
-      "已有 5h 没有演示（上限 4h）：Search index 已开始，未交付。",
+      "已持续 5h 无进展证据（上限 4h）：“Search index” 仍在运行，尚未产出可核验的中间证据或交付。",
     );
     expect(translator("zh-Hant")("budget.demo_gap", args)).toBe(
-      "已有 5h 沒有示範（上限 4h）：Search index 已開始，未交付。",
+      "已持續 5h 無進展證據（上限 4h）：「Search index」仍在執行，尚未產出可核驗的中間證據或交付。",
     );
-    expect(translator("en")("budget.demo_gap.no_step", args)).toBe("No demo for 5h (limit 4h).");
+    expect(translator("en")("budget.demo_gap.no_step", args)).toBe("No verifiable checkpoint for 5h (limit 4h).");
   });
 
-  it("keeps the command and the word agent in zh-Hans, and words zh-Hant", () => {
+  it("words every language without No demo, and keeps the command for the tooltip", () => {
     const hans = translator("zh-Hans");
-    expect(hans("gap.clear.deliver", { cmd: "agendar deliver" })).toBe("agent 运行 agendar deliver 后清除。");
-    expect(hans("gap.what", { d: "5小时", limit: "4小时" })).toBe("已有 5小时 没有演示（上限 4小时）");
-    expect(translator("zh-Hant")("gap.clear.deliver", { cmd: "agendar deliver" })).toContain("agendar deliver");
+    const hant = translator("zh-Hant");
+    expect(hans("gap.what", { d: "5小时", limit: "4小时" })).toBe("已持续 5小时 无进展证据（上限 4小时）");
+    expect(hant("gap.what", { d: "5小時", limit: "4小時" })).toBe("已持續 5小時 無進展證據（上限 4小時）");
+    expect(hans("gap.doing.one", { x: "A" })).toBe("“A” 仍在运行，尚未产出可核验的中间证据或交付");
+    expect(hant("gap.doing.one", { x: "A" })).toBe("「A」仍在執行，尚未產出可核驗的中間證據或交付");
+    expect(hans("variance.no_demo")).toBe("未验证");
+    expect(hant("variance.no_demo")).toBe("未驗證");
+    expect(translator("en")("variance.no_demo")).toBe("Unverified");
+    for (const lang of ["zh-Hans", "zh-Hant"] as const) {
+      expect(translator(lang)("gap.clear.deliver")).not.toContain("agendar deliver");
+      expect(translator(lang)("gap.hint", { cmd: "agendar deliver" })).toContain("agendar deliver");
+    }
   });
 
   it("puts one line under the project header only while over the limit", () => {
     const over = gapProject(18_000, [{ title: "Search index", progress: "doing", attempt: at(1) }], 0);
     const { unmount } = render(<DemoGapNote project={over} />);
     const note = screen.getByRole("note");
-    expect(note).toHaveTextContent(
-      "No demo for 5h (limit 4h): Search index is started, not delivered. Clears when the agent runs agendar deliver.",
-    );
-    expect(note.querySelector("code")).toHaveTextContent("agendar deliver");
+    expect(note).toHaveTextContent(LINE);
+    expect(note.querySelector("b")).toHaveTextContent("No verifiable checkpoint for 5h (limit 4h)");
+    expect(note.querySelector("code")).toBeNull();
+    expect(note).toHaveAttribute("title", "Agents clear this by running agendar deliver.");
     unmount();
     render(<DemoGapNote project={gapProject(3_600, [{ title: "A", progress: "doing" }], 0)} />);
     expect(screen.queryByRole("note")).toBeNull();
   });
 
-  it("explains the sidebar's No demo chip on hover and to a screen reader", () => {
+  it("explains the sidebar's unverified note on hover and to a screen reader", () => {
     const project = gapProject(18_000, [{ title: "Search index", progress: "doing", attempt: at(1) }], 0);
     project.summary.variance = "no_demo";
     project.needs_you = [];
@@ -113,8 +156,25 @@ describe("demo budget, said in full", () => {
     render(
       <Sidebar snapshot={snapshot} selection={null} quietOpen={false} onSelect={vi.fn()} onToggleQuiet={vi.fn()} />,
     );
-    const line = "No demo for 5h (limit 4h): Search index is started, not delivered. Clears when the agent runs agendar deliver.";
-    expect(screen.getByText("No demo")).toHaveAttribute("title", line);
-    expect(document.querySelector("[data-row='project:alpha']")).toHaveAttribute("aria-description", line);
+    expect(screen.getByText("4h+ unverified")).toHaveAttribute("title", LINE);
+    expect(screen.queryByText("No demo")).toBeNull();
+    expect(document.querySelector("[data-row='project:alpha']")).toHaveAttribute("aria-description", LINE);
+  });
+
+  it("raises no unverified note in the sidebar for a project of zombies", () => {
+    const project = gapProject(150_000, [{ title: "Gone", progress: "doing", liveness: "lost" }], 0);
+    project.summary.variance = "no_demo";
+    project.needs_you = [];
+    const snapshot = makeSnapshot();
+    snapshot.state.projects = { alpha: project };
+    snapshot.needs = [];
+    render(
+      <Sidebar snapshot={snapshot} selection={null} quietOpen={false} onSelect={vi.fn()} onToggleQuiet={vi.fn()} />,
+    );
+    const row = document.querySelector<HTMLElement>("[data-row='project:alpha']")!;
+    expect(row.querySelector(".punv")).toBeNull();
+    expect(row).not.toHaveAttribute("aria-description");
+    expect(row.querySelector(".track")).not.toBeNull();
+    expect(row.querySelector(".pstale")?.textContent).toBe("1 stale");
   });
 });

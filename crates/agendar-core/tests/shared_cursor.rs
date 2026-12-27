@@ -1,7 +1,3 @@
-//! The index's stored source cursor is a cache shared by every process: a new
-//! Service reads a current index without the ingest lock, and after one append
-//! only one process ingests.
-
 mod support;
 
 use std::sync::Arc;
@@ -38,7 +34,6 @@ fn scratch_with(fixture: &support::Fixture) -> Scratch {
 }
 
 impl Scratch {
-    /// A new process: a Service with an empty in-memory cache.
     fn new_service(&self) -> Service {
         Service::open(self.vault.root(), self.local.data_root()).expect("open service")
     }
@@ -120,7 +115,6 @@ fn a_new_service_reads_an_unchanged_vault_without_the_ingest_lock() {
         "the lock-free read fills the process cache"
     );
 
-    // A cached read (freshness, status) opens a current index without the lock too.
     let cached = scratch
         .new_service()
         .refresh_until(later, true, Some(Instant::now()))
@@ -183,7 +177,6 @@ fn a_second_ingester_after_the_same_append_writes_nothing() {
     first_read(&scratch, fixture.as_of);
     scratch.append_pulse(1000);
 
-    // Both ingesters observed the new Vault cursor before taking the lock.
     let observed = current_source_digest(&scratch.vault).expect("cursor");
     let mut first = open_index(&scratch.local, &scratch.vault).expect("first index");
     let mut second = open_index(&scratch.local, &scratch.vault).expect("second index");

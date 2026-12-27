@@ -1,5 +1,3 @@
-//! `agendar wait`: a real blocked process, bounded wake queries and deadlines.
-
 mod support;
 
 use std::fs;
@@ -127,9 +125,6 @@ impl Recorder {
     }
 }
 
-/// A recorder the test thread can wait on: the wait loop publishes every event,
-/// so a test can synchronise on an observed decision query instead of sleeping
-/// for a guessed duration. Every wait is bounded and fails instead of hanging.
 #[derive(Clone, Default)]
 struct SharedRecorder {
     recorder: Arc<Mutex<Recorder>>,
@@ -146,9 +141,6 @@ impl WaitObserver for SharedRecorder {
 }
 
 impl SharedRecorder {
-    /// Block until `count` decision queries were observed, then return the
-    /// events seen so far. `within` is a hard bound: a missing fact fails the
-    /// test with the recorded events instead of extending the wait.
     fn wait_for_queries(&self, count: usize, within: Duration) -> Vec<WaitEvent> {
         let deadline = Instant::now() + within;
         let mut recorder = self.recorder.lock().expect("recorder lock");
@@ -179,9 +171,6 @@ impl SharedRecorder {
     }
 }
 
-/// Bounded barrier on the child's own subscription fact: `agendar wait` records
-/// a runtime lease before its first query, so a visible lease means the child is
-/// listening for wakes. Replaces a fixed sleep that silently raced a cold spawn.
 fn wait_until_subscribed(env: &CliEnv, ask_id: &str, within: Duration) {
     let service = env.service();
     let deadline = Instant::now() + within;
@@ -246,7 +235,6 @@ fn wait_times_out_without_writing_stdout() {
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(900), "elapsed={elapsed:?}");
     assert!(elapsed < Duration::from_secs(5), "elapsed={elapsed:?}");
-    // The ask remains open.
     let inbox = expect_success(&env.run(&["inbox"]), "inbox");
     assert_eq!(inbox["data"]["packets"], json!([]));
 }
@@ -319,8 +307,6 @@ fn one_irrelevant_invalidation_and_one_answer_stay_bounded() {
                 &mut observer,
             )
         });
-        // Barrier: the waiting process ran its initial query before anything
-        // unrelated is appended.
         let initial = recorder.wait_for_queries(1, within);
         assert_eq!(
             queries_in(&initial),
@@ -329,7 +315,6 @@ fn one_irrelevant_invalidation_and_one_answer_stay_bounded() {
         );
         assert_eq!(initial.last(), Some(&WaitEvent::QueryInitial));
 
-        // An unrelated plan patch: a real file change that does not answer.
         let feature = json!({
             "title": "Unrelated",
             "slice": "core/other",
@@ -348,10 +333,6 @@ fn one_irrelevant_invalidation_and_one_answer_stay_bounded() {
             "feature declare",
         );
 
-        // Barrier: the unrelated change reached its own invalidation query
-        // before the answer exists, so the two wakes are ordered by facts, not
-        // by a guessed sleep. One irrelevant invalidation costs at most one
-        // query; the extra unit only tolerates a duplicated platform hint.
         let unrelated = recorder.wait_for_queries(2, within);
         assert_eq!(unrelated.last(), Some(&WaitEvent::QueryInvalidation));
         assert!(
@@ -373,9 +354,6 @@ fn one_irrelevant_invalidation_and_one_answer_stay_bounded() {
         recorder.queries() >= 2,
         "initial + invalidation were observed; events={events:?}"
     );
-    // The answer may share the invalidation query or need one more; the
-    // historical bound of six wake queries still tolerates platform hint
-    // duplicates and fails on a spin loop.
     assert!(
         recorder.queries() <= 6,
         "wake queries stay bounded; events={events:?}"

@@ -1,14 +1,9 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { AgendarClient } from "../api/client";
 import type { GlassRegion, GlassTint, WindowChrome } from "../api/types";
 
 const SOLID: WindowChrome = { overlay_titlebar: false, material: "solid" };
 
-/**
- * Ask once how this window paints its chrome. The answer marks the document
- * (`data-overlay`) so screens other than the board also clear the traffic
- * lights on macOS.
- */
 export function useWindowChrome(client: AgendarClient, enabled: boolean): WindowChrome {
   const [chrome, setChrome] = useState<WindowChrome>(SOLID);
   useEffect(() => {
@@ -30,24 +25,14 @@ export function useWindowChrome(client: AgendarClient, enabled: boolean): Window
   return chrome;
 }
 
-/**
- * Page elements that native glass shows through, and the edges they follow.
- * Native glass sits behind the webview, so it only suits surfaces with the
- * window behind them: the sidebar. Toolbar capsules float over page content
- * and use CSS glass instead.
- */
 export type GlassTargets = ReadonlyArray<readonly [string, GlassRegion["anchor"]]>;
 
-/** The main window: the floating sidebar. */
 export const SHELL_GLASS: GlassTargets = [[".side", "fill"]];
 
-/** The menu bar popover: the whole panel. */
 export const POPOVER_GLASS: GlassTargets = [[".pop", "fill"]];
 
-/** How strongly the glass leans toward the sidebar colour, for legible text. */
 const TINT_ALPHA = 0.5;
 
-/** The sidebar token as an sRGB tint, or null when it cannot be read. */
 function tint(root: HTMLElement, token: string): GlassTint | null {
   const value = getComputedStyle(root).getPropertyValue(token).trim();
   const hex = /^#([0-9a-f]{6})$/i.exec(value)?.[1];
@@ -83,11 +68,6 @@ function measure(root: HTMLElement, targets: GlassTargets): GlassRegion[] {
   return regions;
 }
 
-/**
- * Keep the native glass under the page's transparent chrome: report the
- * rectangles whenever they move, and clear them when the board unmounts.
- * `layoutKey` changes when the set of chrome elements changes.
- */
 export function useGlassRegions(
   client: AgendarClient | null,
   rootRef: RefObject<HTMLElement | null>,
@@ -96,19 +76,29 @@ export function useGlassRegions(
   targets: GlassTargets = SHELL_GLASS,
   tintToken = "--side",
 ): void {
+  const last = useRef("");
+  useEffect(() => {
+    if (!active || !client) return;
+    return () => {
+      last.current = "";
+      void client.setGlassRegions([], null).catch(() => undefined);
+    };
+  }, [active, client]);
+
   useEffect(() => {
     const root = rootRef.current;
     if (!active || !root || !client) return;
     let frame = 0;
-    let last = "";
     const send = () => {
       frame = 0;
       const regions = measure(root, targets);
       const glassTint = tint(root, tintToken);
       const key = JSON.stringify([regions, glassTint]);
-      if (key === last) return;
-      last = key;
-      void client.setGlassRegions(regions, glassTint).catch(() => undefined);
+      if (key === last.current) return;
+      last.current = key;
+      void client.setGlassRegions(regions, glassTint).catch(() => {
+        if (last.current === key) last.current = "";
+      });
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(send);
@@ -119,7 +109,6 @@ export function useGlassRegions(
       matching(root, selector).forEach((target) => observer?.observe(target));
     }
     window.addEventListener("resize", schedule);
-    // A theme change recolours the tint.
     const themes = new MutationObserver(schedule);
     themes.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -131,12 +120,10 @@ export function useGlassRegions(
       scheme?.removeEventListener?.("change", schedule);
       window.removeEventListener("resize", schedule);
       if (frame) cancelAnimationFrame(frame);
-      void client.setGlassRegions([], null).catch(() => undefined);
     };
   }, [client, rootRef, active, layoutKey, targets, tintToken]);
 }
 
-/** Whether this window is the key window (focus follows the native window). */
 export function useWindowActive(): boolean {
   const [active, setActive] = useState(() =>
     typeof document === "undefined" ? true : document.hasFocus(),

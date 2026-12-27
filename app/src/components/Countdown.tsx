@@ -11,11 +11,6 @@ interface CountdownProps {
   chosenLabel: string | undefined;
 }
 
-/**
- * Waiting/remaining ring for the default. It shows time left before the
- * declared timeout, never a percentage of work done. Without a deadline it
- * renders nothing rather than a fabricated fraction.
- */
 export function Countdown({ since, defaultAt, now, onTimeout, chosenLabel }: CountdownProps) {
   if (!defaultAt) return null;
   const start = Date.parse(since);

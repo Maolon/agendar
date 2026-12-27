@@ -1,11 +1,3 @@
-//! Dependency graph construction, cycle rejection and traversal helpers
-//!.
-//!
-//! Edge selection is reproducible: candidate edges are sorted by the winning
-//! dependency patch's `O` index, then downstream and upstream bytes. An edge is
-//! rejected when it is a self-edge or when it would close a cycle; only the
-//! rejected edge and its source event are surfaced as a rescue.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::ids::{EventId, NodePath};
@@ -13,7 +5,6 @@ use crate::model::state::{
     DecisionLifecycle, DecisionState, Graph, GraphEdge, GraphNode, GraphNodeId, GraphNodeKind,
     NeedsKind, ProjectState,
 };
-/// One candidate dependency edge that survived cycle rejection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedEdge {
     pub upstream: NodePath,
@@ -21,7 +12,6 @@ pub struct AcceptedEdge {
     pub source_event: EventId,
 }
 
-/// One candidate dependency edge rejected because it would close a cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedEdge {
     pub upstream: NodePath,
@@ -29,7 +19,6 @@ pub struct RejectedEdge {
     pub source_event: EventId,
 }
 
-/// Declared dependencies of one feature and the winning patch source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredDeps {
     pub node: NodePath,
@@ -37,7 +26,6 @@ pub struct DeclaredDeps {
     pub source: EventId,
 }
 
-/// Declared dependencies that name a feature which does not exist yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingEdge {
     pub upstream: NodePath,
@@ -53,20 +41,6 @@ pub struct PlanEdges {
 }
 
 impl PlanEdges {
-    pub fn accepted_map(&self) -> BTreeMap<NodePath, Vec<NodePath>> {
-        let mut map: BTreeMap<NodePath, Vec<NodePath>> = BTreeMap::new();
-        for edge in &self.accepted {
-            map.entry(edge.upstream.clone())
-                .or_default()
-                .push(edge.downstream.clone());
-        }
-        for values in map.values_mut() {
-            values.sort();
-            values.dedup();
-        }
-        map
-    }
-
     pub fn accepted_by_downstream(&self) -> BTreeMap<NodePath, Vec<NodePath>> {
         let mut map: BTreeMap<NodePath, Vec<NodePath>> = BTreeMap::new();
         for edge in &self.accepted {
@@ -82,7 +56,6 @@ impl PlanEdges {
     }
 }
 
-/// Select the canonical accepted edge set for one project's declared plans.
 pub fn plan_edges(
     declared: &[DeclaredDeps],
     features: &BTreeSet<NodePath>,
@@ -150,7 +123,6 @@ pub fn plan_edges(
     plan
 }
 
-/// Is `to` reachable from `from` following upstream → downstream edges?
 pub fn reachable(
     adjacency: &BTreeMap<NodePath, BTreeSet<NodePath>>,
     from: &NodePath,
@@ -178,7 +150,6 @@ pub fn reachable(
     false
 }
 
-/// Sorted unique descendants of `start` (excluding `start`).
 pub fn descendants(
     adjacency: &BTreeMap<NodePath, BTreeSet<NodePath>>,
     start: &NodePath,
@@ -205,9 +176,6 @@ pub fn descendants(
     seen.into_iter().collect()
 }
 
-/// [`descendants`] of every node in `nodes` along the accepted edges (whose
-/// ends are all in `nodes`), computed over integer ids. Each list is sorted by
-/// node path, as id order is path order.
 pub fn all_descendants(
     nodes: &BTreeSet<NodePath>,
     accepted: &[AcceptedEdge],
@@ -248,7 +216,6 @@ pub fn all_descendants(
     result
 }
 
-/// Sorted unique ancestors of `start` (excluding `start`).
 pub fn ancestors(
     adjacency: &BTreeMap<NodePath, BTreeSet<NodePath>>,
     start: &NodePath,
@@ -272,12 +239,6 @@ fn reverse_adjacency(
     reverse
 }
 
-/// Build the semantic `Graph` projection from a finished project state.
-///
-/// The DTO is exactly `GraphNode`/`GraphEdge`: feature nodes,
-/// one node per decision and per review, and the same accepted dependency edges
-/// the gate projection uses plus the decision/review → held-feature edges.
-/// Geometry and basis/ETA stay on the feature records; nothing is added here.
 pub fn build_graph(project: &ProjectState) -> Graph {
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
@@ -359,7 +320,6 @@ pub fn build_graph(project: &ProjectState) -> Graph {
     Graph { nodes, edges }
 }
 
-/// One review node state string (the wire vocabulary of `ReviewState`).
 fn review_state(review: crate::model::state::ReviewStatus) -> &'static str {
     match review {
         crate::model::state::ReviewStatus::Pending => "pending",
@@ -368,7 +328,6 @@ fn review_state(review: crate::model::state::ReviewStatus) -> &'static str {
     }
 }
 
-/// Decision node ids for open mandatory decisions on one feature.
 pub fn pending_decisions(
     decisions: &BTreeMap<EventId, DecisionState>,
     node: &NodePath,

@@ -1,4 +1,4 @@
-import { createContext, useContext, useSyncExternalStore } from "react";
+import { createContext, startTransition, useCallback, useContext, useReducer, useSyncExternalStore } from "react";
 import type { AgendarClient } from "./client";
 import { ApiError } from "./client";
 import type {
@@ -19,19 +19,11 @@ export interface StoreState {
   phase: StorePhase;
   snapshot: Snapshot | null;
   error: ApiError | null;
-  /** Highest generation announced by push events. */
   observedGeneration: number;
-  /** Focus target awaiting UI application; ordered by navigation epoch + sequence. */
   focus: NotificationFocus | null;
-  /** Latest real unblock transition; the shell turns it into a 5s toast. */
   unblock: UnblockEvent | null;
-  /**
-   * Latest committed change batch. `seq` increments once per event so motion
-   * can animate a batch exactly once instead of on every render.
-   */
   change: { event: ChangedEvent; seq: number } | null;
-  /** A Settings tab the tray asked this window to open; the shell clears it. */
-  navigate: { tab: NavigateEvent["tab"]; seq: number } | null;
+  navigate: { tab: "about"; seq: number } | { view: "inbox"; seq: number } | null;
 }
 
 const INITIAL: StoreState = {
@@ -47,17 +39,6 @@ const INITIAL: StoreState = {
 
 const FOCUS_BUFFER_LIMIT = 32;
 
-/**
- * Authoritative snapshot subscription.
- *
- * - subscribes to push events before the first fetch;
- * - coalesces event bursts into at most one in-flight `get_snapshot`;
- * - discards responses older than an observed epoch/generation and performs
- *   one more fetch when a change arrived while a response was in flight;
- * - keeps the last snapshot with a stale banner when an invoke fails;
- * - applies notification-focus targets only when
- *   (navigation_epoch, sequence) is strictly newer than the last applied one.
- */
 export class SnapshotStore {
   private state: StoreState = INITIAL;
   private readonly listeners = new Set<() => void>();
@@ -119,8 +100,6 @@ export class SnapshotStore {
     for (const result of results) {
       if (result.status === "fulfilled") cleanups.push(result.value);
     }
-    // Local state such as dismissed rows changes without a Vault event, and
-    // the main window and the tray each hold their own copy: re-read on return.
     if (typeof window !== "undefined" && typeof document !== "undefined") {
       const onReturn = () => {
         if (document.visibilityState === "visible") void this.refresh();
@@ -145,7 +124,6 @@ export class SnapshotStore {
 
   private onChanged(event: ChangedEvent): void {
     if (this.observedEpoch !== null && event.epoch !== this.observedEpoch) {
-      // Index epochs are independent; generation restarts with the new epoch.
       this.observedGeneration = event.generation;
     } else {
       this.observedGeneration = Math.max(this.observedGeneration, event.generation);
@@ -168,14 +146,12 @@ export class SnapshotStore {
     });
   }
 
-  /** A check started or finished: the footer tag changes at once. */
   private onUpdate(event: UpdateEvent): void {
     const snapshot = this.state.snapshot;
     if (!snapshot) return;
     this.set({ snapshot: { ...snapshot, update: event.update } });
   }
 
-  /** The upload line changed: no Vault event says so, patch it in place. */
   private onUpload(event: UploadEvent): void {
     const snapshot = this.state.snapshot;
     if (!snapshot) return;
@@ -184,6 +160,11 @@ export class SnapshotStore {
   }
 
   private onNavigate(event: NavigateEvent): void {
+    if (event.view === "inbox") {
+      this.navigateSeq += 1;
+      this.set({ navigate: { view: "inbox", seq: this.navigateSeq } });
+      return;
+    }
     if (event.view !== "settings" || event.tab !== "about") return;
     this.navigateSeq += 1;
     this.set({ navigate: { tab: event.tab, seq: this.navigateSeq } });
@@ -214,7 +195,6 @@ export class SnapshotStore {
     }
   }
 
-  /** Called by the shell after it has navigated to the focused target. */
   acknowledgeFocus = (sequence: number): void => {
     this.lastAppliedSequence = Math.max(this.lastAppliedSequence, sequence);
     if (this.state.focus && this.state.focus.sequence <= this.lastAppliedSequence) {
@@ -228,13 +208,10 @@ export class SnapshotStore {
     this.set({ snapshot: { ...snapshot, preferences } });
   };
 
-  /** Coalesce: one in-flight fetch; requests during it collapse into one retry. */
   private async pump(): Promise<void> {
     if (this.inflight) return this.inflight;
     this.inflight = (async () => {
       try {
-        // One fetch, plus at most one catch-up fetch for a burst observed while
-        // the response was in flight. Never a polling loop.
         for (let fetches = 0; fetches < 2; fetches += 1) {
           this.dirty = false;
           const ok = await this.fetchOnce();
@@ -258,12 +235,9 @@ export class SnapshotStore {
     try {
       const response = await this.client.getSnapshot();
       if (this.observedEpoch !== null && response.epoch !== this.observedEpoch) {
-        // An event announced a different epoch while this response was in
-        // flight; the response is discarded and the catch-up fetch resolves it.
         return true;
       }
       if (response.generation < this.observedGeneration) {
-        // Observed a newer generation than this response; discard it.
         return true;
       }
       this.applySnapshot(response);
@@ -324,8 +298,6 @@ function newestFocus(
   return candidate.sequence > current.sequence ? candidate : current;
 }
 
-// React plumbing -------------------------------------------------------------
-
 export const ClientContext = createContext<AgendarClient | null>(null);
 export const StoreContext = createContext<SnapshotStore | null>(null);
 
@@ -335,12 +307,15 @@ export function useClient(): AgendarClient {
   return client;
 }
 
-export function useSnapshotStore(): SnapshotStore {
-  const store = useContext(StoreContext);
-  if (!store) throw new Error("SnapshotStore is not available in this tree");
-  return store;
-}
-
-export function useStoreState(store: SnapshotStore): StoreState {
-  return useSyncExternalStore(store.subscribe, store.getState, store.getState);
+export function useGuardedStoreState(store: SnapshotStore, isTransitioning: () => boolean): StoreState {
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      store.subscribe(() => {
+        if (isTransitioning()) startTransition(rerender);
+        else listener();
+      }),
+    [store, isTransitioning],
+  );
+  return useSyncExternalStore(subscribe, store.getState, store.getState);
 }

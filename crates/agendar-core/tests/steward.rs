@@ -1,5 +1,3 @@
-//! Session registration identity and the bounded pid steward tick.
-
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -67,11 +65,10 @@ fn registration_for(
         pid,
         process_start,
         repo_root: scratch.repo.clone(),
+        terminal_id: None,
     }
 }
 
-/// Kill and reap a child, then wait until the OS stops listing it: Windows can
-/// keep a just-terminated process in its process snapshot for a moment.
 fn end_child(mut child: std::process::Child, pid: u32) {
     child.kill().expect("kill child");
     child.wait().expect("reap child");
@@ -103,6 +100,7 @@ fn pulse_draft(session: &SessionId, message: &str) -> EventDraft {
             message: message.to_owned(),
             boundary: false,
             eta: None,
+            evidence: Vec::new(),
         }),
     }
 }
@@ -218,7 +216,6 @@ fn a_dead_pid_writes_exactly_one_session_lost_and_a_live_pid_writes_none() {
         .collect();
     assert_eq!(lost_events.len(), 1, "exactly one session.lost fact");
 
-    // The lost session writer is sealed: no later append may reopen it.
     let key = WriterKey {
         project: ProjectSlug::parse("demo").unwrap(),
         writer: WriterId::new(service.host().clone(), WriterRole::Agent(dead.clone())),
@@ -233,6 +230,7 @@ fn a_dead_pid_writes_exactly_one_session_lost_and_a_live_pid_writes_none() {
             message: "late pulse".to_owned(),
             boundary: true,
             eta: None,
+            evidence: Vec::new(),
         }),
     };
     let clock = SystemClock;
@@ -285,7 +283,6 @@ fn registration_reuses_a_live_identity_and_allocates_after_a_process_change() {
         .expect("project");
     assert!(project.sessions.contains_key(&first));
     assert!(project.sessions.contains_key(&other));
-    // One start pulse per session; the resumed registration wrote no duplicate.
     let pulses = fresh
         .events
         .iter()
@@ -339,7 +336,6 @@ fn a_codex_turn_process_exit_is_resumable_and_keeps_the_writer_open() {
     assert!(session_state.lost_event.is_none());
     assert_ne!(session_state.liveness, Liveness::Lost);
 
-    // The writer stays open: the next turn of the same thread may append.
     let key = WriterKey {
         project: ProjectSlug::parse("demo").unwrap(),
         writer: WriterId::new(service.host().clone(), WriterRole::Agent(session.clone())),
@@ -370,7 +366,6 @@ fn a_claude_session_keeps_the_pid_loss_rule_after_the_resume_window() {
     child.kill().expect("kill child");
     child.wait().expect("reap child");
 
-    // `claude --resume` may bring it back within the window: quiet, not lost.
     let early = steward_tick(&service).expect("tick");
     assert_eq!(early.lost, 0);
     assert_eq!(early.resumable, 1);
@@ -420,7 +415,6 @@ fn runtime_registrations_survive_index_removal_and_never_use_vault_state() {
     assert!(runtime_path.is_file());
     assert!(!runtime_path.starts_with(service.vault().root()));
 
-    // Delete only the disposable index; the authoritative runtime journal stays.
     for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
         let path = service.local().vault_local_dir(&vault_id).join(suffix);
         let _ = fs::remove_file(path);
@@ -445,4 +439,174 @@ fn runtime_registrations_survive_index_removal_and_never_use_vault_state() {
             .harness_session_id,
         "durable"
     );
+}
+
+#[test]
+fn large_runtime_import_is_atomic_and_concurrent_writers_keep_each_others_rows() {
+    use agendar_core::runtime::update_runtime;
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let dir = service.local().vault_local_dir(service.vault().id());
+    let legacy = dir.join("runtime.json");
+    let mut state = RuntimeState {
+        revision: 37,
+        ..Default::default()
+    };
+    state
+        .delivery_obligations
+        .insert("pending".into(), "x".repeat(1_048_576).into());
+    let original = serde_json::to_vec(&state).unwrap();
+    fs::write(&legacy, &original).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let service = &service;
+            scope.spawn(move || {
+                update_runtime(service.local(), service.vault(), |runtime| {
+                    runtime.approvals.insert(i.to_string(), true.into());
+                    Ok(())
+                })
+                .unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        fs::read(dir.join("runtime.pre-sqlite.json")).unwrap(),
+        original
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&legacy).unwrap()).unwrap()["v"],
+        2
+    );
+    let committed = service.runtime().unwrap();
+    assert_eq!(committed.revision, 41);
+    assert_eq!(committed.approvals.len(), 4);
+    assert_eq!(committed.delivery_obligations, state.delivery_obligations);
+    let failed = update_runtime(service.local(), service.vault(), |runtime| {
+        runtime.approvals.clear();
+        Err::<(), _>(agendar_core::error::AgendarError::new(
+            agendar_core::error::ErrorCode::Io,
+            "interrupted",
+        ))
+    });
+    assert!(failed.is_err());
+    assert_eq!(service.runtime().unwrap(), committed);
+    fs::write(&legacy, b"invalid").unwrap();
+    assert_eq!(service.runtime().unwrap(), committed);
+}
+
+#[test]
+fn malformed_import_never_bootstraps_empty_state_and_can_be_retried() {
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let dir = service.local().vault_local_dir(service.vault().id());
+    let legacy = dir.join("runtime.json");
+    fs::write(&legacy, b"{").unwrap();
+    assert!(service.runtime().is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), b"{");
+    for (bytes, detail) in [
+        ("{}", "runtime_missing_version"),
+        (r#"{"v":99}"#, "runtime_version"),
+    ] {
+        fs::write(&legacy, bytes).unwrap();
+        assert_eq!(service.runtime().unwrap_err().detail(), Some(detail));
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), bytes);
+    }
+    let state = RuntimeState {
+        revision: 42,
+        ..Default::default()
+    };
+    fs::write(&legacy, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(service.runtime().unwrap(), state);
+}
+
+#[test]
+fn hook_lookups_read_only_the_requested_registration_and_process() {
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let pid = std::process::id();
+    let start = process_identity(pid).unwrap();
+    let first = register_session(&service, registration(&scratch, "one", pid, start)).unwrap();
+    let second = register_session(&service, registration(&scratch, "two", pid, start)).unwrap();
+    assert_ne!(first, second);
+    let one = service.session_runtime(&first).unwrap();
+    assert_eq!(one.sessions.len(), 1);
+    assert_eq!(one.sessions[&first].harness_session_id, "one");
+    assert_eq!(
+        service.process_runtime(pid, start).unwrap().sessions.len(),
+        2
+    );
+    assert!(
+        service
+            .process_runtime(pid, start + 1)
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_refuses_a_symlinked_database_or_sidecar() {
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let dir = service.local().vault_local_dir(service.vault().id());
+    let other = scratch.vault.join("untouched");
+    for name in [
+        "runtime.sqlite",
+        "runtime.sqlite-wal",
+        "runtime.sqlite-shm",
+        "runtime.sqlite-journal",
+    ] {
+        let path = dir.join(name);
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(service.runtime().is_err());
+        assert!(!other.exists());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn import_resumes_after_database_commit_and_never_overwrites_a_different_backup() {
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let dir = service.local().vault_local_dir(service.vault().id());
+    let legacy = dir.join("runtime.json");
+    let backup = dir.join("runtime.pre-sqlite.json");
+    let state = RuntimeState {
+        revision: 99,
+        ..Default::default()
+    };
+    let original = serde_json::to_vec(&state).unwrap();
+    fs::write(&legacy, &original).unwrap();
+    fs::write(&backup, b"unrelated").unwrap();
+    assert!(service.runtime().is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+    fs::remove_file(&backup).unwrap();
+    fs::hard_link(&legacy, &backup).unwrap();
+    assert_eq!(service.runtime().unwrap(), state);
+    assert_eq!(fs::read(&backup).unwrap(), original);
+    assert_eq!(service.runtime().unwrap(), state);
+}
+
+#[test]
+fn failed_row_write_rolls_back_earlier_rows_and_revision() {
+    use agendar_core::runtime::update_runtime;
+    let scratch = scratch();
+    let (service, _) = Service::init(&scratch.vault, &scratch.data).unwrap();
+    let before = service.runtime().unwrap();
+    let db =
+        rusqlite::Connection::open(service.local().runtime_path(service.vault().id())).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_test BEFORE INSERT ON records WHEN NEW.key = 'second'
+        BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    )
+    .unwrap();
+    let result = update_runtime(service.local(), service.vault(), |runtime| {
+        runtime.approvals.insert("first".into(), true.into());
+        runtime.approvals.insert("second".into(), false.into());
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(service.runtime().unwrap(), before);
 }

@@ -19,7 +19,6 @@ function press(init: KeyboardEventInit): void {
     cancelable: true,
     ...init,
   });
-  // jsdom does not consistently apply every init-only field; set them explicitly.
   Object.defineProperty(event, "isComposing", { value: init.isComposing ?? false });
   Object.defineProperty(event, "repeat", { value: init.repeat ?? false });
   window.dispatchEvent(event);
@@ -53,7 +52,6 @@ describe("app popover keyboard policy", () => {
       "prepare_answer",
       "answer_decision",
     ]);
-    // A second Enter after the item was answered commits nothing new.
     press({});
     expect(answers(client)).toHaveLength(1);
   });

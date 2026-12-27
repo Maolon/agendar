@@ -1,14 +1,7 @@
-//! Local SQLite index: connection lifecycle, offset ingestion, transactional
-//! rebuild and projection storage.
-//!
-//! The index is a disposable cache of Vault truth plus local-only mirrors. It
-//! lives outside the Vault at `<data>/vaults/<vault-id>/index.sqlite`, shares one
-//! cross-process ingest lock, preserves conflicting raw variants and rebuilds in
-//! place. `schema.sql` is a byte-identical copy of the normative `index.sql`.
-
 pub mod decode;
 pub mod ingest;
 pub mod query;
+pub mod source_marker;
 pub mod source_reads;
 
 use std::collections::BTreeMap;
@@ -25,16 +18,13 @@ use crate::reduce::{ReduceContext, reduce_with_resolution};
 use crate::runtime::LocalPaths;
 use crate::vault::Vault;
 
-/// Initial DDL of the local index.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 pub const SCHEMA_VERSION: i64 = 1;
 pub const REDUCER_VERSION: i64 = 1;
 
-/// `raw_events.reason` of a row no committed decoder could read.
 pub(crate) const UNDECODABLE: &str = "undecodable";
 
-/// Result of one ingest transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestReport {
     pub added: u64,
@@ -45,14 +35,12 @@ pub struct IngestReport {
     pub pulse_ids: Vec<EventId>,
 }
 
-/// One open index connection.
 pub struct Index {
     connection: Connection,
     path: PathBuf,
     local: LocalPaths,
 }
 
-/// Every table the normative DDL creates.
 pub const REQUIRED_TABLES: [&str; 17] = [
     "meta",
     "source_files",
@@ -82,16 +70,10 @@ impl Index {
         &self.connection
     }
 
-    pub fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.connection
-    }
-
-    /// Exclusive cross-process ingest lock for this Vault's local cache.
     pub fn acquire_ingest_lock(&self, vault: &Vault) -> Result<std::fs::File> {
         acquire_ingest_lock_file(&self.local, vault)
     }
 
-    /// The same lock, never waiting past `deadline` (the Stop-hook budget).
     pub fn acquire_ingest_lock_until(
         &self,
         vault: &Vault,
@@ -115,9 +97,7 @@ fn acquire_ingest_lock_file_until(
     crate::runtime::local_state::acquire_lock_until(&locks.join("ingest.lock"), deadline)
 }
 
-/// Reject a database leaf or sidecar that is a symlink or resolves into the
-/// Vault before SQLite is allowed to create or open it.
-fn validate_index_leaves(path: &Path, vault: &Vault) -> Result<()> {
+pub(crate) fn validate_index_leaves(path: &Path, vault: &Vault) -> Result<()> {
     let vault_root = std::fs::canonicalize(vault.root())?;
     let Some(parent) = path.parent() else {
         return Err(index_error_message(
@@ -137,7 +117,7 @@ fn validate_index_leaves(path: &Path, vault: &Vault) -> Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "index.sqlite".to_owned());
-    for sidecar in ["-wal", "-shm"] {
+    for sidecar in ["-wal", "-shm", "-journal"] {
         leaves.push(parent.join(format!("{name}{sidecar}")));
     }
     for leaf in leaves {
@@ -146,18 +126,7 @@ fn validate_index_leaves(path: &Path, vault: &Vault) -> Result<()> {
     Ok(())
 }
 
-/// Validate one index leaf: the database itself or one of its SQLite sidecars.
-///
-/// SQLite unlinks `-wal`/`-shm` when its last connection closes, which happens
-/// outside the ingest lock. Another opener can therefore legitimately observe a
-/// sidecar in one filesystem call and find it gone in the next; that is not an
-/// alias, a symlink or an I/O failure, so the check retries instead of failing.
-/// The loop keeps every security guarantee: an observed symlink, a resolution
-/// into the Vault and a resolution outside the data directory are all refused,
-/// and a leaf that is gone simply does not exist yet (SQLite recreates it).
 fn validate_index_leaf(leaf: &Path, parent: &Path, vault_root: &Path) -> Result<()> {
-    // A leaf that keeps changing under us is refused rather than validated on a
-    // best-effort basis; the bound only exists to terminate the retry loop.
     const ATTEMPTS: usize = 8;
     for _ in 0..ATTEMPTS {
         match std::fs::symlink_metadata(leaf) {
@@ -167,39 +136,33 @@ fn validate_index_leaf(leaf: &Path, parent: &Path, vault_root: &Path) -> Result<
                     "index_symlink",
                 ));
             }
-            Ok(_) => {
-                match std::fs::canonicalize(leaf) {
-                    // Windows moves a file deleted while still open into the
-                    // volume's hidden `$Extend\$Deleted` folder; resolving it then
-                    // points there. It is vanishing, like the cases below.
-                    Ok(resolved) if posix_deleted(&resolved) => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
-                    }
-                    Ok(resolved) => {
-                        if resolved.starts_with(vault_root) {
-                            return Err(index_error_message(
-                                "The local index leaf resolves inside the Vault; refusing to open it.",
-                                "index_inside_vault",
-                            ));
-                        }
-                        if resolved.parent() != Some(parent) {
-                            return Err(index_error_message(
-                                "The local index leaf resolves outside its data directory.",
-                                "index_alias",
-                            ));
-                        }
-                        return Ok(());
-                    }
-                    // The leaf was unlinked between the two calls; look again.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) if delete_pending(&error) => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
+            Ok(_) => match std::fs::canonicalize(leaf) {
+                Ok(resolved) if posix_deleted(&resolved) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
                 }
-            }
+                Ok(resolved) => {
+                    if resolved.starts_with(vault_root) {
+                        return Err(index_error_message(
+                            "The local index leaf resolves inside the Vault; refusing to open it.",
+                            "index_inside_vault",
+                        ));
+                    }
+                    if resolved.parent() != Some(parent) {
+                        return Err(index_error_message(
+                            "The local index leaf resolves outside its data directory.",
+                            "index_alias",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if delete_pending(&error) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) if delete_pending(&error) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -213,15 +176,10 @@ fn validate_index_leaf(leaf: &Path, parent: &Path, vault_root: &Path) -> Result<
     ))
 }
 
-/// Windows reports a file whose deletion is still pending (SQLite closing its
-/// last connection) as access denied rather than not found. It is gone a moment
-/// later, so the leaf check looks again; a leaf that stays denied is still
-/// refused when the attempts run out.
 fn delete_pending(error: &std::io::Error) -> bool {
     cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
-/// A Windows path inside the hidden folder that holds files deleted while open.
 fn posix_deleted(resolved: &Path) -> bool {
     cfg!(windows)
         && resolved
@@ -230,12 +188,10 @@ fn posix_deleted(resolved: &Path) -> bool {
             .contains(r"\$extend\$deleted\")
 }
 
-/// Open (creating on first use) the index for one Vault.
 pub fn open_index(local: &LocalPaths, vault: &Vault) -> Result<Index> {
     open_index_until(local, vault, None)
 }
 
-/// Open the index without waiting past `deadline` for the first-open lock.
 pub fn open_index_until(
     local: &LocalPaths,
     vault: &Vault,
@@ -243,22 +199,13 @@ pub fn open_index_until(
 ) -> Result<Index> {
     local.validate_against_vault_root(vault.root())?;
     local.ensure_layout(vault.root(), vault.id())?;
-    // An initialized index at the current schema needs no lock to open: the
-    // schema, its version and the Vault identity commit together, so a reader
-    // that sees the version also sees the tables.
     if let Some(index) = open_current(local, vault) {
         return Ok(index);
     }
-    // First-open initialization is serialized with the ingest lock so two
-    // processes can never observe a versioned but incomplete schema.
     let _lock = acquire_ingest_lock_file_until(local, vault, deadline)?;
     open_locked(local, vault)
 }
 
-/// Open an existing, initialized, current index read-write without the
-/// ingest lock. Anything else (missing file, older or unknown schema, not yet
-/// in WAL mode, another Vault) returns `None` so the locked open creates,
-/// completes or refuses it as before.
 fn open_current(local: &LocalPaths, vault: &Vault) -> Option<Index> {
     let path = local.index_path(vault.id());
     validate_index_leaves(&path, vault).ok()?;
@@ -287,11 +234,91 @@ fn open_current(local: &LocalPaths, vault: &Vault) -> Option<Index> {
     })
 }
 
-/// Reopen an initialized index read-only, without taking the ingest lock.
-/// The caller reads a committed snapshot whose stored source cursor matches the
-/// Vault, and uses this connection for that snapshot and local queries/extras. WAL provides a consistent read transaction;
-/// schema or identity mismatches are errors and make the caller fall back to a
-/// normal locked refresh.
+pub struct RecoveredIndex {
+    pub index: Index,
+    pub quarantined: Option<PathBuf>,
+}
+
+pub fn open_index_recovering(local: &LocalPaths, vault: &Vault) -> Result<RecoveredIndex> {
+    match open_index(local, vault) {
+        Ok(index) if quick_check_ok(&index.connection) => {
+            return Ok(RecoveredIndex {
+                index,
+                quarantined: None,
+            });
+        }
+        Ok(index) => drop(index),
+        Err(error) if is_recoverable_index_error(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let _lock = acquire_ingest_lock_file(local, vault)?;
+    match open_locked(local, vault) {
+        Ok(index) if quick_check_ok(&index.connection) => {
+            return Ok(RecoveredIndex {
+                index,
+                quarantined: None,
+            });
+        }
+        Ok(index) => drop(index),
+        Err(error) if is_recoverable_index_error(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let quarantined = quarantine_index(&local.index_path(vault.id()))?;
+    let index = open_locked(local, vault)?;
+    Ok(RecoveredIndex {
+        index,
+        quarantined: Some(quarantined),
+    })
+}
+
+fn is_recoverable_index_error(error: &AgendarError) -> bool {
+    if error.code() != ErrorCode::Index {
+        return false;
+    }
+    let detail = error.detail().unwrap_or_default();
+    matches!(detail, "schema_version_unsupported" | "schema_incomplete")
+        || (detail.starts_with("sqlite: ")
+            && (detail.contains("file is not a database")
+                || detail.contains("database disk image is malformed")))
+}
+
+fn quick_check_ok(connection: &Connection) -> bool {
+    connection
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+        .is_ok_and(|result| result == "ok")
+}
+
+fn quarantine_index(path: &Path) -> Result<PathBuf> {
+    let suffix = format!("broken-{}", ulid::Ulid::generate());
+    let mut moved_main = None;
+    for companion in ["", "-wal", "-shm"] {
+        let mut from = path.as_os_str().to_owned();
+        from.push(companion);
+        let from = PathBuf::from(from);
+        let meta = match std::fs::symlink_metadata(&from) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(AgendarError::from(error)),
+        };
+        if !meta.is_file() {
+            return Err(index_error_message(
+                "The broken index is not a regular file; it was left in place.",
+                "index_not_a_file",
+            ));
+        }
+        let mut to = path.as_os_str().to_owned();
+        to.push(format!(".{suffix}{companion}"));
+        let to = PathBuf::from(to);
+        std::fs::rename(&from, &to).map_err(AgendarError::from)?;
+        if companion.is_empty() {
+            moved_main = Some(to);
+        }
+    }
+    moved_main.ok_or_else(|| {
+        index_error_message("There was no index file to set aside.", "index_missing")
+    })
+}
+
 pub(crate) fn open_index_read(local: &LocalPaths, vault: &Vault) -> Result<Index> {
     local.validate_against_vault_root(vault.root())?;
     let path = local.index_path(vault.id());
@@ -353,11 +380,6 @@ fn open_locked(local: &LocalPaths, vault: &Vault) -> Result<Index> {
     })
 }
 
-/// Create or complete the schema in one atomic step.
-///
-/// DDL, `user_version` and identity metadata commit together, so a crash or a
-/// concurrent opener can never observe a versioned index without its tables. An
-/// existing cache with tables is completed, never dropped or replaced.
 fn initialize(connection: &Connection, vault: &Vault) -> Result<()> {
     let version = user_version(connection)?;
     if version == SCHEMA_VERSION {
@@ -414,8 +436,6 @@ fn initialize(connection: &Connection, vault: &Vault) -> Result<()> {
     }
 }
 
-/// The normative DDL without its connection-level PRAGMAs, which cannot run
-/// inside the initialization transaction.
 fn schema_without_pragmas() -> String {
     SCHEMA_SQL
         .lines()
@@ -438,19 +458,9 @@ fn table_names(connection: &Connection) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Rebuild the index in place from Vault truth at one fixed evaluation time.
-///
-/// Cached event variants that are missing from the Vault abort the rebuild with
-/// `E_INDEX` and keep the old database: the Vault may be unhydrated or damaged,
-/// and the cache may be the last surviving copy.
 pub fn rebuild(vault: &Vault, local: &LocalPaths, now: UtcTime) -> Result<Index> {
     local.validate_against_vault_root(vault.root())?;
     local.ensure_layout(vault.root(), vault.id())?;
-    // The rebuild reads every source under the lock, so first make sure each
-    // one's content is on this computer, with bounded reads and no lock: a
-    // file a sync app has not downloaded yet refuses the rebuild (retryable)
-    // instead of holding the lock for the download. The scan also asks the
-    // sync app for it.
     let available = ingest::prescan(
         vault,
         &source_reads::SourceReads::shared(),
@@ -462,8 +472,6 @@ pub fn rebuild(vault: &Vault, local: &LocalPaths, now: UtcTime) -> Result<Index>
             .with_hint("Wait for the sync app to download the Vault, then rebuild again."));
     }
     drop(available);
-    // The rebuild lock is acquired before preflight so a concurrent ingest can
-    // never interleave with the scan/compare/replace sequence.
     let _lock = acquire_ingest_lock_file(local, vault)?;
     let path = local.index_path(vault.id());
     validate_index_leaves(&path, vault)?;
@@ -473,9 +481,6 @@ pub fn rebuild(vault: &Vault, local: &LocalPaths, now: UtcTime) -> Result<Index>
     let scanned_ids: std::collections::BTreeSet<&EventId> =
         scan.variants.keys().map(|(id, _)| id).collect();
     for (id, digest, undecodable) in &cached {
-        // A row this binary cannot read (kept for a newer decoder, or stored
-        // by one) may decode here under another digest, be kept again, or be
-        // rejected: its line is still in the Vault when its id is.
         let kept = scan.variants.contains_key(&(id.clone(), digest.clone()))
             || (*undecodable && (scanned_ids.contains(id) || scan.rejected_ids.contains(id)));
         if !kept {
@@ -587,8 +592,6 @@ fn integrity_ok(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Every cached `(id, digest)`, and whether this binary cannot read the row
-/// (kept for a newer decoder, or stored by one).
 fn cached_variants(index: &Index) -> Result<Vec<(EventId, Sha256, bool)>> {
     let mut statement = index
         .connection
@@ -648,7 +651,6 @@ pub fn set_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Serialize one projection and store it in the project row.
 fn insert_project(
     transaction: &rusqlite::Transaction<'_>,
     slug: &ProjectSlug,
@@ -933,7 +935,6 @@ pub fn insert_raw_event(
     Ok(changed == 1)
 }
 
-/// Keep a line this version cannot decode for a newer one (see [`decode`]).
 pub(crate) fn insert_placeholder(
     transaction: &rusqlite::Transaction<'_>,
     placeholder: &decode::Placeholder,
@@ -965,12 +966,8 @@ pub fn apply_resolution(
     apply_resolution_changed(transaction, resolution, &BTreeMap::new())
 }
 
-/// Each stored variant's `(status, reason)`; `None` for a row this commit
-/// inserts.
 pub(crate) type StoredStatuses = BTreeMap<(EventId, Sha256), Option<(String, Option<String>)>>;
 
-/// Write each variant's status unless `stored` already holds exactly it. A
-/// variant missing from `stored` is always written.
 pub(crate) fn apply_resolution_changed(
     transaction: &rusqlite::Transaction<'_>,
     resolution: &Resolution,
@@ -1001,22 +998,17 @@ pub(crate) fn apply_resolution_changed(
     Ok(())
 }
 
-/// One stored raw variant.
 #[derive(Debug, Clone)]
 pub struct RawVariant {
     pub id: EventId,
     pub digest: Sha256,
     pub event: Option<Event>,
-    /// The row's stored `status` and `reason` (the last commit's resolution).
     pub status: String,
     pub reason: Option<String>,
 }
 
-/// Load every raw variant, decoding the ones that still decode. A row a
-/// commit marked `undecodable` is not decoded again here: the decoder that
-/// committed could not read it, and a different decoder re-reads it in its
-/// first commit (`ingest::redecode_stored`), never in a read.
 pub fn load_variants(index: &Index) -> Result<Vec<RawVariant>> {
+    crate::probe::index_load();
     let mut statement = index
         .connection
         .prepare(
@@ -1076,7 +1068,6 @@ pub(crate) fn decode_stored(
     (event.id == *id).then_some(event)
 }
 
-/// All eligible events plus the resolution of the current raw set.
 pub fn load_resolution(index: &Index) -> Result<(Vec<Event>, Resolution)> {
     let variants = load_variants(index)?;
     let events: Vec<Event> = variants

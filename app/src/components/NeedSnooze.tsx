@@ -11,10 +11,6 @@ const CHOICE_LABEL: Record<SnoozeChoice, MessageKey> = {
   week: "snooze.week",
 };
 
-/**
- * "Not now" for one Needs-you item: hide it for a while, or bring it back.
- * `compact` shows only the clock (tray rows); its name stays "Not now".
- */
 export function NeedSnooze({ id, compact = false }: { id: string; compact?: boolean }) {
   const api = useSnooze();
   const t = useT();
@@ -40,7 +36,6 @@ export function NeedSnooze({ id, compact = false }: { id: string; compact?: bool
       </span>
     );
   }
-  // An item whose default is due cannot be snoozed: nothing is offered.
   const offers = api.offers(id);
   if (!offers.length) return null;
   if (api.open === id) {
@@ -76,10 +71,6 @@ export function NeedSnooze({ id, compact = false }: { id: string; compact?: bool
   );
 }
 
-/**
- * Dismiss for a rescue row that asks who continues: it closes for good on this
- * computer. The step is untouched and the row stays openable from its page.
- */
 export function NeedDismiss({ id, compact = false }: { id: string; compact?: boolean }) {
   const api = useSnooze();
   const t = useT();

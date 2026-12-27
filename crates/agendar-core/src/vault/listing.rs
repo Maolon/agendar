@@ -1,9 +1,3 @@
-//! A read-only listing of the files under `projects/`, for the usage report.
-//!
-//! Only directory entries and file metadata are read: no file is opened, so a
-//! file a sync app keeps online-only is never downloaded. Such a file is
-//! listed with `local: false`.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -14,7 +8,6 @@ use crate::model::{HostId, ProjectSlug};
 use crate::reduce::usage::{BlobFile, ProjectFiles};
 use crate::vault::Vault;
 
-/// List every project's writer files (as byte totals) and blob files.
 pub fn list_files(vault: &Vault) -> Result<BTreeMap<ProjectSlug, ProjectFiles>> {
     let mut listing = BTreeMap::new();
     for (project_name, project_dir) in directories(&vault.root().join("projects"))? {
@@ -44,7 +37,6 @@ pub fn list_files(vault: &Vault) -> Result<BTreeMap<ProjectSlug, ProjectFiles>> 
         files
             .blobs
             .sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
-        // A file and its iCloud stub can both exist while a download finishes.
         files
             .blobs
             .dedup_by(|later, first| later.host == first.host && later.name == first.name);
@@ -59,8 +51,6 @@ struct Listed {
     local: bool,
 }
 
-/// The real sub-directories of `directory` (no symlinks), by name. A missing
-/// directory is empty.
 fn directories(directory: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let mut found = Vec::new();
     for entry in entries(directory)? {
@@ -76,9 +66,6 @@ fn directories(directory: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     Ok(found)
 }
 
-/// The visible regular files of `directory`. An iCloud stub (`.name.icloud`)
-/// stands for `name` with no bytes here; other hidden files are sync-app
-/// bookkeeping and are left out.
 fn regular_files(directory: &Path) -> Result<Vec<Listed>> {
     let mut found = Vec::new();
     for entry in entries(directory)? {
@@ -107,7 +94,6 @@ fn regular_files(directory: &Path) -> Result<Vec<Listed>> {
             local: !content_not_local(placeholder_bits(&metadata)),
         });
     }
-    // The real file sorts before its stub, so a dedup keeps the real one.
     found.sort_by(|a, b| (&a.name, !a.local).cmp(&(&b.name, !b.local)));
     Ok(found)
 }

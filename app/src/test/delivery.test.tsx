@@ -40,7 +40,6 @@ interface HarnessProps {
   onRefresh?: () => void;
 }
 
-/** Stateful wrapper: the send-back form is owned by the shell in the app. */
 function Harness({
   client,
   project: givenProject,
@@ -72,10 +71,6 @@ function Harness({
   );
 }
 
-/**
- * Commands that write; `read_report` and `get_project` are reads and do not
- * count as an action.
- */
 function writes(client: FakeClient): string[] {
   return client.order.filter(
     (command) => command !== "read_report" && command !== "get_project",
@@ -83,7 +78,7 @@ function writes(client: FakeClient): string[] {
 }
 
 describe("delivery view", () => {
-  it("shows each criterion's provenance and the three disclosure columns", () => {
+  it("shows each criterion's provenance and the three kinds of disclosure", () => {
     const client = new FakeClient(makeDeliverySnapshot());
     render(<Harness client={client} />);
 
@@ -91,7 +86,6 @@ describe("delivery view", () => {
       screen.getByRole("heading", { name: "search-v2 is ready. Does it do what you asked?" }),
     ).toBeInTheDocument();
 
-    // One row per receipt criterion, provenance spelled out, never inferred.
     expect(screen.getByText("An alias finds the real author")).toBeInTheDocument();
     expect(screen.getByText("Seen · agent reported passed · app observed passed")).toBeInTheDocument();
     expect(screen.getByText("Title search still works")).toBeInTheDocument();
@@ -99,10 +93,11 @@ describe("delivery view", () => {
     expect(screen.getByText("Fast on a large library")).toBeInTheDocument();
     expect(screen.getByText("Not proven yet · agent reported not proven")).toBeInTheDocument();
 
-    // Three equal columns, in the prototype's order.
-    expect(screen.getByRole("heading", { name: "Proven" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Not proven yet" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Faked for now" })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent)).toEqual([
+      "Not proven yet",
+      "Faked for now",
+      "Proven",
+    ]);
     expect(screen.getByText("Alias lookup returned the real author")).toBeInTheDocument();
     expect(screen.getByText("Alias list is a sample")).toBeInTheDocument();
   });
@@ -153,8 +148,6 @@ describe("delivery view", () => {
   });
 
   it("reads the review's dependents through its feature in the real DTO shape", async () => {
-    // The backend draws feature → review and feature → dependent, never
-    // review → dependent; the unblock set must still name the dependents.
     const client = new FakeClient(makeDeliverySnapshot());
     const fixture = makeDeliveryProject();
     const project = fixture.project;
@@ -224,8 +217,6 @@ describe("delivery view", () => {
   });
 
   it("never lists the delivered step itself when the review points at it", async () => {
-    // The core graph draws review → its own feature; that feature is what the
-    // delivery delivers, so the unblock set names only its dependents.
     const client = new FakeClient(makeDeliverySnapshot());
     const fixture = makeDeliveryProject();
     const project = fixture.project;
@@ -294,7 +285,7 @@ describe("delivery view", () => {
     ).toBeInTheDocument();
   });
 
-  it("says 'None claimed' instead of inventing a success for an empty column", () => {
+  it("says 'None claimed' instead of inventing a success for an empty kind", () => {
     const client = new FakeClient(makeDeliverySnapshot());
     const delivery = makeDelivery({
       disclosure: { proven: [], not_proven_yet: ["Large library speed"], faked_for_now: [] },
@@ -381,10 +372,8 @@ describe("delivery view", () => {
     expect(rule.rule.text).toBe(note);
     expect(rule.rule.enabled).toBe(true);
     expect(rule.rule.rule_id).toBe("keep-the-alias-list-complete");
-    // Absent rule identity: the client computes the precondition itself.
     const absent = await sha256Hex(canonicalJson(["rule", "alpha", rule.rule.rule_id, "absent"]));
     expect(rule.expected_revision).toBe(absent);
-    // The review is appended before the rule (causally after it).
     expect(client.order.indexOf("review_delivery")).toBeLessThan(client.order.indexOf("set_rule"));
   });
 
@@ -419,8 +408,6 @@ describe("delivery view", () => {
       />,
     );
 
-    // The exact argv and cwd are visible before anything can run; the argument
-    // with a space stays one quoted argument.
     expect(
       screen.getByText('/opt/agendar/bin/agendar-check text_equals --actual "one two.txt"'),
     ).toBeInTheDocument();
@@ -440,8 +427,6 @@ describe("delivery view", () => {
       timeout_s: 30,
       argv: ["/opt/agendar/bin/agendar-check", "text_equals", "--actual", "one two.txt"],
     });
-    // The first approval sends the real absence revision of this exact profile;
-    // the same golden is asserted by the Rust test of `absent_revision`.
     expect(approve.expected_approval_revision).toBe(
       "21a2a12fd04f464086beafad0b8fa952bed2ad8cc2f7fa8749b58d08055d42fe",
     );
@@ -450,7 +435,6 @@ describe("delivery view", () => {
   });
 
   it("keeps argument boundaries visible instead of joining argv with spaces", () => {
-    // A filename with a space and two separate arguments must never look alike.
     expect(argvLine(["agendar", "--actual", "one two.txt"])).not.toBe(
       argvLine(["agendar", "--actual", "one", "two.txt"]),
     );
@@ -483,7 +467,6 @@ describe("delivery view", () => {
         need={fixture.need}
       />,
     );
-    // Same profile in the event and in the local projection: one panel, once.
     expect(screen.getAllByRole("button", { name: "Approve and run" })).toHaveLength(1);
     expect(
       screen.getAllByText('/opt/agendar/bin/agendar-check text_equals --actual "one two.txt"'),
@@ -539,7 +522,6 @@ describe("delivery view", () => {
       expect(client.order.filter((command) => command === "approve_check")).toHaveLength(1),
     );
 
-    // Same delivery id, different cwd and timeout: the cached approval is gone.
     rerender(
       <Harness
         client={client}
@@ -618,9 +600,9 @@ describe("delivery navigation", () => {
     const client = new FakeClient(makeDeliverySnapshot());
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
 
-    const row = document.querySelector<HTMLElement>('[data-row="need:review-one"]');
+    const row = document.querySelector<HTMLElement>('[data-need="review-one"]');
     expect(row).not.toBeNull();
     await userEvent.click(row as HTMLElement);
     await screen.findByRole("heading", {
@@ -639,8 +621,6 @@ describe("an accept that replies before its snapshot", () => {
   it("leaves Accepting… on the reply and moves on when the later snapshot lands", async () => {
     const client = new FakeClient(makeDeliverySnapshot());
     const fixture = makeDeliveryProject();
-    // The host replies once the review is durable; its snapshot is published
-    // afterwards, so until then reads still show the review.
     client.reviewDelivery = async (request: ReviewDeliveryRequest) => {
       client.calls.push({ command: "review_delivery", request });
       client.order.push("review_delivery");
@@ -648,16 +628,15 @@ describe("an accept that replies before its snapshot", () => {
     };
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
     await userEvent.click(
-      document.querySelector<HTMLElement>('[data-row="need:review-one"]') as HTMLElement,
+      document.querySelector<HTMLElement>('[data-need="review-one"]') as HTMLElement,
     );
     const question = "search-v2 is ready. Does it do what you asked?";
     await screen.findByRole("heading", { name: question });
 
     await userEvent.click(screen.getByRole("button", { name: /Accept search-v2/ }));
     await waitFor(() => expect(client.order).toContain("review_delivery"));
-    // Not stuck on Accepting…, and the reviewed revision cannot be sent twice.
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Accept search-v2/ })).toBeDisabled(),
     );
@@ -665,7 +644,6 @@ describe("an accept that replies before its snapshot", () => {
     expect(screen.getByRole("button", { name: "Send back…" })).toBeDisabled();
     expect(client.order.filter((command) => command === "review_delivery")).toHaveLength(1);
 
-    // The publication arrives later: the review leaves and the app moves on.
     const later = structuredClone(client.snapshot);
     later.needs = later.needs.filter((item) => item.id !== fixture.need.id);
     const delivery = later.state.projects.alpha!.deliveries[fixture.delivery.id]!;
@@ -693,7 +671,6 @@ describe("project evidence cards", () => {
   it("lists a delivery with its thumbnail provenance and the house rules", () => {
     const client = new FakeClient(makeDeliverySnapshot());
     const fixture = makeDeliveryProject();
-    // A delivery the app saw in every criterion is labelled Seen, not Agent says.
     const allSeen: DeliveryState = makeDelivery({
       criteria: makeDelivery().criteria.map((entry) => ({
         ...entry,
@@ -723,9 +700,9 @@ describe("dev fixture wiring", () => {
     const client = createClient(createFixtureTransport(), "fixture");
     const store = new SnapshotStore(client);
     render(<App client={client} store={store} surface="main" />);
-    await screen.findByRole("heading", { name: /Since you last looked/ });
+    await screen.findByRole("heading", { name: "Now" });
 
-    const row = document.querySelector<HTMLElement>('[data-row="need:review:shelf-alias"]');
+    const row = document.querySelector<HTMLElement>('[data-need="review:shelf-alias"]');
     expect(row).not.toBeNull();
     await userEvent.click(row as HTMLElement);
     await screen.findByRole("heading", {

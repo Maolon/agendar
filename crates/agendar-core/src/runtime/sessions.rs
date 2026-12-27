@@ -1,12 +1,3 @@
-//! Local runtime journal: session registrations, operation idempotency,
-//! wait leases and delivery attempts.
-//!
-//! Everything here lives in `<data>/vaults/<VaultId>/runtime.json`, never in the
-//! Vault. Every read-modify-write goes through one cross-process lock, rereads
-//! the latest committed file, applies a bounded patch, increments the revision
-//! and atomically replaces the file. A caller never caches and overwrites a
-//! stale whole journal, so two concurrent registrations cannot lose each other.
-
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -14,28 +5,22 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "ios"))]
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-use crate::error::{AgendarError, ErrorCode, Result};
+use crate::error::Result;
 use crate::model::{EventId, Harness, ProjectSlug, SessionId, Sha256, UtcTime};
-use crate::runtime::{LocalPaths, acquire_lock_until, read_json_value, write_json_atomic};
-use crate::vault::{Clock, EventDraft, SystemClock, Vault};
+use crate::runtime::{LocalPaths, runtime_store};
+use crate::vault::{EventDraft, Vault};
 
-/// Version of the runtime journal.
 pub const RUNTIME_VERSION: u8 = 1;
 
-/// Default wait lease lifetime.
 pub const WAIT_LEASE_TTL_S: u64 = 90;
 
-/// State of one service operation reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationStatus {
-    /// Intent and IDs are durable; the append or its result may be incomplete.
     Reserved,
-    /// The result is known and returned to identical retries.
     Committed,
 }
 
-/// One idempotent/request-id operation reservation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationRecord {
@@ -47,9 +32,6 @@ pub struct OperationRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved_event: Option<EventId>,
     pub draft: EventDraft,
-    /// The events the command writes after `draft`, in order, each with the
-    /// ID reserved for it. Absent for a command that writes one event, so
-    /// such a record keeps the shape every version reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub following: Vec<ReservedFollower>,
     pub status: OperationStatus,
@@ -58,8 +40,6 @@ pub struct OperationRecord {
     pub updated_at: UtcTime,
 }
 
-/// One later event of a reserved operation: its reserved ID and its draft as
-/// first built, so a retry writes or finds exactly that event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReservedFollower {
@@ -67,10 +47,6 @@ pub struct ReservedFollower {
     pub draft: EventDraft,
 }
 
-/// One request-id journal entry. A record this version cannot read (a newer
-/// Agendar on the same computer wrote fields it does not know) stays as it was
-/// written: the file keeps its shape for every version, the newer one still
-/// finds its record, and this one refuses only a retry of that request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OperationEntry {
@@ -79,7 +55,6 @@ pub enum OperationEntry {
 }
 
 impl OperationEntry {
-    /// Committed time, for pruning; a foreign record answers from its raw fields.
     fn committed_at(&self) -> Option<UtcTime> {
         match self {
             Self::Known(record) => {
@@ -98,7 +73,6 @@ impl OperationEntry {
     }
 }
 
-/// One local harness session registration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSession {
@@ -106,46 +80,55 @@ pub struct LocalSession {
     pub harness: Harness,
     pub harness_session_id: String,
     pub pid: u32,
-    /// OS process start identity in seconds since the Unix epoch.
     pub process_start: u64,
-    /// Canonical local repo root (local only; never a Vault field).
     pub repo_root: String,
     pub registered_at: UtcTime,
-    /// The one start pulse is durable.
     pub started: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_event: Option<EventId>,
-    /// Reserved ID for the start pulse, reused after a crash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_reserved: Option<EventId>,
-    /// A lost fact was recorded and the writer sealed.
     pub lost: bool,
-    /// The agent writer was sealed at session end and may never be appended to.
     pub sealed: bool,
-    /// The harness process for this registration exited but the session stays
-    /// resumable by its durable harness id (a Codex thread outlives the process
-    /// of each turn). No loss fact was recorded and the writer is still open.
     #[serde(default)]
     pub resumable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost_event: Option<EventId>,
-    /// Reserved ID for the one loss event, reused after a crash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost_reserved: Option<EventId>,
-    /// The last human plan edit this session was shown in `inbox`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agenda_seen: Option<EventId>,
-    /// Reminders a hook already put in this session's context (newest last,
-    /// at most [`MAX_REMINDED`]), so each one is shown once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminded: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mail_seen: BTreeMap<EventId, Vec<EventId>>,
 }
 
-/// How many shown reminders a session remembers.
+pub const MAX_MAIL_SEEN_THREADS: usize = 64;
+
+pub const MAX_MAIL_SEEN_TIPS: usize = 16;
+
+pub const MAX_TERMINAL_ID: usize = 32;
+
+pub fn sanitize_terminal_id(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let first = value.chars().next()?;
+    if value.len() > MAX_TERMINAL_ID
+        || !first.is_ascii_alphanumeric()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
 pub const MAX_REMINDED: usize = 64;
 
 impl LocalSession {
-    /// True when this registration belongs to the same live process identity.
     pub fn matches_identity(
         &self,
         project: &ProjectSlug,
@@ -164,8 +147,6 @@ impl LocalSession {
     }
 }
 
-/// One delivered packet attempt. At-least-once transport is deduplicated by the
-/// packet ID; a repeated inbox read never marks the same packet again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryAttempt {
@@ -175,23 +156,14 @@ pub struct DeliveryAttempt {
     pub delivered_at: UtcTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<EventId>,
-    /// Reserved event ID, reused after a crash without a duplicate delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved: Option<EventId>,
-    /// Durable queue confirmation for a Codex thread. Persisted before the
-    /// steward `delivered` event so a restart never re-enqueues the same packet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued: Option<crate::adapters::QueuedOutcome>,
-    /// What wrote the packet to the agent: a hook event (`PostToolUse`,
-    /// `UserPromptSubmit`, `SessionStart`, `Stop`, `rewake`) or a command
-    /// (`inbox`, `wait`). A trace for incidents only: a sighting is not an
-    /// ack, and nothing decides on this field. Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
 }
 
-/// A local wait lease. It annotates "waiting now" for this host only and never
-/// enters the Vault or ranking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitLease {
@@ -201,7 +173,6 @@ pub struct WaitLease {
     pub ttl_s: u64,
 }
 
-/// Versioned local runtime journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeState {
@@ -231,41 +202,18 @@ impl Default for RuntimeState {
 }
 
 impl RuntimeState {
-    /// Read the committed runtime journal without creating it.
     pub fn load(local: &LocalPaths, vault: &Vault) -> Result<Self> {
-        let path = local.runtime_path(vault.id());
-        let Some(value) = read_json_value(&path)? else {
-            return Ok(Self::default());
-        };
-        let version = value
-            .get("v")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                AgendarError::validation_at(
-                    "/runtime",
-                    "runtime_missing_version",
-                    "runtime.json has no version field.",
-                )
-            })?;
-        if version != u64::from(RUNTIME_VERSION) {
-            return Err(AgendarError::new(
-                ErrorCode::Unsupported,
-                format!("Runtime journal version {version} is not supported."),
-            )
-            .with_detail("runtime_version")
-            .with_hint("Use the Agendar version that created this local state."));
-        }
-        let runtime: RuntimeState = serde_json::from_value(value).map_err(|error| {
-            AgendarError::validation_at(
-                "/runtime",
-                "runtime_malformed",
-                format!("runtime.json has an unexpected shape: {error}."),
-            )
-        })?;
-        Ok(runtime)
+        runtime_store::read(local, vault, runtime_store::Scope::All)
     }
 
-    /// The registered session for one harness identity in the same project.
+    pub fn for_process(local: &LocalPaths, vault: &Vault, pid: u32, start: u64) -> Result<Self> {
+        runtime_store::read(local, vault, runtime_store::Scope::Process(pid, start))
+    }
+
+    pub fn for_session(local: &LocalPaths, vault: &Vault, id: &SessionId) -> Result<Self> {
+        runtime_store::read(local, vault, runtime_store::Scope::Session(id))
+    }
+
     pub fn session_for_harness(
         &self,
         project: &ProjectSlug,
@@ -283,9 +231,6 @@ impl RuntimeState {
             .map(|(id, session)| (id.clone(), session))
     }
 
-    /// The live registration of one harness session of one process. When
-    /// several match (a conversation was bound to an older session after a
-    /// newer one was minted for the same id), the newest (re)registration wins.
     pub fn live_session(
         &self,
         project: &ProjectSlug,
@@ -306,8 +251,6 @@ impl RuntimeState {
             .map(|(id, _)| id.clone())
     }
 
-    /// The live sessions one harness process registered, oldest
-    /// (re)registration first.
     pub fn process_sessions(
         &self,
         harness: Harness,
@@ -332,16 +275,12 @@ impl RuntimeState {
         found.into_iter().map(|(id, _)| id.clone()).collect()
     }
 
-    /// A registered, unsealed session.
     pub fn registered(&self, session: &SessionId) -> Option<&LocalSession> {
         self.sessions
             .get(session)
             .filter(|registration| !registration.lost && !registration.sealed)
     }
 
-    /// Drop expired wait leases and old committed operation records so the
-    /// bounded local journal cannot grow without limit. Reserved operations are
-    /// always retained: they are the durable recovery material for an append.
     pub fn prune(&mut self, now: UtcTime) {
         self.wait_leases.retain(|_, lease| {
             lease
@@ -369,7 +308,6 @@ impl RuntimeState {
     }
 }
 
-/// Atomically mutate the runtime journal under its cross-process lock.
 pub fn update_runtime<T>(
     local: &LocalPaths,
     vault: &Vault,
@@ -378,71 +316,92 @@ pub fn update_runtime<T>(
     update_runtime_until(local, vault, None, action)
 }
 
-/// Atomically mutate the runtime journal, never waiting past `deadline`.
-///
-/// The bounded variant exists for a caller with an end-to-end operation budget:
-/// waiting for the runtime lock must consume that budget, not run past it. A
-/// caller that cannot take the lock before the deadline receives `E_BUSY` and
-/// decides how to degrade (the Stop hook emits its pending fallback).
 pub fn update_runtime_until<T>(
     local: &LocalPaths,
     vault: &Vault,
     deadline: Option<Instant>,
     action: impl FnOnce(&mut RuntimeState) -> Result<T>,
 ) -> Result<(T, u64)> {
-    let layout = local.ensure_layout(vault.root(), vault.id())?;
-    let _lock = acquire_lock_until(&layout.locks.join("runtime.lock"), deadline)?;
-    let mut runtime = RuntimeState::load(local, vault)?;
-    let value = action(&mut runtime)?;
-    runtime.v = RUNTIME_VERSION;
-    runtime.revision = runtime.revision.saturating_add(1);
-    runtime.prune(SystemClock.now());
-    write_json_atomic(&local.runtime_path(vault.id()), &runtime)?;
-    Ok((value, runtime.revision))
+    runtime_store::update(local, vault, deadline, runtime_store::Scope::All, action)
 }
 
-/// Generate a canonical uppercase session ID (ULID).
 pub fn new_session_id() -> Result<SessionId> {
     SessionId::parse(&ulid::Ulid::generate().to_string())
 }
 
-/// Generate a canonical uppercase event ID (ULID).
 pub fn new_event_id() -> Result<EventId> {
     EventId::parse(&ulid::Ulid::generate().to_string())
 }
 
-/// OS process start identity in seconds since the Unix epoch, or `None` when the
-/// process does not exist or cannot be observed.
-///
-/// `sysinfo` reports start time as seconds since boot; adding the boot time
-/// turns it into a value comparable across processes and restarts.
-///
-/// iOS has no process table an app may read (and a mobile client hosts no
-/// agent sessions), so there every process is unobservable.
-#[cfg(not(target_os = "ios"))]
 pub fn process_identity(pid: u32) -> Option<u64> {
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    let process = system.process(Pid::from_u32(pid))?;
-    Some(System::boot_time().saturating_add(process.start_time()))
+    ProcessTable::scan().identity(pid)
 }
 
-/// See the desktop variant: no process is observable on iOS.
-#[cfg(target_os = "ios")]
-pub fn process_identity(_pid: u32) -> Option<u64> {
-    None
+pub struct ProcessTable {
+    #[cfg(not(target_os = "ios"))]
+    system: System,
 }
 
-/// Parent pid and executable/name basename of one process.
+impl ProcessTable {
+    #[cfg(not(target_os = "ios"))]
+    pub fn scan() -> Self {
+        crate::probe::process_scan();
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        Self { system }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn scan() -> Self {
+        Self {}
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn of(pids: &[u32]) -> Self {
+        let mut system = System::new();
+        if !pids.is_empty() {
+            let mut pids: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
+            pids.sort_unstable();
+            pids.dedup();
+            system.refresh_processes(ProcessesToUpdate::Some(&pids), true);
+        }
+        Self { system }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn of(_pids: &[u32]) -> Self {
+        Self {}
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn identity(&self, pid: u32) -> Option<u64> {
+        let process = self.system.process(Pid::from_u32(pid))?;
+        Some(System::boot_time().saturating_add(process.start_time()))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn identity(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn started_at(&self, pid: u32) -> Option<u64> {
+        Some(self.system.process(Pid::from_u32(pid))?.start_time())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn started_at(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+}
+
 pub fn process_parent(pid: u32) -> Option<(u32, String)> {
     process_parent_with_script(pid).map(|(parent, name, _)| (parent, name))
 }
 
-/// Like [`process_parent`], plus the script a runtime (`node`, `bun`, `deno`)
-/// runs, from the parent's second argument: npm-installed agents show up as
-/// `node …/cli.js` on every platform.
 #[cfg(not(target_os = "ios"))]
 fn process_parent_with_script(pid: u32) -> Option<(u32, String, Option<String>)> {
+    crate::probe::process_scan();
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
     let process = system.process(Pid::from_u32(pid))?;
@@ -460,14 +419,11 @@ fn process_parent_with_script(pid: u32) -> Option<(u32, String, Option<String>)>
     Some((parent.as_u32(), name, script))
 }
 
-/// No process ancestry is observable on iOS.
 #[cfg(target_os = "ios")]
 fn process_parent_with_script(_pid: u32) -> Option<(u32, String, Option<String>)> {
     None
 }
 
-/// What identifies one harness's process: executable names (without `.exe`)
-/// and, for agents run by a JavaScript runtime, a package path fragment.
 fn harness_markers(
     harness: crate::model::Harness,
 ) -> (&'static [&'static str], &'static [&'static str]) {
@@ -476,17 +432,14 @@ fn harness_markers(
         Harness::Codex => (&["codex"], &["@openai/codex"]),
         Harness::Pi => (&["pi"], &["pi-coding-agent"]),
         Harness::OpenCode => (&["opencode"], &["opencode-ai"]),
-        // `agent` alone is too generic; the CLI runs node on its versioned bundle.
         Harness::Cursor => (&["cursor-agent"], &["cursor-agent/versions/"]),
         Harness::Dsh => (&["dsh"], &["@deepseek-ai/dsh", "deepseek-harness/"]),
-        Harness::Agy => (&["agy"], &[]),
+        Harness::Agy => (&["agy", "antigravity"], &[]),
         Harness::Gemini => (&["gemini"], &["@google/gemini-cli"]),
         _ => (&["claude", "claude-code"], &["@anthropic-ai/claude-code"]),
     }
 }
 
-/// Whether a process named `name` (running `script`) is this harness. A
-/// `.exe` suffix is ignored, and `<name>-<suffix>` counts (versioned builds).
 pub fn is_harness_process(
     harness: crate::model::Harness,
     name: &str,
@@ -505,18 +458,10 @@ pub fn is_harness_process(
     runtime && script.is_some_and(|script| packages.iter().any(|package| script.contains(package)))
 }
 
-/// Find the harness process in this process's parent ancestry.
-///
-/// At most eight levels are inspected. A configured executable name comes from
-/// `AGENDAR_HARNESS_EXE` when set, otherwise the Claude Code names are accepted.
-/// An ambiguous launcher returns `None` so the caller asks for an explicit
-/// `--pid` instead of guessing.
 pub fn find_harness_process() -> Option<(u32, u64)> {
     find_harness_process_for(crate::model::Harness::ClaudeCode)
 }
 
-/// The nearest ancestor process of this harness (see [`is_harness_process`]),
-/// or the executable named by `AGENDAR_HARNESS_EXE`.
 pub fn find_harness_process_for(harness: crate::model::Harness) -> Option<(u32, u64)> {
     let configured = std::env::var("AGENDAR_HARNESS_EXE").ok();
     let mut pid = std::process::id();
@@ -579,6 +524,32 @@ mod harness_process_tests {
                 "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
             )
         ));
+    }
+}
+
+#[cfg(test)]
+mod terminal_id_tests {
+    use super::sanitize_terminal_id;
+
+    #[test]
+    fn terminal_ids_are_short_safe_handles() {
+        assert_eq!(sanitize_terminal_id("t1f4"), Some("t1f4".to_owned()));
+        assert_eq!(sanitize_terminal_id("  t7\n"), Some("t7".to_owned()));
+        assert_eq!(
+            sanitize_terminal_id("agendar-web_2"),
+            Some("agendar-web_2".to_owned())
+        );
+        assert_eq!(
+            sanitize_terminal_id(&"a".repeat(32)).map(|v| v.len()),
+            Some(32)
+        );
+        for bad in [
+            "", "   ", "-t7", "_t7", "t 7", "t7/../x", "mbp/t7", "t7;rm", "t\u{7}7", "$(id)",
+            "t\u{e9}",
+        ] {
+            assert_eq!(sanitize_terminal_id(bad), None, "{bad:?}");
+        }
+        assert_eq!(sanitize_terminal_id(&"a".repeat(33)), None);
     }
 }
 

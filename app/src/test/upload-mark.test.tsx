@@ -45,7 +45,6 @@ describe("the footer's upload line", () => {
     const line = screen.getByRole("status", { name: "Not uploaded yet" });
     expect(line).toHaveTextContent("Not uploaded yet");
     expect(line.dataset.upload).toBe("waiting");
-    // Stays readable on a narrow sidebar, as an icon with its tooltip.
     expect(tag(container)).not.toHaveClass("foot-received");
     expect(line).toHaveAttribute("title", "Not uploaded yet");
   });

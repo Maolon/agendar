@@ -213,7 +213,7 @@ seeds.append(s)
 s = Seed('ranking-two-asks')
 s.setup([('x', []), ('y', [])])
 s.start('attempt-x', 'x', minute=100)
-s.start('attempt-y', 'y', writer=B, minute=101)
+s.start('attempt-y', 'y', writer=B, minute=701)
 qa = s.ask('ask-a', minute=710)
 qb = s.ask('ask-b', minute=710)
 s.expected = {'runnable_for_session': {S1: [], S2: ['y']}, 'should_wait': {S1: True, S2: False},

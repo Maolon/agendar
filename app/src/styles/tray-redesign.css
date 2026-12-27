@@ -1,0 +1,331 @@
+.pop-head {
+  gap: 8px;
+  padding: 10px 16px 8px;
+}
+.pop-head .pop-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+}
+.pop-head .app-logo {
+  margin-bottom: 0;
+}
+.pop-head .pop-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pop-head .pop-status.quiet {
+  display: block;
+  max-width: 62%;
+  color: var(--fg2);
+}
+.pop-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pop-pill.need {
+  background: var(--amber);
+  color: var(--on-accent);
+}
+.pop-pill.live {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+  font-weight: 550;
+}
+.pop-pill.live .dash-dot {
+  width: 7px;
+  height: 7px;
+}
+.pop-pill-sub {
+  color: var(--fg3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pop-h .n.on {
+  color: var(--amber-ink);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.tray-progress {
+  gap: 6px;
+}
+.tray-card {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  padding: 9px 11px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-strip);
+  background: var(--fill);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.tray-card:hover {
+  border-color: var(--line);
+}
+.pop[data-material="glass"] .tray-card {
+  background: color-mix(in srgb, var(--fill) 78%, transparent);
+}
+.pop[data-material="glass"] .tray-card:hover {
+  border-color: color-mix(in srgb, var(--fg) 16%, transparent);
+}
+.tray-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tray-card-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tray-need-pill {
+  flex: none;
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+  color: var(--amber-ink);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.tray-live {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tray-live .dash-dot {
+  width: 7px;
+  height: 7px;
+}
+.tray-eta {
+  color: var(--fg3);
+}
+.tray-eta.late {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.tray-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tray-bar {
+  flex: 1 1 auto;
+  display: flex;
+  height: 4px;
+  min-width: 40px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+}
+.tray-bar i {
+  display: block;
+  height: 100%;
+  flex: none;
+}
+.tray-bar i.done {
+  background: var(--green);
+}
+.tray-bar i.active {
+  background: color-mix(in srgb, var(--fg) 55%, transparent);
+}
+.tray-bar i.stale-seg {
+  background: color-mix(in srgb, var(--red) 75%, transparent);
+}
+.tray-card-count {
+  flex: none;
+  color: var(--fg3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.tray-stale {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 9%, transparent);
+  color: var(--fg2);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.tray-watching {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.tray-card-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.tray-card-step-t {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tray-more-pill {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 9%, transparent);
+  color: var(--fg2);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.tray-card-note {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  margin-top: -2px;
+  color: var(--fg3);
+  font-size: 12px;
+}
+.tray-card-note-t {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tray-card-note-age {
+  flex: none;
+  white-space: nowrap;
+}
+
+.tray-quiet {
+  display: grid;
+  gap: 2px;
+}
+.tray-quiet-toggle {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg2);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+}
+.tray-quiet-toggle:hover {
+  color: var(--fg);
+}
+.tray-chev {
+  width: 13px;
+  height: 13px;
+  transition: transform 140ms ease-out;
+}
+.tray-chev.open {
+  transform: rotate(90deg);
+}
+.tray-quiet-list {
+  display: grid;
+  gap: 2px;
+}
+.tray-quiet-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-row);
+  background: none;
+  color: var(--fg2);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.tray-quiet-row:hover {
+  background: var(--sel);
+}
+.tray-quiet-main {
+  display: grid;
+  min-width: 0;
+}
+.tray-quiet-row .tray-card-name {
+  font-weight: 500;
+  color: var(--fg);
+}
+.tray-quiet-line {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pop-foot {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.pop-foot > *,
+.pop-foot .btn,
+.pop-foot .foot-text {
+  white-space: nowrap;
+}
+.pop-foot-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pop-foot-left .faint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pop-foot-acts {
+  flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tray-chev {
+    transition: none;
+  }
+}
+
+.tray-card-note.started {
+  font-style: normal;
+}

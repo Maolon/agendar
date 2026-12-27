@@ -1,44 +1,67 @@
-/**
- * Milestone lanes for the plan map.
- *
- * The full dependency graph stays the source of truth for tracing; lanes only
- * decide where a node is drawn. Each feature sits in the lane of its
- * milestone; a pending decision or review sits in the lane of the feature it
- * gates. Answered decisions and closed reviews are not drawn (they live in the
- * Decisions fold). Edges between lanes are not drawn as long lines: the
- * downstream node carries an "after …" label instead.
- */
-
 import { tx } from "../i18n";
 import type { FeatureState, Graph, GraphEdge, GraphNode, NodePath } from "../api/types";
+import { isMoving, isWatch, isWatching } from "../state/moving";
 import type { NodeId } from "./traversal";
 
 export const UNSCHEDULED = "";
 
 export interface Lane {
-  /** Milestone name; `UNSCHEDULED` for steps without one. */
   key: string;
   label: string;
   graph: Graph;
   features: FeatureState[];
   total: number;
-  /** Done (awaiting review) or verified. */
   finished: number;
-  /** Doing, stopped mid-way, or waiting on the human. */
+  dropped: number;
   active: number;
-  /** Every step is finished: the lane starts collapsed. */
+  working: number;
+  watching: number;
+  stale: number;
   complete: boolean;
+}
+
+interface Tally {
+  total: number;
+  finished: number;
+  dropped: number;
+  complete: boolean;
+}
+
+function tally(steps: readonly (FeatureState | undefined)[]): Tally {
+  const known = steps.filter((feature): feature is FeatureState => feature !== undefined);
+  const kept = known.filter((feature) => feature.progress !== "dropped" && !isWatch(feature));
+  const watches = known.filter((feature) => feature.progress !== "dropped" && isWatch(feature));
+  const openWatches = watches.filter((feature) => !isFinished(feature)).length;
+  const finished = kept.filter(isFinished).length;
+  const dropped = known.filter((feature) => feature.progress === "dropped").length;
+  const hasAny = kept.length > 0 || watches.length > 0;
+  return {
+    total: kept.length,
+    finished,
+    dropped,
+    complete: hasAny ? finished === kept.length && openWatches === 0 : dropped > 0,
+  };
 }
 
 export interface LanePlan {
   lanes: Lane[];
   laneOf: ReadonlyMap<NodeId, string>;
-  /** Downstream node id -> human label of what it waits on in other lanes. */
   after: ReadonlyMap<NodeId, string>;
 }
 
 function isFinished(feature: FeatureState | undefined): boolean {
   return feature?.progress === "done" || feature?.progress === "verified";
+}
+
+function isWorking(feature: FeatureState): boolean {
+  return !feature.paused && isMoving(feature);
+}
+
+function isLaneStale(feature: FeatureState): boolean {
+  if (isWatching(feature)) return false;
+  if (!isActive(feature) || isWorking(feature) || feature.paused) return false;
+  if (feature.phase === "in_review" || feature.gate === "awaiting_decision" || feature.claim?.waiting_on || feature.claim?.waiting_on_handoff) return false;
+  return true;
 }
 
 function isActive(feature: FeatureState): boolean {
@@ -49,21 +72,10 @@ function isActive(feature: FeatureState): boolean {
   );
 }
 
-/**
- * Pending decisions and reviews are drawn, and so is an unconfirmed assumption
- * (dashed until a human confirms it). Answered ones are not.
- */
 function drawn(node: GraphNode): boolean {
   return node.kind === "feature" || Boolean(node.need_id) || node.assumed;
 }
 
-/**
- * The plan as the snapshot alone knows it: every step and its declared
- * dependencies. It stands in for the graph until `get_project` answers, so the
- * lanes, their counts and the room each one takes are right from the first
- * render. Nothing is drawn from it: pending decisions and reviews, and the
- * edges the core rejected, are only in the graph.
- */
 export function planOutline(features: Readonly<Record<NodePath, FeatureState>>): Graph {
   const steps = Object.values(features);
   return {
@@ -97,7 +109,6 @@ export function buildLanes(graph: Graph, features: Readonly<Record<NodePath, Fea
       laneOf.set(node.id, features[node.feature]?.milestone ?? UNSCHEDULED);
     }
   }
-  // A decision or review sits in the lane of the feature it points at.
   for (const node of nodes) {
     if (laneOf.has(node.id)) continue;
     const target = edges.find((edge) => edge.from === node.id && laneOf.has(edge.to));
@@ -112,7 +123,7 @@ export function buildLanes(graph: Graph, features: Readonly<Record<NodePath, Fea
   const laneComplete = new Map<string, boolean>();
   for (const key of keys) {
     const inLane = nodes.filter((node) => laneOf.get(node.id) === key && node.feature);
-    laneComplete.set(key, inLane.every((node) => isFinished(features[node.feature!])));
+    laneComplete.set(key, tally(inLane.map((node) => features[node.feature!])).complete);
   }
   for (const node of nodes) {
     const upstream = edges
@@ -130,7 +141,6 @@ export function buildLanes(graph: Graph, features: Readonly<Record<NodePath, Fea
     const laneFeatures = laneNodes
       .map((node) => (node.feature ? features[node.feature] : undefined))
       .filter((feature): feature is FeatureState => feature !== undefined);
-    const finished = laneFeatures.filter(isFinished).length;
     return {
       key,
       label: laneLabel(key),
@@ -139,10 +149,11 @@ export function buildLanes(graph: Graph, features: Readonly<Record<NodePath, Fea
         edges: edges.filter((edge) => laneIds.has(edge.from) && laneIds.has(edge.to)),
       },
       features: laneFeatures,
-      total: laneFeatures.length,
-      finished,
+      ...tally(laneFeatures),
       active: laneFeatures.filter(isActive).length,
-      complete: laneFeatures.length > 0 && finished === laneFeatures.length,
+      working: laneFeatures.filter(isWorking).length,
+      watching: laneFeatures.filter(isWatching).length,
+      stale: laneFeatures.filter(isLaneStale).length,
     };
   });
   return { lanes, laneOf, after };
@@ -152,11 +163,6 @@ export function laneLabel(key: string): string {
   return key === UNSCHEDULED ? tx("gr.other") : key;
 }
 
-/**
- * Lanes follow the work: a lane comes after every lane it depends on. Ties
- * put finished lanes first (the past), then lanes in progress, then the rest
- * by name; steps without a milestone always come last.
- */
 function orderLanes(
   keys: string[],
   edges: GraphEdge[],
@@ -170,12 +176,14 @@ function orderLanes(
     const to = laneOf.get(edge.to);
     if (from !== undefined && to !== undefined && from !== to) deps.get(to)!.add(from);
   }
-  const stage = (key: string): number => {
-    if (key === UNSCHEDULED) return 3;
-    const list = nodes
+  const listOf = (key: string) =>
+    nodes
       .filter((node) => laneOf.get(node.id) === key && node.feature)
       .map((node) => features[node.feature!]);
-    if (list.length && list.every(isFinished)) return 0;
+  const stage = (key: string): number => {
+    if (key === UNSCHEDULED) return 3;
+    const list = listOf(key);
+    if (tally(list).complete) return 0;
     if (list.some((feature) => feature && (feature.progress === "doing" || isFinished(feature)))) {
       return 1;
     }
@@ -188,40 +196,60 @@ function orderLanes(
     const ready = [...remaining]
       .filter((key) => [...deps.get(key)!].every((dep) => !remaining.has(dep) || dep === key))
       .sort(rank);
-    // A dependency cycle between lanes: fall back to the tie order.
     const next = ready[0] ?? [...remaining].sort(rank)[0]!;
     placed.push(next);
     remaining.delete(next);
   }
-  // Unscheduled steps never lead the map.
+  const moving = listOf(UNSCHEDULED).some((feature) => feature !== undefined && isActive(feature));
+  if (moving) return placed;
   return [...placed.filter((key) => key !== UNSCHEDULED), ...placed.filter((key) => key === UNSCHEDULED)];
 }
 
-/** Columns shown around the current work in a long lane. */
+export function isFrontier(lane: Lane): boolean {
+  return lane.active > 0 || lane.graph.nodes.some((node) => node.kind !== "feature");
+}
+
+export interface FrontierOrder {
+  open: Lane[];
+  completed: Lane[];
+}
+
+function isLive(lane: Lane): boolean {
+  return (
+    lane.working > 0 ||
+    lane.watching > 0 ||
+    lane.active > lane.stale ||
+    lane.graph.nodes.some((node) => node.kind !== "feature")
+  );
+}
+
+export function frontierOrder(lanes: readonly Lane[]): FrontierOrder {
+  const completed = lanes.filter((lane) => lane.complete && !isFrontier(lane));
+  const rest = lanes.filter((lane) => !completed.includes(lane));
+  return {
+    open: [
+      ...rest.filter(isLive),
+      ...rest.filter((lane) => isFrontier(lane) && !isLive(lane)),
+      ...rest.filter((lane) => !isFrontier(lane)),
+    ],
+    completed,
+  };
+}
+
 export const FOCUS_BEFORE = 1;
 export const FOCUS_AFTER = 2;
-/** A chain this short is always shown whole. */
 export const FOCUS_MIN_COLUMNS = 4;
+export const FOCUS_MAX_FINISHED = 4;
 
 export interface LaneWindow {
   graph: Graph;
-  /** Chained steps hidden before / after the window. */
   hiddenBefore: number;
   hiddenAfter: number;
-  /** Steps hidden because they are finished or dropped: independent ones, and whole chains with nothing left to do. */
   hiddenFinished: number;
-  /** Visible node id -> "after N earlier steps" for hidden upstream. */
+  hiddenDropped: number;
   after: ReadonlyMap<NodeId, string>;
 }
 
-/**
- * The part of a lane worth looking at: the chain around the work in progress
- * (one column back, two ahead), and the independent steps that are still open.
- * Without work in progress the window sits on the frontier (the last finished
- * column), or on the start when nothing began. Short chains are shown whole;
- * finished and dropped independent steps, and separate chains with nothing
- * left to do, wait behind "Show finished".
- */
 export function focusWindow(
   lane: Lane,
   features: Readonly<Record<NodePath, FeatureState>>,
@@ -243,20 +271,84 @@ export function focusWindow(
     const feature = features[node.feature];
     return isFinished(feature) || feature?.progress === "dropped";
   };
-  const hiddenFinished = chain.graph.nodes.filter(settled).length + doneChains.size;
-  if (!hiddenFinished) return chain;
-  return {
+  const kept: LaneWindow = {
     ...chain,
     graph: { nodes: chain.graph.nodes.filter((node) => !settled(node)), edges: chain.graph.edges },
-    hiddenFinished,
+  };
+  const siblings = foldSiblings(kept, open.graph.edges, features);
+  const hiddenFinished = chain.graph.nodes.filter(settled).length + doneChains.size + siblings.folded;
+  if (!hiddenFinished) return chain;
+  const shown = new Set(siblings.window.graph.nodes.map((node) => node.id));
+  const hidden = [
+    ...chain.graph.nodes.filter(settled).map((node) => node.id),
+    ...kept.graph.nodes.filter((node) => !shown.has(node.id)).map((node) => node.id),
+    ...doneChains,
+  ];
+  const byId = new Map(lane.graph.nodes.map((node) => [node.id, node]));
+  const hiddenDropped = hidden.filter((id) => {
+    const feature = byId.get(id)?.feature;
+    return feature !== undefined && features[feature]?.progress === "dropped";
+  }).length;
+  return { ...siblings.window, hiddenFinished, hiddenDropped };
+}
+
+function isSettled(feature: FeatureState | undefined): boolean {
+  return isFinished(feature) || feature?.progress === "dropped";
+}
+
+function foldSiblings(
+  window: LaneWindow,
+  laneEdges: readonly GraphEdge[],
+  features: Readonly<Record<NodePath, FeatureState>>,
+): { window: LaneWindow; folded: number } {
+  const { nodes, edges } = window.graph;
+  const featureOf = (node: GraphNode) => (node.feature ? features[node.feature] : undefined);
+  const settledIds = new Set(nodes.filter((node) => node.kind === "feature" && isSettled(featureOf(node))).map((node) => node.id));
+  if (settledIds.size <= FOCUS_MAX_FINISHED) return { window, folded: 0 };
+  const openNodes = nodes.filter((node) => !settledIds.has(node.id));
+  if (!openNodes.length) return { window, folded: 0 };
+  const moving = openNodes.filter((node) => {
+    const feature = featureOf(node);
+    return node.kind !== "feature" || (feature !== undefined && isActive(feature));
+  });
+  const anchors = new Set((moving.length ? moving : openNodes).map((node) => node.id));
+  const keep = new Set(openNodes.map((node) => node.id));
+  for (const edge of edges) {
+    if (anchors.has(edge.to)) keep.add(edge.from);
+    if (anchors.has(edge.from)) keep.add(edge.to);
+  }
+  const shown = nodes.filter((node) => keep.has(node.id));
+  if (shown.length === nodes.length) return { window, folded: 0 };
+  const ids = new Set(shown.map((node) => node.id));
+  const parents = new Map<NodeId, NodeId[]>();
+  for (const edge of laneEdges) parents.set(edge.to, [...(parents.get(edge.to) ?? []), edge.from]);
+  const hiddenAncestors = (id: NodeId): number => {
+    const seen = new Set<NodeId>();
+    const stack = [...(parents.get(id) ?? [])];
+    while (stack.length) {
+      const at = stack.pop()!;
+      if (seen.has(at)) continue;
+      seen.add(at);
+      stack.push(...(parents.get(at) ?? []));
+    }
+    return [...seen].filter((at) => !ids.has(at)).length;
+  };
+  const after = new Map(window.after);
+  for (const node of shown) {
+    if (after.has(node.id) || !(parents.get(node.id) ?? []).some((parent) => !ids.has(parent))) continue;
+    const n = hiddenAncestors(node.id);
+    after.set(node.id, `${n} earlier step${n === 1 ? "" : "s"}`);
+  }
+  return {
+    window: {
+      ...window,
+      graph: { nodes: shown, edges: edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to)) },
+      after,
+    },
+    folded: nodes.length - shown.length,
   };
 }
 
-/**
- * Nodes of the lane's separate chains whose every step is finished or dropped.
- * Empty when no chain has work left, so a finished lane still shows its last
- * steps.
- */
 function finishedChains(lane: Lane, features: Readonly<Record<NodePath, FeatureState>>): Set<NodeId> {
   const root = new Map<NodeId, NodeId>();
   const find = (id: NodeId): NodeId => {
@@ -273,10 +365,11 @@ function finishedChains(lane: Lane, features: Readonly<Record<NodePath, FeatureS
   const byId = new Map(lane.graph.nodes.map((node) => [node.id, node]));
   const settled = (id: NodeId) => {
     const feature = byId.get(id)?.feature ? features[byId.get(id)!.feature!] : undefined;
-    return feature !== undefined && (isFinished(feature) || feature.progress === "dropped");
+    return feature !== undefined && isSettled(feature);
   };
+  if (lane.complete) return new Set();
   const done = [...chains.values()].filter((ids) => ids.every(settled));
-  return done.length === chains.size ? new Set() : new Set(done.flat());
+  return new Set(done.flat());
 }
 
 function chainWindow(
@@ -288,6 +381,7 @@ function chainWindow(
     hiddenBefore: 0,
     hiddenAfter: 0,
     hiddenFinished: 0,
+    hiddenDropped: 0,
     after: new Map(),
   };
   const edges = lane.graph.edges;
@@ -334,7 +428,6 @@ function chainWindow(
   }
   let lo = Math.max(0, focusLo - FOCUS_BEFORE);
   let hi = Math.min(maxDepth, focusHi + FOCUS_AFTER);
-  // Keep at least three columns on screen when the chain allows it.
   while (hi - lo < 2 && (lo > 0 || hi < maxDepth)) {
     if (lo > 0) lo -= 1;
     else hi += 1;
@@ -355,6 +448,7 @@ function chainWindow(
     hiddenBefore,
     hiddenAfter,
     hiddenFinished: 0,
+    hiddenDropped: 0,
     after,
   };
 }

@@ -1,6 +1,3 @@
-//! macOS: the iCloud Drive upload flag of one file, through NSURL resource
-//! values. Safe objc2 calls only.
-
 use std::path::Path;
 
 use objc2::rc::autoreleasepool;
@@ -8,8 +5,6 @@ use objc2_foundation::{NSArray, NSNumber, NSString, NSURL};
 
 use super::{UploadFlag, UploadReader};
 
-// The resource keys by value: each constant's string is its own name, and
-// reading the extern statics themselves would need `unsafe`.
 const IS_UBIQUITOUS: &str = "NSURLIsUbiquitousItemKey";
 const IS_UPLOADED: &str = "NSURLUbiquitousItemIsUploadedKey";
 
@@ -25,9 +20,7 @@ impl UploadReader for ICloudReader {
         let Some(path) = file.to_str() else {
             return UploadFlag::Unknown;
         };
-        // This runs on a plain thread: drain what Foundation autoreleases.
         autoreleasepool(|_| {
-            // A new URL every time: an NSURL caches its resource values.
             let url = NSURL::fileURLWithPath(&NSString::from_str(path));
             let ubiquitous = NSString::from_str(IS_UBIQUITOUS);
             let uploaded = NSString::from_str(IS_UPLOADED);
@@ -66,9 +59,6 @@ mod tests {
         );
     }
 
-    /// Manual measurement, never part of a normal run: set
-    /// `AGENDAR_UPLOAD_PROBE_DIR` to a scratch folder inside iCloud Drive.
-    /// Writes one file there and prints when its flag turns uploaded.
     #[test]
     #[ignore = "needs a scratch folder inside iCloud Drive"]
     fn probe_a_real_upload() {

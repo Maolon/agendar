@@ -1,10 +1,3 @@
-//! Harness adapters: capabilities and pull/hook delivery.
-//!
-//! The generic pull adapter, the Claude Code hook adapter and the Codex queue.
-//! No adapter starts, installs or controls an agent process;
-//! delivery means the packet was placed where the agent can read it, never that
-//! the agent applied or acknowledged it.
-
 pub mod claude;
 pub mod codex;
 pub mod generic;
@@ -18,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::model::{Harness, InboxPacket};
 
-/// Whether automatic wake is supported, proven missing, unknown, or available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomaticWake {
@@ -28,7 +20,6 @@ pub enum AutomaticWake {
     Available,
 }
 
-/// Honest transport capabilities for one local harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterCapabilities {
@@ -41,8 +32,6 @@ pub struct AdapterCapabilities {
     pub detail: String,
 }
 
-/// Transport result. `Queued` means the harness accepted the message for the
-/// addressed durable thread; it is not proof that the agent continued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportResult {
     Accepted,
@@ -53,8 +42,6 @@ pub enum TransportResult {
     Unavailable(String),
 }
 
-/// Whether the queue call asked for an automatic resume and what the harness
-/// said about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResumeStatus {
@@ -62,7 +49,6 @@ pub enum ResumeStatus {
     RequestedUnconfirmed,
 }
 
-/// Durable queue outcome persisted per packet/session attempt.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueuedOutcome {
@@ -71,13 +57,11 @@ pub struct QueuedOutcome {
     pub resume_status: ResumeStatus,
 }
 
-/// One adapter can describe itself and deliver one packet to one local session.
 pub trait Adapter: Send + Sync {
     fn capabilities(&self) -> AdapterCapabilities;
     fn deliver(&self, packet: &InboxPacket) -> Result<TransportResult>;
 }
 
-/// Capabilities for one harness without a live session.
 pub fn capabilities_for(harness: Harness, running: bool) -> AdapterCapabilities {
     match harness {
         Harness::ClaudeCode => AdapterCapabilities {

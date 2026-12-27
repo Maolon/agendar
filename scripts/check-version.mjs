@@ -1,10 +1,3 @@
-#!/usr/bin/env node
-/**
- * Every place that carries the release version must agree. The workspace
- * version in Cargo.toml is the source; release PRs bump all of them together.
- *
- * Usage: node scripts/check-version.mjs [--expect <version>]
- */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

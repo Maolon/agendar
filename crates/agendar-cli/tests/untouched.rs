@@ -1,11 +1,3 @@
-//! `agendar board` marks a planned step only agents wrote and nobody touched
-//! for 14 days as `untouched`; the owner's Keep (`update_feature` with the
-//! step's own priority and revision, the same call the app makes) clears it.
-//!
-//! The agent's declaration is written through the core with a clock 15 days in
-//! the past, so the test does not wait. Set `AGENDAR_UNTOUCHED_TRANSCRIPT` to
-//! a file path to save the CLI transcript.
-
 mod support;
 
 use std::fmt::Write as _;

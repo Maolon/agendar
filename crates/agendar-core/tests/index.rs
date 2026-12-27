@@ -1,6 +1,3 @@
-//! Local index tests: DDL equality, offset ingestion, projection parity,
-//! rebuild equality and query contracts.
-
 mod support;
 
 use agendar_core::index::ingest::ingest;
@@ -159,7 +156,6 @@ fn ingest_matches_the_reducer_projection_and_reports_the_batch() {
         .expect("digest");
     assert_eq!(digest, expected.event_set_digest.as_str());
 
-    // A second ingest folds again (generation advances) but adds no variants.
     let report = ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("second ingest");
     assert_eq!(report.added, 0);
     assert_eq!(report.generation, 2);
@@ -175,7 +171,6 @@ fn every_prefix_matches_full_reduce_and_the_index() {
         let now = fixture.as_of;
         let mut seen: Vec<Event> = Vec::new();
         for (position, event) in fixture.events.iter().enumerate() {
-            // Two interleaved hosts are emulated by alternating append order.
             support::append_event_to_vault(&scratch.vault, event, 1).expect("append");
             seen.push(event.clone());
             ingest(&scratch.vault, &mut index, &[], now).expect("ingest prefix");
@@ -221,14 +216,12 @@ fn a_pending_reference_resolves_on_a_later_ingest() {
         .find(|event| matches!(event.payload, EventPayload::DecisionAnswer(_)))
         .expect("answer")
         .clone();
-    // The answer arrives before its ask: pending, not lost.
     support::append_event_to_vault(&scratch.vault, &answer, 1).expect("answer");
     let mut index = open_index(&scratch.local, &scratch.vault).expect("index");
     let report = ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("ingest");
     assert_eq!(report.pending, 1);
     let indexed = query_project(&index, "example", fixture.as_of);
     assert!(indexed.decisions.is_empty());
-    // The ask completes the causal chain.
     support::append_event_to_vault(&scratch.vault, &ask, 1).expect("ask");
     let report = ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("ingest");
     assert_eq!(report.pending, 0);
@@ -248,7 +241,6 @@ fn conflicting_variants_are_preserved_and_quarantined() {
         .expect("plan")
         .clone();
     support::append_event_to_vault(&scratch.vault, &plan, 1).expect("first variant");
-    // A same-id, different-payload variant in a second segment file.
     let mut mutated = plan.clone();
     if let EventPayload::PlanFeature(body) = &mut mutated.payload {
         body.title = Some("mutated".to_owned());
@@ -307,7 +299,6 @@ fn recent_project_events_reads_the_newest_valid_rows_oldest_first() {
             .is_empty()
     );
 
-    // Quarantined variants never reach the feed.
     let forked = self::scratch();
     let plan = fixture
         .events
@@ -394,7 +385,6 @@ fn a_rewritten_prefix_resets_the_cursor_and_retains_observed_events() {
     let mut index = open_index(&scratch.local, &scratch.vault).expect("index");
     ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("first ingest");
 
-    // Replace the file with a shorter, different prefix.
     let directory = agendar_core::vault::ensure_host_directory(
         scratch.vault.root(),
         &declared.project,
@@ -421,7 +411,6 @@ fn a_rewritten_prefix_resets_the_cursor_and_retains_observed_events() {
         .expect("diagnostics");
     assert_eq!(rewritten, 1);
 
-    // A rebuild now aborts because the Vault no longer holds the declaration.
     let error = match rebuild(&scratch.vault, &scratch.local, fixture.as_of) {
         Ok(_) => panic!("missing cached event must abort the rebuild"),
         Err(error) => error,
@@ -646,7 +635,6 @@ fn needs_decision_history_and_search_queries_are_derived() {
             let texts: Vec<&str> = events.iter().map(|event| event.text.as_str()).collect();
             assert!(texts.iter().any(|text| text.starts_with("Asked: ")));
             assert!(texts.iter().any(|text| text.contains("started")));
-            // History uses the causal order, not lexical event order.
             assert_eq!(events[1].id.as_str(), "00000000000000000000000002");
         }
         other => panic!("unexpected result {other:?}"),
@@ -736,11 +724,6 @@ fn project_and_decision_queries_report_not_found() {
     .expect_err("missing decision");
     assert_eq!(error.code(), agendar_core::ErrorCode::NotFound);
 }
-
-// ---------------------------------------------------------------------------
-// Fix round 1: isolation, atomic initialization, stable reads, snapshots,
-// provenance and the typed query contract.
-// ---------------------------------------------------------------------------
 
 fn indexed_full_state(
     index: &agendar_core::index::Index,
@@ -832,7 +815,6 @@ fn an_index_leaf_may_not_be_a_symlink() {
         "SQLite must never create a database inside the Vault"
     );
 
-    // The WAL/SHM sidecars are validated the same way.
     std::fs::remove_file(directory.join("index.sqlite")).expect("remove symlink");
     std::os::unix::fs::symlink(&in_vault, directory.join("index.sqlite-wal")).expect("wal symlink");
     let error = expect_index_error(open_index(&scratch.local, &scratch.vault));
@@ -842,11 +824,6 @@ fn an_index_leaf_may_not_be_a_symlink() {
 
 #[test]
 fn concurrent_open_and_close_tolerates_vanishing_wal_sidecars() {
-    // SQLite deletes `-wal`/`-shm` when its last connection to the index
-    // closes. That happens outside the ingest lock, so another opener can
-    // observe a sidecar in one filesystem call and find it gone in the next.
-    // Opening must still succeed: a legitimately vanished sidecar is not an
-    // alias, a symlink or an I/O failure.
     let scratch = scratch();
     let local = scratch.local.clone();
     let vault = scratch.vault.clone();
@@ -869,7 +846,6 @@ fn concurrent_open_and_close_tolerates_vanishing_wal_sidecars() {
         }
     });
 
-    // The index is still intact after the churn.
     let index = open_index(&local, &vault).expect("open after churn");
     let version: i64 = index
         .connection()
@@ -895,7 +871,6 @@ fn first_open_initializes_the_schema_atomically_and_serially() {
                     .query_row("PRAGMA user_version", [], |row| row.get(0))
                     .expect("version");
                 assert_eq!(version, 1);
-                // A versioned index is never observable without its tables.
                 let tables: i64 = index
                     .connection()
                     .query_row(
@@ -916,7 +891,6 @@ fn first_open_initializes_the_schema_atomically_and_serially() {
         }
     });
 
-    // A partial legacy schema is preserved and refused, never replaced.
     let partial = scratch();
     let directory = partial.local.vault_local_dir(partial.vault.id());
     std::fs::create_dir_all(&directory).expect("directory");
@@ -970,7 +944,6 @@ fn write_writer_file(
     path
 }
 
-/// Ingest with the documented retry for transient `E_BUSY` contention.
 fn ingest_retrying(
     vault: &Vault,
     index: &mut agendar_core::index::Index,
@@ -1127,7 +1100,6 @@ fn a_same_length_rewrite_is_never_skipped() {
     };
     assert_eq!(count(&index, "00000000000000000000000002"), 1);
 
-    // Replace the file with a same-length version carrying a different event.
     write_writer_file(
         &scratch.vault,
         &project,
@@ -1247,7 +1219,6 @@ fn a_query_never_mixes_projection_generations() {
     let fixture = fixture("one-question");
     let project = fixture.events[0].project.clone();
     let mut index = open_index(&scratch.local, &scratch.vault).expect("index");
-    // A second connection stands in for another process.
     let mut writer = open_index(&scratch.local, &scratch.vault).expect("second index");
     for event in &fixture.events {
         support::append_event_to_vault(&scratch.vault, event, 1).expect("append");
@@ -1258,7 +1229,6 @@ fn a_query_never_mixes_projection_generations() {
     let slug = ProjectSlug::parse(support::PROJECT).expect("slug");
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            // Bounded so a reader panic can never leave the scope spinning.
             for position in 0..100 {
                 if reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -1310,7 +1280,6 @@ fn typed_queries_expose_the_documented_shapes() {
     for event in &fixture.events {
         support::append_event_to_vault(&scratch.vault, event, 1).expect("append");
     }
-    // A human house rule with a lexical identity.
     let rule = support::parse_value(&serde_json::json!({
         "v": 1,
         "id": "00000000000000000000000045",
@@ -1366,7 +1335,6 @@ fn typed_queries_expose_the_documented_shapes() {
         other => panic!("unexpected {other:?}"),
     }
 
-    // An omitted history limit deserializes as 50.
     let omitted: Query = serde_json::from_value(serde_json::json!({
         "kind": "history",
         "project": support::PROJECT,
@@ -1388,7 +1356,6 @@ fn typed_queries_expose_the_documented_shapes() {
     .expect_err("out-of-range limit");
     assert_eq!(error.code(), agendar_core::ErrorCode::Validation);
 
-    // Search validates its bound and matches feature titles.
     let too_long = "a".repeat(201);
     let error = query(&index, Query::Search { text: too_long }, fixture.as_of)
         .expect_err("over-long search");
@@ -1416,8 +1383,6 @@ fn the_recorded_prefix_digest_is_a_single_sha256() {
     let scratch = scratch();
     let path = scratch.vault.root().join("prefix-probe.bin");
     std::fs::write(&path, b"abc\n").expect("write");
-    // Literals computed independently (coreutils/python hashlib), not derived
-    // from the implementation.
     assert_eq!(
         hash_prefix(&path, 0).expect("empty prefix").as_str(),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -1486,7 +1451,6 @@ fn a_rescan_drops_stale_invalid_line_diagnostics() {
     };
     assert_eq!(invalid_count(&index), 1);
 
-    // Rewriting the source without the damaged line regenerates diagnostics.
     write_writer_file(
         &scratch.vault,
         &project,
@@ -1508,9 +1472,6 @@ fn a_rescan_drops_stale_invalid_line_diagnostics() {
 
 #[test]
 fn a_rotation_during_ingest_never_skips_the_final_content() {
-    // A provider-style temp+rename rotation runs while ingest reads the source.
-    // The single-pass reader must always commit a cursor for bytes it decoded,
-    // so the final content can never be skipped.
     let scratch = scratch();
     let fixture = fixture("one-question");
     let declared = support::line(&serde_json::to_value(&fixture.events[0]).expect("declaration"));
@@ -1561,7 +1522,6 @@ fn a_rotation_during_ingest_never_skips_the_final_content() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
-    // Settle the file on the second variant and ingest once more.
     std::fs::write(&path, format!("{declared}{second_line}")).expect("final");
     ingest(&scratch.vault, &mut index, &[], fixture.as_of).expect("final ingest");
     let present = |id: &str| -> i64 {
@@ -1586,7 +1546,6 @@ fn a_rotation_during_ingest_never_skips_the_final_content() {
     assert_eq!(offset as usize, declared.len() + second_line.len());
 }
 
-/// One wire event for the multi-project search fixture.
 #[allow(clippy::too_many_arguments)]
 fn search_event(
     project: &str,
@@ -1613,9 +1572,6 @@ fn search_event(
 
 #[test]
 fn search_orders_projects_by_every_project_need() {
-    // N3 regression: the project tie-break reads every project's earliest need
-    // without consuming it, and does not depend on which rows matched the search
-    // text. All three projects match, so the order is earliest need then slug.
     let scratch = scratch();
     let as_of = UtcTime::parse("2026-01-01T01:00:00.000Z").expect("time");
     let plan = [

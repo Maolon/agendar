@@ -5,6 +5,7 @@ import {
   fitScale,
   fitView,
   focusArea,
+  holdScale,
   isFit,
   panBy,
   revealArea,
@@ -18,7 +19,6 @@ import {
 const IMAGE = { w: 1600, h: 800 };
 const STAGE = { w: 800, h: 400 };
 
-/** The image point under a stage point. */
 const under = (view: View, x: number, y: number) => ({ u: (x - view.x) / view.scale, v: (y - view.y) / view.scale });
 
 describe("viewport math", () => {
@@ -26,7 +26,6 @@ describe("viewport math", () => {
     expect(fitScale(IMAGE, STAGE)).toBe(0.5);
     expect(fitScale({ w: 200, h: 100 }, STAGE)).toBe(1);
     expect(fitView(IMAGE, STAGE)).toEqual({ scale: 0.5, x: 0, y: 0 });
-    // A small image is centred.
     expect(fitView({ w: 200, h: 100 }, STAGE)).toEqual({ scale: 1, x: 300, y: 150 });
     expect(actualView(fitView(IMAGE, STAGE), IMAGE, STAGE).scale).toBe(1);
   });
@@ -54,7 +53,6 @@ describe("viewport math", () => {
     const view = zoomAt(fitView(IMAGE, STAGE), 1, { x: 0, y: 0 }, IMAGE, STAGE);
     expect(panBy(view, 5000, 5000, IMAGE, STAGE)).toEqual({ scale: 1, x: 0, y: 0 });
     expect(panBy(view, -5000, -5000, IMAGE, STAGE)).toEqual({ scale: 1, x: -800, y: -400 });
-    // An axis smaller than the stage stays centred.
     expect(clampPan({ scale: 0.25, x: -50, y: 90 }, IMAGE, STAGE)).toEqual({ scale: 0.25, x: 200, y: 100 });
   });
 
@@ -64,17 +62,14 @@ describe("viewport math", () => {
     expect(zoomed).toEqual({ scale: 1, x: -200, y: -100 });
     expect(isFit(zoomed, IMAGE, STAGE)).toBe(false);
     expect(toggleZoomAt(zoomed, { x: 10, y: 10 }, IMAGE, STAGE)).toEqual(fit);
-    // At or past 2× Fit (from the wheel), a double-click returns to Fit too.
     expect(toggleZoomAt({ scale: 3, x: 0, y: 0 }, { x: 10, y: 10 }, IMAGE, STAGE)).toEqual(fit);
   });
 
   it("reveals an area: centred, zooming in only when it does not fit", () => {
     const fit = fitView(IMAGE, STAGE);
-    // A small area at fit: same scale, centred as far as clamping allows.
     expect(revealArea(fit, { x: 0, y: 0, w: 100, h: 100 }, IMAGE, STAGE)).toEqual(fit);
     const close = { scale: 4, x: 0, y: 0 };
     const shown = revealArea(close, { x: 500, y: 500, w: 200, h: 200 }, IMAGE, STAGE);
-    // 320×160 px of image fits 80% of the stage at 2×.
     expect(shown.scale).toBe(2);
     const centre = under(shown, 400, 200);
     expect(centre.u).toBeCloseTo(960);
@@ -82,15 +77,22 @@ describe("viewport math", () => {
   });
 
   it("opens on an area: centred, zoomed in to at most actual size", () => {
-    // 160×80 px of image would fill half the stage at 2.5×: capped at 100%.
     const shown = focusArea({ x: 450, y: 450, w: 100, h: 100 }, IMAGE, STAGE);
     expect(shown.scale).toBe(1);
     const centre = under(shown, 400, 200);
     expect(centre.u).toBeCloseTo(800);
     expect(centre.v).toBeCloseTo(400);
-    // A corner area is clamped to the image's edge.
     expect(focusArea({ x: 0, y: 0, w: 100, h: 100 }, IMAGE, STAGE)).toEqual({ scale: 1, x: 0, y: 0 });
-    // The whole image stays at Fit.
     expect(focusArea({ x: 0, y: 0, w: 1000, h: 1000 }, IMAGE, STAGE)).toEqual(fitView(IMAGE, STAGE));
+  });
+
+  it("holds the layout scale through a gesture until the stretch passes 2× either way", () => {
+    expect(holdScale(null, 0.4)).toBe(0.4);
+    expect(holdScale(0.4, 0.4)).toBe(0.4);
+    expect(holdScale(0.4, 0.8)).toBe(0.4);
+    expect(holdScale(0.4, 0.2)).toBe(0.4);
+    expect(holdScale(0.4, 0.81)).toBe(0.81);
+    expect(holdScale(0.4, 0.19)).toBe(0.19);
+    expect(holdScale(0, 1)).toBe(1);
   });
 });

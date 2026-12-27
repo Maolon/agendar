@@ -1,9 +1,3 @@
-//! A Vault file a sync app has not downloaded yet (any product) never stalls a
-//! refresh or holds the ingest lock: it counts with its stored cursor, keeps
-//! its events, shows as waiting in local health, and is read once its single
-//! background read finishes. Files whose names are not writer files are named
-//! in local health and never ingested.
-
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -94,9 +88,6 @@ impl Scratch {
     }
 }
 
-/// A reader that blocks on one file until released, like the OS does for a
-/// file whose content is still downloading. Each call to it records whether
-/// the ingest lock was free at that moment.
 struct Gate {
     blocked: PathBuf,
     lock: PathBuf,
@@ -191,7 +182,6 @@ fn a_blocked_source_counts_as_unchanged_and_is_read_once_it_arrives() {
     assert!(!read.events.iter().any(|event| event.id == pulse));
     drop(read);
 
-    // While the read is blocked nobody holds the ingest lock.
     let held = agendar_core::runtime::local_state::acquire_lock_until(
         &scratch.lock_path(),
         Some(Instant::now()),
@@ -206,7 +196,6 @@ fn a_blocked_source_counts_as_unchanged_and_is_read_once_it_arrives() {
     assert_eq!(notes[0]["path"], relative.as_str());
     assert_eq!(notes[0]["retryable"], true);
 
-    // Repeated refreshes reuse the one outstanding read and do not wait for it.
     for _ in 0..5 {
         let started = Instant::now();
         let read = service.refresh(fixture.as_of, false).expect("refresh");
@@ -304,7 +293,6 @@ fn stray_file_names_are_named_in_health_and_never_ingested() {
     for name in names {
         std::fs::write(host.join(name), &line).expect("stray file");
     }
-    // Hidden bookkeeping files of the OS or a sync app are left alone.
     std::fs::write(host.join(".DS_Store"), b"x").expect("hidden file");
 
     let service = Service::open(scratch.vault.root(), scratch.local.data_root()).expect("open");
@@ -344,7 +332,6 @@ fn stray_file_names_are_named_in_health_and_never_ingested() {
     assert_eq!(stored, 0, "a stray file's events are not ingested");
     drop(index);
 
-    // Removing a stray file clears its note on the next refresh.
     std::fs::remove_file(host.join("notes.txt")).expect("remove");
     service.refresh(fixture.as_of, false).expect("refresh");
     assert_eq!(diagnostics(&service).len(), names.len() - 1);
@@ -355,11 +342,9 @@ fn a_source_ingested_by_another_process_after_the_read_is_skipped() {
     use agendar_core::index::ingest::{ingest_prescanned_until, prescan, stored_sources};
     let (scratch, fixture) = scratch();
     let first = scratch.append_pulse(1000);
-    // This process reads the Vault (without the lock) ...
     let mut index = agendar_core::index::open_index(&scratch.local, &scratch.vault).expect("index");
     let stored = stored_sources(&index).expect("stored");
     let scan = prescan(&scratch.vault, &SourceReads::shared(), &stored, &[]).expect("prescan");
-    // ... another process appends and ingests before this one takes the lock.
     let second = scratch.append_pulse(1001);
     Service::open(scratch.vault.root(), scratch.local.data_root())
         .expect("open")
@@ -402,7 +387,6 @@ fn an_icloud_stub_of_a_writer_file_counts_as_waiting_not_missing() {
         .events
         .len();
 
-    // iCloud Drive evicted the file: only its hidden stub is left.
     std::fs::rename(&agent, &stub).expect("evict");
     let read = service.refresh(fixture.as_of, false).expect("refresh");
     assert_eq!(read.events.len(), before, "the stored events stand in");
@@ -421,8 +405,6 @@ fn an_icloud_stub_of_a_writer_file_counts_as_waiting_not_missing() {
         .expect("row kept");
     assert_ne!(row["health"], "missing");
 
-    // A stub of a writer file this host never read is waiting too, and a stub
-    // of something that is not a writer file is left alone.
     let host = agent.parent().expect("host");
     std::fs::write(
         host.join(".s-00000000000000000000000777.jsonl.icloud"),
@@ -439,7 +421,6 @@ fn an_icloud_stub_of_a_writer_file_counts_as_waiting_not_missing() {
     assert_eq!(waiting.len(), 2, "{waiting:?}");
     assert!(waiting.contains(&relative));
 
-    // The download finishes: the file is read again and the notes go.
     std::fs::rename(&stub, &agent).expect("download");
     std::fs::remove_file(host.join(".s-00000000000000000000000777.jsonl.icloud")).expect("rm");
     let added = scratch.append_pulse(3000);

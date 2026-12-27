@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! The third `unsafe` exception (AGENTS.md) covers only UniFFI-generated code.
-//! The generated glue is compiled from `OUT_DIR` through `src/scaffolding.rs`,
-//! so no file in this crate's sources may contain the `unsafe` keyword, and
-//! only `lib.rs` may allow `unsafe_code`, once, on the scaffolding module.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,9 +14,6 @@ fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Whether a code line of `text` contains `unsafe` as a whole identifier.
-/// Full-line comments are prose and `unsafe_code` in a lint attribute is not
-/// the keyword; anything else (strings included) counts.
 fn has_unsafe_keyword(text: &str) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.lines()
@@ -35,9 +27,7 @@ fn has_unsafe_keyword(text: &str) -> bool {
         })
 }
 
-/// Spelled in two halves so this file passes its own scan.
 const KEYWORD: &str = concat!("un", "safe");
-/// The lint allowance, split the same way so it is only found where it is used.
 const ALLOW: &str = concat!("allow(un", "safe_code)");
 
 #[test]
@@ -69,7 +59,7 @@ fn no_hand_written_unsafe() {
     }
     assert_eq!(
         allows,
-        [format!("src/lib.rs:11: #[{ALLOW}]")],
+        [format!("src/lib.rs:4: #[{ALLOW}]")],
         "only the scaffolding module may allow unsafe_code"
     );
     let lib = fs::read_to_string(root.join("src/lib.rs")).expect("read lib.rs");

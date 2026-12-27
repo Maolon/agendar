@@ -1,15 +1,3 @@
-//! An owner's answer reaches a working agent by itself, and keeps showing
-//! until the agent acks it.
-//!
-//! Observed: the owner answered while the agent was in the middle of a turn.
-//! A PostToolUse hook recorded the packet as delivered, the text never
-//! reached the agent, and every later hook stayed silent because the packet
-//! counted as seen. A sighting is not an ack: the Stop hook holds for the
-//! answer, and each UserPromptSubmit names it, until `ack`.
-//!
-//! Set `AGENDAR_UNACKED_TRANSCRIPT` to a file path to save the transcript of
-//! the incident test.
-
 mod support;
 
 use std::fmt::Write as _;
@@ -55,7 +43,6 @@ fn spawn_hook(env: &CliEnv, action: &str, budget_ms: u64, input: &Value) -> Chil
     child
 }
 
-/// Run one hook entry point with the stdin Claude Code sends for it.
 fn hook(env: &CliEnv, action: &str) -> Output {
     hook_within(env, action, 2_000)
 }
@@ -64,7 +51,6 @@ fn hook_within(env: &CliEnv, action: &str, budget_ms: u64) -> Output {
     hook_as(env, action, budget_ms, None)
 }
 
-/// `agent`: the subagent the hook fires in (`agent_id` in the hook input).
 fn hook_as(env: &CliEnv, action: &str, budget_ms: u64, agent: Option<&str>) -> Output {
     let event = match action {
         "session-start" => "SessionStart",
@@ -109,9 +95,6 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// The text a PostToolUse, UserPromptSubmit or SessionStart hook adds to the
-/// agent's context: one JSON line, `hookSpecificOutput.additionalContext`,
-/// under the event's own name.
 fn context(output: &Output, event: &str) -> String {
     let text = stdout(output);
     assert_eq!(text.lines().count(), 1, "one JSON line: {text}");
@@ -123,7 +106,6 @@ fn context(output: &Output, event: &str) -> String {
         .to_owned()
 }
 
-/// The reason a Stop hook holds the turn with.
 fn held(output: &Output) -> String {
     let value: Value = serde_json::from_str(&stdout(output)).expect("Stop JSON");
     assert_eq!(value["decision"], "block", "{value}");
@@ -140,8 +122,6 @@ fn write_json(env: &CliEnv, name: &str, value: &Value) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A Claude Code session registered by its SessionStart hook, with a board
-/// that has one step.
 fn conversation(env: &mut CliEnv) -> String {
     env.init();
     let text = context(&hook(env, "session-start"), "SessionStart");
@@ -205,16 +185,13 @@ fn vault_local_dir(env: &CliEnv) -> std::path::PathBuf {
         .path()
 }
 
-/// The local delivery attempts that name `session`.
 fn sightings(env: &CliEnv, session: &str) -> Vec<Value> {
-    let text = fs::read_to_string(vault_local_dir(env).join("runtime.json")).expect("runtime");
-    let runtime: Value = serde_json::from_str(&text).expect("runtime JSON");
-    runtime["delivery_attempts"]
-        .as_object()
-        .expect("delivery_attempts")
+    let runtime = env.service().runtime().expect("runtime");
+    runtime
+        .delivery_attempts
         .iter()
         .filter(|(key, _)| key.ends_with(&format!(":{session}")))
-        .map(|(_, attempt)| attempt.clone())
+        .map(|(_, attempt)| serde_json::to_value(attempt).unwrap())
         .collect()
 }
 
@@ -262,13 +239,10 @@ impl Transcript {
 
     fn save(&self) {
         if let Some(path) = std::env::var_os("AGENDAR_UNACKED_TRANSCRIPT") {
-            // The scratch paths differ on every run; the transcript names them.
             fs::write(path, &self.0).expect("write transcript");
         }
     }
 }
-
-// Working mid-turn, about to stop, next prompt: the incident.
 
 #[test]
 fn an_answer_whose_post_tool_use_text_was_lost_still_reaches_the_agent() {
@@ -333,7 +307,6 @@ fn an_answer_whose_post_tool_use_text_was_lost_still_reaches_the_agent() {
             2,
             "a header and one line per answer: {again}"
         );
-        // Inside the turn that follows, PostToolUse stays quiet about it.
         silent(&hook(&env, "post-tool-use"));
     }
 
@@ -373,19 +346,14 @@ fn an_answer_first_seen_at_a_prompt_is_shown_in_full_and_not_twice() {
     assert!(second.contains(&format!("ack {answer}")), "{second}");
 }
 
-// Working mid-turn, with subagents: their tool calls run the same hook.
-
 #[test]
 fn a_subagents_tool_call_neither_gets_the_answer_nor_records_a_sighting() {
     let mut env = CliEnv::new("demo");
     let session = conversation(&mut env);
     let asked = ask(&env, &session);
     let answer = env.answer(&asked, "adapters");
-    // A subagent's tool call fires PostToolUse first: the text would
-    // land in the subagent's context, not the agent's.
     silent(&hook_as(&env, "post-tool-use", 2_000, Some("agent-7f3")));
     assert!(sightings(&env, &session).is_empty(), "nothing recorded");
-    // The agent's own next tool call carries the answer.
     let carried = context(&hook(&env, "post-tool-use"), "PostToolUse");
     assert!(
         carried.contains(&format!("answer id {answer}")),
@@ -394,16 +362,11 @@ fn a_subagents_tool_call_neither_gets_the_answer_nor_records_a_sighting() {
     assert_eq!(sightings(&env, &session)[0]["via"], "PostToolUse");
 }
 
-// Idle, and a rewake still alive while the session is busy again.
-
 #[test]
 fn a_rewake_that_fires_while_the_session_is_busy_does_not_consume_the_answer() {
     let mut env = CliEnv::new("demo");
     let session = conversation(&mut env);
     let asked = ask(&env, &session);
-    // The turn ended with the question open: its rewake waits. The session is
-    // then woken by something that runs no UserPromptSubmit hook (a background
-    // task ending), so the rewake is still alive while the agent works.
     let rewake = spawn_rewake(&env, 20_000);
     std::thread::sleep(Duration::from_millis(1_000));
     let answer = env.answer(&asked, "adapters");
@@ -411,18 +374,14 @@ fn a_rewake_that_fires_while_the_session_is_busy_does_not_consume_the_answer() {
     assert_eq!(woke.status.code(), Some(2), "it fires");
     let said = String::from_utf8_lossy(&woke.stderr).into_owned();
     assert!(said.contains(&format!("ack {answer}")), "{said}");
-    // Suppose the busy session never got that text. The rewake recorded no
-    // sighting, so the turn's next PostToolUse carries the answer in full.
     assert!(sightings(&env, &session).is_empty(), "nothing consumed");
     let carried = context(&hook(&env, "post-tool-use"), "PostToolUse");
     assert!(
         carried.contains(&format!("answer on {NODE}: chose Use harness adapters")),
         "{carried}"
     );
-    // And if that is lost as well, the Stop of that turn holds for it.
     let reason = held(&hook(&env, "stop"));
     assert!(reason.contains(&format!("ack {answer}")), "{reason}");
-    // After that, each prompt, until the ack.
     let prompt = context(&hook(&env, "user-prompt-submit"), "UserPromptSubmit");
     assert!(prompt.contains(&format!("ack {answer}")), "{prompt}");
     ack(&env, &session, &answer);
@@ -437,7 +396,6 @@ fn a_new_prompt_retires_the_rewake_of_the_turn_before() {
     let asked = ask(&env, &session);
     let rewake = spawn_rewake(&env, 20_000);
     std::thread::sleep(Duration::from_millis(1_000));
-    // The owner types a prompt: the session is busy, nothing to wake.
     silent(&hook(&env, "user-prompt-submit"));
     let started = Instant::now();
     let retired = rewake.wait_with_output().expect("rewake");
@@ -447,7 +405,6 @@ fn a_new_prompt_retires_the_rewake_of_the_turn_before() {
         started.elapsed() < Duration::from_secs(8),
         "it ends at its next poll, not at its timeout"
     );
-    // The answer that arrives in that turn comes through PostToolUse.
     let answer = env.answer(&asked, "adapters");
     let carried = context(&hook(&env, "post-tool-use"), "PostToolUse");
     assert!(
@@ -468,24 +425,20 @@ fn an_idle_session_is_woken_and_the_answer_stays_owed_until_the_ack() {
     let woke = rewake.wait_with_output().expect("rewake");
     assert_eq!(woke.status.code(), Some(2), "exit 2 wakes Claude Code");
     let said = String::from_utf8_lossy(&woke.stderr).into_owned();
-    assert!(said.contains("answered your question"), "{said}");
+    assert!(said.contains("answered a question"), "{said}");
     assert!(
         said.contains(&format!("answer on {NODE}: chose Use harness adapters")),
         "{said}"
     );
-    // The woken turn does not ack: its Stop holds once.
     let reason = held(&hook(&env, "stop"));
     assert!(reason.contains(&format!("ack {answer}")), "{reason}");
     silent(&hook(&env, "stop"));
 }
 
-// About to stop: a step the session holds, a question it did not ask.
-
 #[test]
 fn stop_holds_once_for_an_unacked_answer_on_a_step_the_session_holds_but_did_not_ask_about() {
     let mut env = CliEnv::new("demo");
     let holder = conversation(&mut env);
-    // `env.session` is another agent (registered by `init`).
     let other = env.session.clone();
     assert_ne!(holder, other);
     expect_success(
@@ -495,7 +448,6 @@ fn stop_holds_once_for_an_unacked_answer_on_a_step_the_session_holds_but_did_not
         ),
         "progress",
     );
-    // The other session asks the owner about the held step.
     let asked = expect_success(
         &env.run_as(
             &other,
@@ -504,7 +456,6 @@ fn stop_holds_once_for_an_unacked_answer_on_a_step_the_session_holds_but_did_not
         "ask",
     );
     let asked = asked["data"]["ask_id"].as_str().expect("ask id").to_owned();
-    // Nothing is answered yet: the holder stops freely (it asked nothing).
     silent(&hook(&env, "stop"));
     let answer = env.answer(&asked, "leave");
 
@@ -512,10 +463,7 @@ fn stop_holds_once_for_an_unacked_answer_on_a_step_the_session_holds_but_did_not
     assert!(reason.contains("New answer available"), "{reason}");
     assert!(reason.contains(&format!("ack {answer}")), "{reason}");
     assert!(reason.contains(&format!("- {NODE}: chose ")), "{reason}");
-    // Once per answer.
     silent(&hook(&env, "stop"));
-    // The answer was never shown by a PostToolUse or a prompt hook before:
-    // the first sighting is the full form, then one line per prompt.
     let first = context(&hook(&env, "user-prompt-submit"), "UserPromptSubmit");
     assert!(first.contains(&format!("answer id {answer}")), "{first}");
     let again = context(&hook(&env, "user-prompt-submit"), "UserPromptSubmit");
@@ -527,22 +475,17 @@ fn stop_holds_once_for_an_unacked_answer_on_a_step_the_session_holds_but_did_not
 }
 
 #[test]
-fn an_answer_on_a_step_nobody_here_holds_or_asked_about_is_shown_once_and_never_holds() {
+fn an_answer_to_another_live_session_is_never_shown_here() {
     let mut env = CliEnv::new("demo");
     let bystander = conversation(&mut env);
     let asker = env.session.clone();
     let asked = ask(&env, &asker);
-    let answer = env.answer(&asked, "adapters");
-    // Until someone applies it, any session may pick it up: one sighting.
-    let first = context(&hook(&env, "post-tool-use"), "PostToolUse");
-    assert!(first.contains(&format!("answer id {answer}")), "{first}");
-    assert_eq!(sightings(&env, &bystander).len(), 1);
-    // It is not this session's to ack: no hold, no repetition.
-    silent(&hook(&env, "stop"));
-    silent(&hook(&env, "user-prompt-submit"));
+    env.answer(&asked, "adapters");
+    for action in ["post-tool-use", "stop", "user-prompt-submit"] {
+        silent(&hook(&env, action));
+    }
+    assert!(sightings(&env, &bystander).is_empty());
 }
-
-// Own-words answers.
 
 #[test]
 fn an_own_words_answer_shows_its_text_and_the_repeated_line_its_first_80_characters() {
@@ -589,7 +532,33 @@ fn an_own_words_answer_shows_its_text_and_the_repeated_line_its_first_80_charact
     );
 }
 
-// A busy lock: nothing printed means nothing recorded.
+#[test]
+fn a_stalled_prompt_exits_silently_and_the_next_prompt_gets_the_answer() {
+    use fs2::FileExt as _;
+
+    let mut env = CliEnv::new("demo");
+    let session = conversation(&mut env);
+    let asked = ask(&env, &session);
+    let answer = env.answer(&asked, "adapters");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(env.data.join("presence.lock"))
+        .expect("presence lock");
+    lock.lock_exclusive().expect("stall presence");
+    let started = Instant::now();
+    let output = hook_within(&env, "user-prompt-submit", 200);
+    let elapsed = started.elapsed();
+    drop(lock);
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    silent(&output);
+    assert!(sightings(&env, &session).is_empty());
+    let text = context(&hook(&env, "user-prompt-submit"), "UserPromptSubmit");
+    assert!(text.contains(&answer), "{text}");
+    assert_eq!(sightings(&env, &session).len(), 1);
+}
 
 #[test]
 fn a_hook_that_cannot_read_or_record_under_a_held_lock_never_records_a_sighting_it_did_not_print() {
@@ -641,8 +610,6 @@ fn a_hook_that_cannot_read_or_record_under_a_held_lock_never_records_a_sighting_
             assert!(output.stdout.is_empty(), "{name}: nothing half-printed");
         }
     }
-    // Whatever the locks did, the answer still reaches the agent: the next
-    // PostToolUse (if no sighting was recorded) or the Stop of the turn.
     let later = String::from_utf8_lossy(&hook(&env, "post-tool-use").stdout).contains(&answer);
     assert!(
         printed_once || later,

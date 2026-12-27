@@ -1,28 +1,17 @@
-//! Complete-line Vault reads.
-//!
-//! A byte offset always points just after a consumed LF. The reader never
-//! advances over an unfinished trailing line: it may still be syncing from
-//! another machine. Oversized and malformed complete lines still advance the
-//! offset so one damaged line cannot block every later event.
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{AgendarError, ErrorCode, Result};
 
-/// Maximum complete event line including the terminating LF.
 pub const MAX_LINE_BYTES: usize = 65_536;
 
-/// Maximum bytes read into one batch.
 pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineRecord {
     pub start: u64,
     pub end: u64,
-    /// Complete line bytes including LF, or the bounded prefix of an oversized
-    /// line (without LF).
     pub bytes: Vec<u8>,
     pub oversized: bool,
 }
@@ -35,17 +24,6 @@ pub struct TailBatch {
     pub trailing_partial: bool,
 }
 
-/// Read complete lines from `offset`. At most one batch budget of source bytes
-/// is consumed, except that a single oversized line is always drained to its LF
-/// with bounded memory, and the first line of an otherwise empty batch is always
-/// returned so a caller budget smaller than one line still makes progress. An
-/// ordinary line that would push the batch past its budget is left unconsumed:
-/// its start stays `next_offset`.
-///
-/// Memory stays bounded too: the drain exception lets a line exceed the byte
-/// budget, but once the budget is exhausted no further line is read, so
-/// consecutive oversized lines cost at most one 64-KiB prefix per batch instead
-/// of one per line until EOF.
 pub fn read_complete_lines(path: &Path, offset: u64, max_bytes: usize) -> Result<TailBatch> {
     if max_bytes == 0 {
         return Err(AgendarError::validation_at(
@@ -99,10 +77,6 @@ pub fn read_complete_lines(path: &Path, offset: u64, max_bytes: usize) -> Result
     let mut batch_bytes = 0_usize;
     let mut trailing_partial = false;
     loop {
-        // Stop before reading another line once the batch budget is spent. An
-        // oversized drain may exceed the byte budget, but its 64-KiB prefix is
-        // only ever retained for one such line per batch: consecutive oversized
-        // lines must not grow the batch with the file size.
         if !lines.is_empty() && batch_bytes >= budget {
             break;
         }
@@ -118,11 +92,6 @@ pub fn read_complete_lines(path: &Path, offset: u64, max_bytes: usize) -> Result
                 oversized,
             } => {
                 let length = usize::try_from(full_len).unwrap_or(usize::MAX);
-                // Stop before an ordinary line that would exceed the batch
-                // budget: the budget bounds source bytes, so an ordinary line
-                // is never consumed past it. Oversized lines keep their
-                // explicit bounded drain exception, and a batch always makes
-                // progress by consuming its first line.
                 if !lines.is_empty() && !oversized && batch_bytes.saturating_add(length) > budget {
                     break;
                 }
